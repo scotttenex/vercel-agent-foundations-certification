@@ -23,6 +23,10 @@ yarn-error.log*
 # vercel
 .vercel
 
+# local workflow state (may contain conversation and tool data)
+/.workflow-data/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+/.swc

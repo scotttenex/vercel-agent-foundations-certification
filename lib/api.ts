@@ -112,7 +112,7 @@ async function request<T>(
   try {
     res = await fetch(withBypass(path), init);
   } catch (err) {
-    console.error(`[api] ${method} ${path} network error:`, err);
+    console.error(`[api] ${method} ${path} network error`);
     throw new ApiRequestError(
       0,
       "NETWORK_ERROR",
@@ -141,8 +141,6 @@ async function request<T>(
     if (res.status !== 404) {
       console.error(`[api] ${method} ${path} failed:`, {
         status: error.status,
-        code: error.code,
-        message: error.message,
       });
     }
     throw error;
@@ -178,7 +176,7 @@ async function requestWithMeta<T, M>(
   try {
     res = await fetch(withBypass(path), init);
   } catch (err) {
-    console.error(`[api] ${method} ${path} network error:`, err);
+    console.error(`[api] ${method} ${path} network error`);
     throw new ApiRequestError(
       0,
       "NETWORK_ERROR",
@@ -205,8 +203,6 @@ async function requestWithMeta<T, M>(
     if (res.status !== 404) {
       console.error(`[api] ${method} ${path} failed:`, {
         status: error.status,
-        code: error.code,
-        message: error.message,
       });
     }
     throw error;
@@ -220,7 +216,6 @@ async function requestWithMeta<T, M>(
     );
     console.error(`[api] ${method} ${path} failed:`, {
       status: error.status,
-      message: error.message,
     });
     throw error;
   }
