@@ -1,11 +1,22 @@
 # Ship It Shop — Vercel Agent Foundations Certification
 
+## Our local starting point
+
+We are adding **two separate assistants to this existing shop**: a shopping assistant for customers and an operations assistant for employees.
+
+- Start with [the assignment explained simply](docs/ASSIGNMENT.md): what we are building, the requirements to demonstrate, and a suggested build order.
+- Follow [local setup](docs/SETUP.md) for prerequisites, environment variables, and the first checks.
+- The storefront and chat shells come from Vercel's starter. The first shopping slice now streams real catalog answers through a durable workflow. Admin, returns, richer product UI, reconnect recovery, sandbox computation, and memory follow later.
+- `origin` points to [our certification repository](https://github.com/scotttenex/vercel-agent-foundations-certification), connected to the existing `tenex/vercel-agent-foundations-certification` Vercel project. The source template is [Vercel's certification shop starter](https://github.com/vercel-partner-solutions/vercel-certification-shop).
+
+The checklist is derived from the assignment supplied in this conversation. It is not an official weighted scoring rubric. The starter notes below describe the upstream template.
+
 A Next.js e-commerce app used as the hands-on project for the [Vercel Agent Foundations Certification](https://ship-sf-agent-foundations-docs.vercel.app/docs). The storefront brand is **Ship It Shop**; the backend it talks to is the Vercel Swag Store API.
 
 The repo has two layers:
 
 1. **A working storefront** — products, search, product pages, cart, promotions, and categories, backed by the live Vercel Swag Store API. There is no local product or cart database; reads happen in Server Components and mutations go through Server Actions, so the deployment-protection secret never reaches the client.
-2. **A workshop scaffold** — the agent and workflow pieces (`lib/agent.ts`, `lib/tools.ts`, `lib/workflows/*`, the `/api/chat*` and `/api/admin/chat` routes) are intentionally left as stubs that return `501`. You implement them as you work through the certification chapters.
+2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and a durable catalog tool. Admin chat, return workflows, and the stream recovery endpoint remain starter stubs.
 
 ## Tech stack
 
@@ -17,17 +28,18 @@ The repo has two layers:
 
 ## Getting started
 
-Prerequisites: Node.js 22+ (Node.js 24+ if continuing to the Eve chapters) and [pnpm](https://pnpm.io) >= 11.
+Prerequisites: Node.js 24 LTS and pnpm 12.18.0, recorded in `.nvmrc` and `package.json`. If the machine has an older pnpm, use `npx --yes pnpm@12.18.0` in place of `pnpm`.
 
 ```bash
-pnpm install
-cp .env.example .env.local   # then fill in BYPASS_SECRET
+vercel link --yes --scope tenex --project vercel-agent-foundations-certification
+vercel env pull .env.local --environment development
+pnpm install --frozen-lockfile
 pnpm dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000).
 
-The storefront only needs `BYPASS_SECRET` to run. Once you start the agent chapters, link the project with `vercel link && vercel env pull` (recommended, uses Vercel OIDC) or set `AI_GATEWAY_API_KEY` in `.env.local`.
+Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking and pulling the environment also provides a local OIDC token for AI Gateway and Sandbox. Refresh that token with `vercel env pull .env.local` after 12 hours. The Workflow compiler is enabled in `next.config.mjs`; the first shopping conversation is implemented. See [the slice 1 implementation and checks](docs/plans/slice-1-durable-shopping-chat.md).
 
 ## Environment variables
 
@@ -69,11 +81,11 @@ lib/
   types.ts                 # shared API/domain types
   format.ts                # formatPrice() — API prices are integer cents
   cart-token.ts            # httpOnly cart_token cookie helpers
-  cart-actions.ts          # 'use server' cart mutations (revalidateTag('cart'))
+  cart-actions.ts          # 'use server' cart mutations (updateTag('cart'))
   admin-auth.ts            # demo admin auth constants
   admin-actions.ts         # 'use server' admin login/logout
-  agent.ts, tools.ts       # workshop stubs — your agent + its tools
-  workflows/               # workshop stubs — chat / admin-chat / return flows
+  agent.ts, tools.ts       # shopping WorkflowAgent and catalog tool
+  workflows/               # durable shopping chat; admin and return stubs
 components/
   cart-*.tsx               # cart provider, button, and sheet (client)
   agent-chat.tsx, admin-agent-chat.tsx, ai-elements/   # chat UI (workshop)
@@ -84,7 +96,7 @@ components/
 
 ### Storefront & data layer
 
-`lib/api.ts` is a typed `fetch` wrapper that talks to the live Swag Store API and injects the `BYPASS_SECRET`. It's server-only by convention. Read endpoints use ISR (`next: { revalidate: 300, tags: [...] }`); stock checks and all cart endpoints use `cache: 'no-store'`. Cart mutations run as Server Actions and call `revalidateTag('cart')`.
+`lib/api.ts` is a typed `fetch` wrapper that talks to the live Swag Store API and injects the `BYPASS_SECRET`. It's server-only by convention. Read endpoints use ISR (`next: { revalidate: 300, tags: [...] }`); stock checks and all cart endpoints use `cache: 'no-store'`. Cart mutations run as Server Actions and call `updateTag('cart')`.
 
 The cart UUID issued by the API is stored in an `httpOnly` `cart_token` cookie (`lib/cart-token.ts`). `components/cart-provider.tsx` hydrates the cart on the client at mount and uses `useOptimistic` for snappy updates, so the root layout can stay synchronous and routes can render statically.
 
@@ -92,7 +104,7 @@ Render modes: `/` is **static** (`force-static`, `revalidate = 60`), `/products/
 
 ### Admin
 
-`/admin` is gated behind `/admin/login` with a simple demo cookie set by `lib/admin-actions.ts`. The dashboard hosts the admin agent chat UI, which posts to `/api/admin/chat`. That route — like the customer `/api/chat` routes — is a workshop stub until you complete the corresponding chapter.
+`/admin` is gated behind `/admin/login` with a simple demo cookie set by `lib/admin-actions.ts`. The dashboard hosts the admin agent chat UI, which posts to `/api/admin/chat`. The admin route remains a workshop stub; it is separate from the working shopping chat.
 
 ## Deployment
 

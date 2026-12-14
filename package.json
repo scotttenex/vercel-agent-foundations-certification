@@ -1,5 +1,6 @@
 {
   "name": "ship-it-shop",
+  "packageManager": "pnpm@12.18.0",
   "version": "0.1.0",
   "private": true,
   "engines": {
@@ -8,7 +9,11 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test": "node --test tests/*.test.mjs",
+    "typecheck": "tsc --noEmit",
+    "smoke:shopping": "node scripts/smoke-shopping.mjs",
+    "smoke:catalog-errors": "node scripts/smoke-catalog-errors.mjs"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.196",

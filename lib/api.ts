@@ -112,7 +112,7 @@ async function request<T>(
   try {
     res = await fetch(withBypass(path), init);
   } catch (err) {
-    console.error(`[api] ${method} ${path} network error:`, err);
+    console.error(`[api] ${method} ${path} network error`);
     throw new ApiRequestError(
       0,
       "NETWORK_ERROR",
@@ -124,8 +124,15 @@ async function request<T>(
   let json: ApiResult<T> | undefined;
   try {
     json = (await res.json()) as ApiResult<T>;
-  } catch {
-    // ignore — handled below
+  } catch (err) {
+    // fetch() resolves at the headers; the connection may still fail while
+    // consuming the body. Preserve HTTP error statuses and malformed JSON.
+    if (res.ok && (err instanceof TypeError ||
+        (err instanceof Error && ["AbortError", "TimeoutError"].includes(err.name)))) {
+      console.error(`[api] ${method} ${path} response body network error`);
+      throw new ApiRequestError(0, "NETWORK_ERROR", `Network response failed: ${method} ${path}`);
+    }
+    // Other body errors are handled below as invalid API responses.
   }
 
   if (!res.ok || !json || json.success === false) {
@@ -141,8 +148,6 @@ async function request<T>(
     if (res.status !== 404) {
       console.error(`[api] ${method} ${path} failed:`, {
         status: error.status,
-        code: error.code,
-        message: error.message,
       });
     }
     throw error;
@@ -178,7 +183,7 @@ async function requestWithMeta<T, M>(
   try {
     res = await fetch(withBypass(path), init);
   } catch (err) {
-    console.error(`[api] ${method} ${path} network error:`, err);
+    console.error(`[api] ${method} ${path} network error`);
     throw new ApiRequestError(
       0,
       "NETWORK_ERROR",
@@ -205,8 +210,6 @@ async function requestWithMeta<T, M>(
     if (res.status !== 404) {
       console.error(`[api] ${method} ${path} failed:`, {
         status: error.status,
-        code: error.code,
-        message: error.message,
       });
     }
     throw error;
@@ -220,7 +223,6 @@ async function requestWithMeta<T, M>(
     );
     console.error(`[api] ${method} ${path} failed:`, {
       status: error.status,
-      message: error.message,
     });
     throw error;
   }
@@ -238,6 +240,7 @@ export interface GetProductsParams {
 
 export async function getProducts(
   params: GetProductsParams = {},
+  options: { cache?: "no-store" } = {},
 ): Promise<Product[]> {
   console.log("[getProducts]", params);
   const qs = new URLSearchParams();
@@ -249,9 +252,9 @@ export async function getProducts(
     qs.set("featured", params.featured ? "true" : "false");
 
   const path = qs.toString() ? `/products?${qs}` : "/products";
-  return request<Product[]>(path, {
-    next: { revalidate: DEFAULT_REVALIDATE, tags: ["products"] },
-  });
+  return request<Product[]>(path, options.cache === "no-store"
+    ? { cache: "no-store" }
+    : { next: { revalidate: DEFAULT_REVALIDATE, tags: ["products"] } });
 }
 
 export async function getProductById(idOrSlug: string): Promise<Product> {
