@@ -295,6 +295,19 @@ test("a clean SDK finish cannot mask a canonical failure", async t => {
   assert.deepEqual(fixture.view.chat.messages, [user]);
 });
 
+test("return references survive a failed parent restore and clear on a new conversation", async t => {
+  const returnReferences = [{ actionId: crypto.randomUUID(), orderId: "10001" }];
+  const history = () => Response.json({ id: "c1", revision: 1, messages: [user], lastTurnState: "failed", returnReferences });
+  const fixture = browser(t, history, history, session([], 0, undefined, "new"));
+  await fixture.client.restore();
+  assert.deepEqual(fixture.view.returnReferences, returnReferences);
+  assert.match(render(fixture.view.chat, fixture.view), /aria-label="Order return"/);
+  await fixture.client.restore();
+  assert.deepEqual(fixture.view.returnReferences, returnReferences);
+  await fixture.client.reset();
+  assert.deepEqual(fixture.view.returnReferences, []);
+});
+
 test("a partial assistant response stays visibly interrupted after a successful turn and reload", async t => {
   const partial = { ...assistant, id: "partial", parts: [{ type: "text", text: "Two items matched" }] };
   const history = (messages, lastTurnState) => Response.json({

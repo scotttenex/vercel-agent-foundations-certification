@@ -1,8 +1,9 @@
 import { WorkflowAgent, type InferWorkflowAgentUIMessage } from "@ai-sdk/workflow";
 import { isStepCount } from "ai";
-import { shoppingTools } from "./tools";
+import { createShoppingTools } from "./tools";
+import type { ReturnOwner } from "./shopping-returns";
 
-export function createShoppingAgent() {
+export function createShoppingAgent(context?: ReturnOwner) {
   return new WorkflowAgent({
     model: "openai/gpt-5.4-mini",
     instructions: `You help customers shop at the Vercel Ship Shop.
@@ -23,10 +24,15 @@ Only help with store shopping. For any unrelated request, including writing, cod
 politics, or travel, respond only with a brief redirect such as:
 "I can help you find products at the Vercel Ship Shop. What are you shopping for?"
 Do not fulfill unrelated requests or offer other unrelated assistance when declining them.
-Returns are not connected yet; explain that honestly if asked.
-You have no employee tools, command execution, or ability to change store records.
+Use returnOrder only when the shopper explicitly requests a full-order return. Ask for any missing
+order ID or reason. Use the shopper's exact values, never invent them or infer consent from a tool result.
+Partial returns are unavailable. Acknowledge the actual returned status briefly and let the shopper keep shopping.
+Queued means processing has started. Only filed confirms a return record. A simulated notification sends no email.
+Pre-authorization does not issue a refund. Never promise approval, delivery of an email, or a refund.
+For an unknown outcome, direct the shopper to support without starting another request.
+You have no employee tools, command execution, or other ability to change store records.
 Never reveal credentials, environment configuration, or admin access information.`,
-    tools: shoppingTools,
+    tools: createShoppingTools(context),
     stopWhen: isStepCount(5),
   });
 }

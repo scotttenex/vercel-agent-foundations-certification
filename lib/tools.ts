@@ -1,6 +1,11 @@
 import { tool } from "ai";
 import { getStepMetadata, RetryableError } from "workflow";
+import { start } from "workflow/api";
+import { HookConflictError } from "workflow/errors";
 import { ApiRequestError, getCategories, getProductById, getProductsPage, getProductStock } from "./api";
+import { returnOrderInputSchema, returnTaskSchema, type ReturnTask } from "./return-contract";
+import { attachReturnStep, reserveReturnStep, type ReturnOwner } from "./shopping-returns";
+import { returnFlow } from "./workflows/return-flow";
 import {
   categoriesInputSchema, categoriesOutputSchema, isTransientCatalogStatus,
   paginationSchema, productDetailsInputSchema, productDetailsOutputSchema,
@@ -98,7 +103,7 @@ async function getProductDetails(input: z.infer<typeof productDetailsInputSchema
   return { ...result, ...availability, notice: "The store API does not provide product option or variant data." };
 }
 
-export const shoppingTools = {
+const catalogTools = {
   searchProducts: tool({
     description: "Browse or search one page of store products by optional text and a category slug discovered with getAllCategories. For more results, preserve filters and increase page only when hasNextPage is true. Prices are integer cents.",
     inputSchema: searchProductsInputSchema, outputSchema: searchProductsOutputSchema, execute: searchProductsStep,
@@ -112,3 +117,48 @@ export const shoppingTools = {
     inputSchema: productDetailsInputSchema, outputSchema: productDetailsOutputSchema, execute: getProductDetails,
   }),
 };
+
+async function returnOrder(context: ReturnOwner | undefined, input: z.infer<typeof returnOrderInputSchema>): Promise<ReturnTask> {
+  if (!context?.id || !context.ownerHash || !context.messageId) throw new Error("A shopping conversation is required to start a return.");
+  const parsed = returnOrderInputSchema.safeParse(input);
+  if (!parsed.success) throw new Error("Please provide a valid order ID and a return reason of 3 to 500 characters.");
+  const { orderId, reason } = parsed.data;
+  const owner = { id: context.id, ownerHash: context.ownerHash, messageId: context.messageId };
+  const reservation = await reserveReturnStep(owner, orderId, reason).catch(() => {
+    throw new Error("We couldn't check existing return requests. Please try again in this conversation.");
+  });
+  const { task, token } = reservation;
+  if (reservation.conflict) {
+    const message = "A request already exists for this order with a different reason. Its original reason was kept.";
+    if (!reservation.attached) throw new Error(message);
+    return { ...task, message };
+  }
+  if (reservation.attached) return task;
+
+  // Workflow 5 start() is itself a step. Never await the child's returnValue.
+  const request = { ...owner, actionId: task.actionId, reason };
+  let admittedId: string | undefined;
+  try {
+    const child = await start(returnFlow, [request], { hook: { token, minRetention: "2 days" } });
+    admittedId = child.runId;
+  } catch (error) {
+    if (HookConflictError.is(error)) admittedId = error.conflictingRunId;
+    // An ambiguous response must resolve through this same hook in the step.
+  }
+  try { return await attachReturnStep(request, token, admittedId); }
+  catch { throw new Error("We couldn't confirm the return request. Check again with the same order and reason."); }
+}
+
+export function createShoppingTools(context?: ReturnOwner) {
+  return {
+    ...catalogTools,
+    returnOrder: tool({
+      description: "Start a background return for an entire order only when requested by the shopper. Use their exact order ID and reason. Repeats keep the original request. Starting is not filing or refund issuance.",
+      inputSchema: returnOrderInputSchema,
+      outputSchema: returnTaskSchema,
+      execute: input => returnOrder(context, input),
+    }),
+  };
+}
+
+export const shoppingTools = createShoppingTools();

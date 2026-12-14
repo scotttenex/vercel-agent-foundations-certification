@@ -33,6 +33,7 @@ const DEFAULT_REVALIDATE = 300; // 5 minutes for read endpoints
 
 interface RequestOptions {
   method?: string;
+  redirect?: RequestRedirect;
   body?: unknown;
   cartToken?: string;
   cache?: RequestCache;
@@ -102,6 +103,7 @@ async function request<T>(
 
   const init: RequestInit & { next?: RequestOptions["next"] } = {
     method,
+    redirect: options.redirect,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   };
@@ -135,7 +137,7 @@ async function request<T>(
     // Other body errors are handled below as invalid API responses.
   }
 
-  if (!res.ok || !json || json.success === false) {
+  if (!res.ok || !json || json.success !== true) {
     const apiErr = json && json.success === false ? json.error : undefined;
     const error = new ApiRequestError(
       res.status,
@@ -395,16 +397,14 @@ export async function getOrder(id: string): Promise<Order> {
 export async function createReturn(input: CreateReturnInput): Promise<Return> {
   return request<Return>("/returns", {
     method: "POST",
+    redirect: "error",
     body: input,
     cache: "no-store",
   });
 }
 
 export async function notifyReturnInProcess(orderId: string): Promise<void> {
-  // In production this would hit your email provider.
-  console.log(
-    `[returnOrder] 📧 told customer their return for order ${orderId} is being processed`,
-  );
+  console.log(`[returnOrder] Simulated processing notification for order ${orderId}`);
 }
 
 export async function preauthorizeRefund(
@@ -412,6 +412,7 @@ export async function preauthorizeRefund(
 ): Promise<RefundPreauthorization> {
   return request<RefundPreauthorization>("/refunds/preauthorize", {
     method: "POST",
+    redirect: "error",
     body: { orderId },
     cache: "no-store",
   });

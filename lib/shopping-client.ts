@@ -15,6 +15,7 @@ export type ShoppingView = {
   phase: Phase;
   pendingText?: string;
   interruptedAssistantIds?: string[];
+  returnReferences?: Session["returnReferences"];
 };
 
 const submissionApi = "/api/chat";
@@ -98,6 +99,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   let pending: Pending | undefined;
   let terminal: Terminal | undefined;
   let interruptedAssistantIds: string[] = [];
+  let returnReferences: Session["returnReferences"] = [];
   let phase: Phase = "restoring";
   let lastTurnState: Session["lastTurnState"];
   let lifetime = new AbortController();
@@ -105,7 +107,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   function show(next: Phase) {
     phase = next;
     const visible = pending && chat?.messages.some(message => message.id === pending?.id);
-    publish({ chat, phase, interruptedAssistantIds, pendingText: visible ? undefined : pending?.text });
+    publish({ chat, phase, interruptedAssistantIds, returnReferences, pendingText: visible ? undefined : pending?.text });
   }
 
   function stop() {
@@ -149,6 +151,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
     transport.revision = session.revision;
     lastTurnState = session.lastTurnState;
     interruptedAssistantIds = session.interruptedAssistantIds ?? [];
+    returnReferences = session.returnReferences ?? [];
     transport.runId = session.activeTurn?.runId;
     chat.clearError();
     chat.messages = session.messages;

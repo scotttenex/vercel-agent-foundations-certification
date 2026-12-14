@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const shoppingToolNames = ["searchProducts", "getAllCategories", "getProductDetails"] as const;
+export const shoppingToolNames = ["searchProducts", "getAllCategories", "getProductDetails", "returnOrder"] as const;
 
 export const searchProductsInputSchema = z.object({
   search: z.string().trim().max(200).optional(),

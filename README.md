@@ -6,7 +6,7 @@ We are adding **two separate assistants to this existing shop**: a shopping assi
 
 - Start with [the assignment explained simply](docs/ASSIGNMENT.md): what we are building, the requirements to demonstrate, and a suggested build order.
 - Follow [local setup](docs/SETUP.md) for prerequisites, environment variables, and the first checks.
-- The storefront and chat shells come from Vercel's starter. Shopping chat streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Redis saves conversation history so refresh and reconnect can recover the same run. Admin, returns, sandbox computation, and memory follow later.
+- The storefront and chat shells come from Vercel's starter. Shopping chat streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Redis saves conversation history so refresh and reconnect can recover the same run. Full-order returns run in a separate background workflow with visible progress. Admin, sandbox computation, and memory follow later.
 - `origin` points to [our certification repository](https://github.com/scotttenex/vercel-agent-foundations-certification), connected to the existing `tenex/vercel-agent-foundations-certification` Vercel project. The source template is [Vercel's certification shop starter](https://github.com/vercel-partner-solutions/vercel-certification-shop).
 
 The checklist is derived from the assignment supplied in this conversation. It is not an official weighted scoring rubric. The starter notes below describe the upstream template.
@@ -16,7 +16,7 @@ A Next.js e-commerce app used as the hands-on project for the [Vercel Agent Foun
 The repo has two layers:
 
 1. **A working storefront** — products, search, product pages, cart, promotions, and categories, backed by the live Vercel Swag Store API. There is no local product or cart database; reads happen in Server Components and mutations go through Server Actions, so the deployment-protection secret never reaches the client.
-2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable category, paginated search and product/stock detail tools. Catalog results render as product cards and rich detail content. Cookie-owned Redis history and an authorized stream endpoint support recovery. Admin chat and return workflows remain starter stubs.
+2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable catalog tools. Catalog results render as product cards and rich detail content. Cookie-owned Redis history and an authorized stream endpoint support recovery. The return tool admits an independent workflow and displays its current status without blocking the next chat turn. Admin chat remains a starter stub.
 
 ## Tech stack
 
@@ -70,6 +70,9 @@ Standalone Upstash configuration can use `UPSTASH_REDIS_REST_URL` and `UPSTASH_R
 | `pnpm smoke:catalog-errors` | Run an isolated Workflow failure fixture; stop the normal dev server first |
 | `pnpm smoke:redis` | Exercise real Redis atomic reservations, ownership and idempotent completion in an isolated namespace |
 | `pnpm smoke:recovery` | Interrupt and resume live text/tool responses, then check saved history and foreign-session denial |
+| `RETURN_SMOKE_ORDER_ID=<demo-order> pnpm smoke:returns` | Create a real demo return and verify background processing, recovery and owner-only status |
+| `pnpm smoke:return-errors` | Run isolated durable return fixtures with effect counts; stop the normal dev server first |
+| `pnpm smoke:return-redis` | Verify real Redis return reservations, concurrent updates, fixed retention and ownership |
 
 Tests use Node's built-in test runner and the installed SDK/Next tooling.
 
@@ -98,7 +101,7 @@ lib/
   admin-actions.ts         # 'use server' admin login/logout
   agent.ts, tools.ts       # shopping WorkflowAgent and catalog tools
   shopping-*.ts            # session storage, admission, replay and client recovery
-  workflows/               # durable shopping chat; admin and return stubs
+  workflows/               # durable shopping chat and background returns; admin stub
 components/
   cart-*.tsx               # cart provider, button, and sheet (client)
   agent-chat.tsx, shopping-tool-result.tsx, ai-elements/ # shopping conversation
@@ -113,6 +116,16 @@ components/
 An HttpOnly cookie owns one anonymous shopping conversation, with a fixed 24-hour lifetime. Redis holds canonical UI messages, revisions and turn/run associations. Each submission carries one stable message ID and an expected revision. Atomic reservation rejects conflicting turns; Workflow's atomic admission hook maps retries of that message to the original run. Completed replies are saved by a durable step, including when no browser is connected.
 
 On refresh, the client loads saved history and replays only an active assistant response with its original message ID. Reconnect reads the existing workflow; it never posts the last user message as a new task. An ambiguous submission retains its original ID in browser session storage. An explicit Retry reconciles server history before resubmitting that ID if still necessary. Rejected invalid/full submissions stay terminal across refreshes. Interrupted replies retain a visible per-message marker, and unfinished text is omitted from later model context. Missing attached Workflow runs require New chat. New chat creates a new conversation; the previous workflow can finish independently. See [Slice 3 design and verification](docs/plans/slice-3-shopping-recovery.md) for limits and failure behavior.
+
+### Background returns
+
+`returnOrder` accepts an order ID and reason, then acknowledges confirmed admission to a separate Workflow run. Independent steps look up the order, invoke the supplied notification simulation, pre-authorize the refund and file a full-order return. Current progress is fetched from the cookie-owner-protected `/api/chat/returns/[id]` endpoint; saved chat tool results remain historical.
+
+An action reference is saved before admission, so a failed chat response can still restore status. Until a status read confirms admission, the recovered card shows an unconfirmed check. Unknown outcomes can be checked again without resubmitting the return. Repeated admissions can wake an old pending run through its original hook; status reads remain read-only.
+
+The action ledger uses the existing managed Redis and a fixed two-day retention. Repeated calls for one order in the same conversation reuse the action. Confirmed effects are reused across retries. Only the documented `RETURN_TEMPORARILY_UNAVAILABLE` filing rejection permits another write attempt. Without a verified upstream idempotency contract, lost responses and uncertain writes stop as `outcome_unknown` rather than risking duplicates. Pre-authorization is not an issued refund; notification is a log simulation, not email delivery. See [Slice 4 design and verification](docs/plans/slice-4-background-returns.md).
+
+The return smokes make Gateway calls and demo-store mutations. Supply an assigned demo order explicitly for `smoke:returns`; an order ending in `01` exercises the slow retry path. `smoke:return-errors` supplies its own store fixture and isolated Redis namespace. No extra service credentials or dependencies are required.
 
 ### Storefront & data layer
 

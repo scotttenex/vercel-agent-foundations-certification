@@ -7,10 +7,12 @@ export class ShoppingSessionError extends Error {
   status: number;
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
+type ReturnReference = { actionId: string; orderId: string };
 export type ShoppingTurn = {
   messageId: string; assistantId: string; fingerprint: string; historyCount: number;
   state: "starting" | "running" | "completed" | "failed"; runId?: string;
   wake?: { id: string; at: number };
+  returnReferences?: ReturnReference[];
 };
 export type ShoppingSession = {
   id: string; ownerHash: string; expiresAt: number; revision: number;
@@ -64,6 +66,22 @@ elseif op == 'attach' then
   if t.runId and t.runId ~= input.runId then return cjson.encode({status=409}) end
   t.runId = input.runId
   if t.state == 'starting' then t.state = 'running' end
+elseif op == 'reference-return' then
+  local t = s.turns[input.messageId]
+  if not t or s.activeMessageId ~= input.messageId or (t.state ~= 'starting' and t.state ~= 'running') then return cjson.encode({status=409}) end
+  for _, turn in pairs(s.turns) do
+    for _, ref in ipairs(turn.returnReferences or {}) do
+      if ref.actionId == input.actionId then
+        if ref.orderId ~= input.orderId then return cjson.encode({status=409}) end
+        return cjson.encode({session=s})
+      end
+    end
+  end
+  -- An assistant response is limited to 100 parts. References are metadata,
+  -- independent of the history revision and of the parent's eventual result.
+  t.returnReferences = t.returnReferences or {}
+  if #t.returnReferences >= 100 then return cjson.encode({status=413}) end
+  table.insert(t.returnReferences, {actionId=input.actionId, orderId=input.orderId})
 elseif op == 'wake' then
   local t = s.turns[input.messageId]
   if not t or t.runId ~= input.runId or s.activeMessageId ~= input.messageId or (t.state ~= 'starting' and t.state ~= 'running') then return cjson.encode({session=s}) end
@@ -138,6 +156,9 @@ export function sessionIdentity(cookie: string | undefined, id?: string) {
   return { id: match[1], ownerHash: hash(match[2]) };
 }
 export const readSession = (id: string, owner: string) => mutate("read", id, owner);
+export async function recordReturnReference(id: string, ownerHash: string, messageId: string, reference: ReturnReference) {
+  await mutate("reference-return", id, ownerHash, { messageId, actionId: reference.actionId, orderId: reference.orderId });
+}
 export async function reserveTurn(session: ShoppingSession, revision: number, message: ShoppingUIMessage) {
   const fingerprint = hash(JSON.stringify(message));
   const turn: ShoppingTurn = { messageId: message.id, assistantId: randomUUID(), fingerprint, historyCount: 0, state: "starting" };
@@ -159,7 +180,11 @@ export function publicSession(session: ShoppingSession) {
   const assistants = new Set(session.messages.filter(message => message.role === "assistant").map(message => message.id));
   const interruptedAssistantIds = Object.values(session.turns)
     .filter(turn => turn.state === "failed" && assistants.has(turn.assistantId)).map(turn => turn.assistantId);
+  const references = new Map<string, ReturnReference>();
+  for (const turn of Object.values(session.turns)) {
+    for (const { actionId, orderId } of turn.returnReferences ?? []) references.set(actionId, { actionId, orderId });
+  }
   return { id: session.id, revision: session.revision, messages: session.messages, expiresAt: session.expiresAt, lastTurnState: session.lastTurnState,
-    interruptedAssistantIds,
+    interruptedAssistantIds, returnReferences: [...references.values()],
     activeTurn: turn ? { messageId: turn.messageId, assistantId: turn.assistantId, runId: turn.runId, state: turn.state } : undefined };
 }
