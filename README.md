@@ -6,7 +6,7 @@ We are adding **two separate assistants to this existing shop**: a shopping assi
 
 - Start with [the assignment explained simply](docs/ASSIGNMENT.md): what we are building, the requirements to demonstrate, and a suggested build order.
 - Follow [local setup](docs/SETUP.md) for prerequisites, environment variables, and the first checks.
-- The storefront and chat shells come from Vercel's starter. The first shopping slice now streams real catalog answers through a durable workflow. Admin, returns, richer product UI, reconnect recovery, sandbox computation, and memory follow later.
+- The storefront and chat shells come from Vercel's starter. Shopping chat now streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Admin, returns, reconnect recovery, sandbox computation, and memory follow later.
 - `origin` points to [our certification repository](https://github.com/scotttenex/vercel-agent-foundations-certification), connected to the existing `tenex/vercel-agent-foundations-certification` Vercel project. The source template is [Vercel's certification shop starter](https://github.com/vercel-partner-solutions/vercel-certification-shop).
 
 The checklist is derived from the assignment supplied in this conversation. It is not an official weighted scoring rubric. The starter notes below describe the upstream template.
@@ -16,7 +16,7 @@ A Next.js e-commerce app used as the hands-on project for the [Vercel Agent Foun
 The repo has two layers:
 
 1. **A working storefront** — products, search, product pages, cart, promotions, and categories, backed by the live Vercel Swag Store API. There is no local product or cart database; reads happen in Server Components and mutations go through Server Actions, so the deployment-protection secret never reaches the client.
-2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and a durable catalog tool. Admin chat, return workflows, and the stream recovery endpoint remain starter stubs.
+2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable category, paginated search and product/stock detail tools. Catalog results render as product cards and rich detail content. Admin chat, return workflows, and the stream recovery endpoint remain starter stubs.
 
 ## Tech stack
 
@@ -59,8 +59,13 @@ Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking a
 | `pnpm dev` | Start the dev server on http://localhost:3000 |
 | `pnpm build` | Production build |
 | `pnpm start` | Serve the production build |
+| `pnpm test` | Run the local contract, failure and component tests |
+| `pnpm typecheck` | Check TypeScript without emitting files |
+| `pnpm smoke:shopping` | Verify a live shopping conversation and follow-up |
+| `pnpm smoke:catalog` | Verify live categories, pagination and product details |
+| `pnpm smoke:catalog-errors` | Run an isolated Workflow failure fixture; stop the normal dev server first |
 
-There is no test framework configured.
+Tests use Node's built-in test runner and the installed SDK/Next tooling.
 
 ## Project structure
 
@@ -72,7 +77,7 @@ app/
     products/[param]/      # /products/:idOrSlug — SSG product detail
   admin/                   # /admin dashboard + /admin/login (demo auth)
   api/
-    chat/route.ts          # customer chat — workshop stub (501)
+    chat/route.ts          # validated customer chat and durable streaming
     chat/[id]/stream/      # durable-agent stream resume — workshop stub (501)
     admin/chat/route.ts    # admin agent chat — workshop stub (501)
   layout.tsx               # synchronous root layout (keeps routes statically renderable)
@@ -84,11 +89,12 @@ lib/
   cart-actions.ts          # 'use server' cart mutations (updateTag('cart'))
   admin-auth.ts            # demo admin auth constants
   admin-actions.ts         # 'use server' admin login/logout
-  agent.ts, tools.ts       # shopping WorkflowAgent and catalog tool
+  agent.ts, tools.ts       # shopping WorkflowAgent and catalog tools
   workflows/               # durable shopping chat; admin and return stubs
 components/
   cart-*.tsx               # cart provider, button, and sheet (client)
-  agent-chat.tsx, admin-agent-chat.tsx, ai-elements/   # chat UI (workshop)
+  agent-chat.tsx, shopping-tool-result.tsx, ai-elements/ # shopping conversation
+  admin-agent-chat.tsx     # admin chat shell
   header, footer, product-*, promo-banner, category-showcase, ...
 ```
 
@@ -96,7 +102,7 @@ components/
 
 ### Storefront & data layer
 
-`lib/api.ts` is a typed `fetch` wrapper that talks to the live Swag Store API and injects the `BYPASS_SECRET`. It's server-only by convention. Read endpoints use ISR (`next: { revalidate: 300, tags: [...] }`); stock checks and all cart endpoints use `cache: 'no-store'`. Cart mutations run as Server Actions and call `updateTag('cart')`.
+`lib/api.ts` is a typed `fetch` wrapper that talks to the live Swag Store API and injects the `BYPASS_SECRET`. It's server-only by convention. Storefront catalog reads use ISR (`next: { revalidate: 300, tags: [...] }`); shopping agent reads, stock checks and all cart endpoints use `cache: 'no-store'`. Cart mutations run as Server Actions and call `updateTag('cart')`.
 
 The cart UUID issued by the API is stored in an `httpOnly` `cart_token` cookie (`lib/cart-token.ts`). `components/cart-provider.tsx` hydrates the cart on the client at mount and uses `useOptimistic` for snappy updates, so the root layout can stay synchronous and routes can render statically.
 
@@ -109,3 +115,5 @@ Render modes: `/` is **static** (`force-static`, `revalidate = 60`), `/products/
 ## Deployment
 
 Deploys to [Vercel](https://vercel.com). In the project's environment variables set `BYPASS_SECRET` (and `AI_GATEWAY_API_KEY` if you are using a provided key instead of Vercel OIDC). `images.remotePatterns` in `next.config.mjs` is whitelisted for the Vercel Blob hosts the API serves product images from — add hostnames there if the API starts returning images from a new domain.
+
+Shopping agent implementation and verification: [Slice 2 catalog notes](docs/plans/slice-2-catalog-and-product-details.md). Run `pnpm smoke:catalog` against a local dev server for the category → paginated browsing → product details demo.

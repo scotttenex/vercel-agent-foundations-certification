@@ -3,6 +3,7 @@ import test from "node:test";
 import { convertToModelMessages, safeValidateUIMessages } from "ai";
 import {
   isTransientCatalogStatus,
+  productDetailsInputSchema,
   searchProductsInputSchema,
   searchProductsOutputSchema,
   shoppingRequestSchema,
@@ -12,8 +13,8 @@ const user = { id: "u1", role: "user", parts: [{ type: "text", text: "Show me pr
 const request = messages => ({ id: "chat1", messages });
 
 test("catalog search supports browsing and bounded, trimmed queries", () => {
-  assert.deepEqual(searchProductsInputSchema.parse({}), { limit: 10 });
-  assert.deepEqual(searchProductsInputSchema.parse({ search: "  mug  ", limit: 2 }), { search: "mug", limit: 2 });
+  assert.deepEqual(searchProductsInputSchema.parse({}), { page: 1, limit: 10 });
+  assert.deepEqual(searchProductsInputSchema.parse({ search: "  mug  ", limit: 2 }), { search: "mug", page: 1, limit: 2 });
   for (const limit of [0, 21, 1.5, "10"]) {
     assert.equal(searchProductsInputSchema.safeParse({ limit }).success, false);
   }
@@ -72,4 +73,48 @@ test("a follow-up after an interrupted tool call has valid model history", async
   assert.equal(validated.success, true);
   const modelMessages = await convertToModelMessages(validated.data, { ignoreIncompleteToolCalls: true });
   assert.equal(modelMessages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === "tool-call")), false);
+});
+
+test("catalog filters and detail IDs reject invalid bounds", () => {
+  for (const page of [0, -1, 1.5, "2"]) assert.equal(searchProductsInputSchema.safeParse({ page }).success, false);
+  for (const category of ["", " ", "a".repeat(101)]) assert.equal(searchProductsInputSchema.safeParse({ category }).success, false);
+  assert.equal(productDetailsInputSchema.safeParse({ productId: " " }).success, false);
+  assert.equal(productDetailsInputSchema.safeParse({ productId: "x".repeat(201) }).success, false);
+});
+
+test("all known shopping tools support failed-call cleanup; admin tools stay blocked", () => {
+  for (const toolName of ["searchProducts", "getAllCategories", "getProductDetails"]) {
+    const parsed = shoppingRequestSchema.parse(request([
+      { id: "failed", role: "assistant", parts: [{ type: "dynamic-tool", toolName, state: "output-error" }] }, user,
+    ]));
+    assert.deepEqual(parsed.messages, [user]);
+    assert.equal(shoppingRequestSchema.safeParse(request([
+      { id: "result", role: "assistant", parts: [{ type: `tool-${toolName}` }] }, user,
+    ])).success, true);
+  }
+  assert.equal(shoppingRequestSchema.safeParse(request([
+    { id: "result", role: "assistant", parts: [{ type: "tool-getInventoryStock" }] }, user,
+  ])).success, false);
+});
+
+
+test("history cleanup cannot hide an invalid final role or duplicate IDs", () => {
+  const failed = { type: "dynamic-tool", toolName: "getProductDetails", state: "output-error" };
+  assert.equal(shoppingRequestSchema.safeParse(request([user, { id: "a1", role: "assistant", parts: [failed] }])).success, false);
+  assert.equal(shoppingRequestSchema.safeParse(request([
+    { id: "u1", role: "assistant", parts: [failed] }, user,
+  ])).success, false);
+});
+
+
+test("completed Slice 1 search history still validates and converts", async () => {
+  const messages = [
+    { id: "a1", role: "assistant", parts: [{ type: "tool-searchProducts", toolCallId: "old", state: "output-available", input: { limit: 2 }, output: {
+      products: [{ id: "p1", name: "Legacy Mug", price: 1250, currency: "usd", url: "/products/p1" }], limit: 2, notice: "Limited first-page selection",
+    } }] }, user,
+  ];
+  const validated = await safeValidateUIMessages({ messages, tools: { searchProducts: { inputSchema: searchProductsInputSchema, outputSchema: searchProductsOutputSchema } } });
+  assert.equal(validated.success, true);
+  const modelMessages = await convertToModelMessages(validated.data);
+  assert.ok(JSON.stringify(modelMessages).includes("Legacy Mug"));
 });

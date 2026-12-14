@@ -195,8 +195,12 @@ async function requestWithMeta<T, M>(
   let json: ApiResult<T, M> | undefined;
   try {
     json = (await res.json()) as ApiResult<T, M>;
-  } catch {
-    // ignore — handled below
+  } catch (err) {
+    if (res.ok && (err instanceof TypeError ||
+        (err instanceof Error && ["AbortError", "TimeoutError"].includes(err.name)))) {
+      console.error(`[api] ${method} ${path} response body network error`);
+      throw new ApiRequestError(0, "NETWORK_ERROR", `Network response failed: ${method} ${path}`);
+    }
   }
 
   if (!res.ok || !json || json.success === false) {
@@ -238,39 +242,50 @@ export interface GetProductsParams {
   featured?: boolean;
 }
 
-export async function getProducts(
-  params: GetProductsParams = {},
-  options: { cache?: "no-store" } = {},
-): Promise<Product[]> {
-  console.log("[getProducts]", params);
+function productsPath(params: GetProductsParams) {
   const qs = new URLSearchParams();
   if (params.page) qs.set("page", String(params.page));
   if (params.limit) qs.set("limit", String(params.limit));
   if (params.category) qs.set("category", params.category);
   if (params.search) qs.set("search", params.search);
-  if (params.featured !== undefined)
-    qs.set("featured", params.featured ? "true" : "false");
+  if (params.featured !== undefined) qs.set("featured", String(params.featured));
+  return qs.toString() ? `/products?${qs}` : "/products";
+}
 
-  const path = qs.toString() ? `/products?${qs}` : "/products";
-  return request<Product[]>(path, options.cache === "no-store"
+export async function getProducts(
+  params: GetProductsParams = {},
+  options: { cache?: "no-store" } = {},
+): Promise<Product[]> {
+  return request<Product[]>(productsPath(params), options.cache === "no-store"
     ? { cache: "no-store" }
     : { next: { revalidate: DEFAULT_REVALIDATE, tags: ["products"] } });
 }
 
-export async function getProductById(idOrSlug: string): Promise<Product> {
-  return request<Product>(`/products/${encodeURIComponent(idOrSlug)}`, {
-    next: {
-      revalidate: DEFAULT_REVALIDATE,
-      tags: ["products", `product:${idOrSlug}`],
-    },
-  });
+export async function getProductsPage(
+  params: GetProductsParams = {},
+  options: { cache?: "no-store" } = {},
+): Promise<{ products: Product[]; pagination: PaginationMeta }> {
+  const { data, meta } = await requestWithMeta<Product[], { pagination: PaginationMeta }>(
+    productsPath(params), options.cache === "no-store"
+      ? { cache: "no-store" }
+      : { next: { revalidate: DEFAULT_REVALIDATE, tags: ["products"] } },
+  );
+  return { products: data, pagination: meta.pagination };
 }
 
-export async function getCategories(): Promise<Category[]> {
-  console.log("[getCategories]");
-  return request<Category[]>("/categories", {
-    next: { revalidate: DEFAULT_REVALIDATE, tags: ["categories"] },
-  });
+export async function getProductById(
+  idOrSlug: string,
+  options: { cache?: "no-store" } = {},
+): Promise<Product> {
+  return request<Product>(`/products/${encodeURIComponent(idOrSlug)}`, options.cache === "no-store"
+    ? { cache: "no-store" }
+    : { next: { revalidate: DEFAULT_REVALIDATE, tags: ["products", `product:${idOrSlug}`] } });
+}
+
+export async function getCategories(options: { cache?: "no-store" } = {}): Promise<Category[]> {
+  return request<Category[]>("/categories", options.cache === "no-store"
+    ? { cache: "no-store" }
+    : { next: { revalidate: DEFAULT_REVALIDATE, tags: ["categories"] } });
 }
 
 export async function getPromotion(): Promise<Promotion | null> {

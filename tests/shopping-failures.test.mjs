@@ -39,7 +39,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
 } });
 const { POST } = await import(path("app/api/chat/route.ts"));
 const { shoppingTools } = await import(path("lib/tools.ts"));
-const { getProducts } = await import(path("lib/api.ts"));
+const { getProducts, getProductsPage } = await import(path("lib/api.ts"));
 const { catalogLookupText } = await import(path("lib/shopping-presentation.ts"));
 globalThis.fetch = async () => { throw new Error("Unexpected network access"); };
 fixture.start = async (flow, args) => {
@@ -95,7 +95,7 @@ test("explicit model stream errors fail the workflow and appear once", async () 
 });
 
 test("failure after a catalog lookup preserves its result and reports failure", async () => {
-  globalThis.fetch = async () => Response.json({ success: true, data: [] });
+  globalThis.fetch = async () => Response.json({ success: true, data: [], meta: { pagination: { page: 1, limit: 10, total: 0, totalPages: 0, hasNextPage: false, hasPreviousPage: false } } });
   let first = true;
   const { chat } = createChat(async () => {
     if (!first) return providerFailure(503)();
@@ -127,7 +127,7 @@ test("a dropped successful response retries and can recover", async () => {
   let reads = 0;
   globalThis.fetch = async () => ++reads === 1
     ? new Response(new ReadableStream({ start(controller) { controller.error(new TypeError(marker)); } }))
-    : Response.json({ success: true, data: [] });
+    : Response.json({ success: true, data: [], meta: { pagination: { page: 1, limit: 10, total: 0, totalPages: 0, hasNextPage: false, hasPreviousPage: false } } });
   fixture.metadata.attempt = 1;
   await assert.rejects(() => shoppingTools.searchProducts.execute({ limit: 10 }), RetryableError);
   fixture.metadata.attempt = 2;
@@ -140,7 +140,7 @@ test("agent catalog reads bypass the fetch cache; storefront caching stays intac
   const requests = [];
   globalThis.fetch = async (_url, init) => {
     requests.push(init);
-    return Response.json({ success: true, data: [] });
+    return Response.json({ success: true, data: [], meta: { pagination: { page: 1, limit: 10, total: 0, totalPages: 0, hasNextPage: false, hasPreviousPage: false } } });
   };
   await shoppingTools.searchProducts.execute({ limit: 10 });
   await getProducts({ limit: 10 });
@@ -194,4 +194,148 @@ test("an interrupted lookup stays interrupted after a successful follow-up", asy
   assert.equal(catalogLookupText(old, false), "Lookup interrupted. Please try again.");
   assert.equal(catalogLookupText({ type: "tool-searchProducts", state: "input-available" }, false), "Lookup interrupted. Please try again.");
   assert.equal(catalogLookupText({ type: "tool-searchProducts", state: "output-available", output: { products: [{}] } }, false), "Found 1 products in this selection.");
+});
+
+const pageMeta = (page = 1) => ({ pagination: { page, limit: 2, total: 4, totalPages: 2, hasNextPage: page < 2, hasPreviousPage: page > 1 } });
+const catalogProduct = id => ({ id, name: `Product ${id}`, price: 1250, currency: "USD", images: [], description: "A store product.", category: "fresh-category" });
+
+test("invalid details arguments produce a dynamic failure and still allow a follow-up", async () => {
+  let first = true;
+  const { chat } = createChat(async () => {
+    if (!first) return { stream: convertArrayToReadableStream([start, finish()]) };
+    first = false;
+    return { stream: convertArrayToReadableStream([
+      start, { type: "tool-call", toolCallId: "bad-details", toolName: "getProductDetails", input: "{}" }, finish("tool-calls"),
+    ]) };
+  });
+  globalThis.fetch = async () => { throw new Error("Invalid arguments must not reach the store"); };
+  await chat.sendMessage({ text: "Show product details" });
+  assert.equal(chat.status, "ready");
+  assert.equal(chat.error, undefined);
+  const failed = chat.messages.at(-1).parts.find(part => part.toolCallId === "bad-details");
+  assert.equal(failed.type, "dynamic-tool");
+  assert.equal(failed.toolName, "getProductDetails");
+  assert.equal(failed.state, "output-error");
+  fixture.model = new MockLanguageModelV4({ doStream: answer });
+  await chat.sendMessage({ text: "Please try again" });
+  assert.equal(chat.status, "ready");
+  assert.equal(chat.error, undefined);
+});
+
+test("live category slugs are discovered and filtered pages keep actual metadata", async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: new URL(url), init });
+    if (new URL(url).pathname.endsWith("/categories")) return Response.json({ success: true, data: [{ slug: "fresh-category", name: "New category", productCount: 4 }] });
+    return Response.json({ success: true, data: [catalogProduct("p3"), catalogProduct("p4")], meta: pageMeta(2) });
+  };
+  const categories = await shoppingTools.getAllCategories.execute({});
+  assert.equal(categories.categories[0].slug, "fresh-category");
+  const result = await shoppingTools.searchProducts.execute({ category: "fresh-category", search: "Product", page: 2, limit: 2 });
+  assert.deepEqual(result.pagination, pageMeta(2).pagination);
+  assert.deepEqual(result.products.map(p => p.id), ["p3", "p4"]);
+  const query = requests.at(-1).url.searchParams;
+  for (const [key, value] of Object.entries({ category: "fresh-category", search: "Product", page: "2", limit: "2" })) assert.equal(query.get(key), value);
+  assert.ok(requests.every(request => request.init.cache === "no-store"));
+});
+
+test("an unknown category makes no product lookup and returns useful guidance", async () => {
+  let reads = 0;
+  globalThis.fetch = async url => {
+    reads++;
+    assert.ok(new URL(url).pathname.endsWith("/categories"));
+    return Response.json({ success: true, data: [{ slug: "real", name: "Real", productCount: 1 }] });
+  };
+  const result = await shoppingTools.searchProducts.execute({ category: "invented", page: 1, limit: 2 });
+  assert.equal(reads, 1);
+  assert.ok(result.error);
+  assert.deepEqual(result.products, []);
+});
+
+test("missing pagination is an unavailable lookup, not an invented complete catalog", async () => {
+  globalThis.fetch = async () => Response.json({ success: true, data: [catalogProduct("p1")] });
+  const result = await shoppingTools.searchProducts.execute({ page: 1, limit: 2 });
+  assert.ok(result.error);
+  assert.equal(result.pagination, undefined);
+});
+
+test("the metadata reader retries a dropped body without changing the storefront array contract", async () => {
+  fixture.metadata.attempt = 1;
+  globalThis.fetch = async () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError(marker)); } }));
+  await assert.rejects(() => shoppingTools.searchProducts.execute({ page: 2, limit: 2 }), RetryableError);
+  globalThis.fetch = async () => Response.json({ success: true, data: [catalogProduct("p1")], meta: pageMeta() });
+  assert.ok(Array.isArray(await getProducts()));
+  assert.deepEqual((await getProductsPage()).pagination, pageMeta().pagination);
+});
+
+test("product details use a real ID, fresh stock and whitelist public fields", async () => {
+  const requests = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url: new URL(url), init });
+    return Response.json({ success: true, data: new URL(url).pathname.endsWith("/stock")
+      ? { productId: "p2", stock: 3, inStock: true, lowStock: true }
+      : { ...catalogProduct("p2"), internalCredential: marker } });
+  };
+  const result = await shoppingTools.getProductDetails.execute({ productId: "p2" });
+  assert.equal(result.product.id, "p2");
+  assert.equal(result.product.description, "A store product.");
+  assert.equal(result.stock.stock, 3);
+  assert.match(result.notice, /does not provide.*option/);
+  assert.ok(!JSON.stringify(result).includes(marker));
+  assert.deepEqual(requests.map(r => r.url.pathname), ["/api/products/p2", "/api/products/p2/stock"]);
+  assert.ok(requests.every(r => r.init.cache === "no-store"));
+});
+
+test("missing products do not trigger a stock lookup", async () => {
+  let reads = 0;
+  globalThis.fetch = async () => { reads++; return new Response("missing", { status: 404 }); };
+  const result = await shoppingTools.getProductDetails.execute({ productId: "missing" });
+  assert.equal(reads, 1);
+  assert.equal(result.product, null);
+  assert.match(result.error, /could not be found/);
+});
+
+test("stock failures retry, then retain product details with unknown availability", async () => {
+  globalThis.fetch = async url => new URL(url).pathname.endsWith("/stock")
+    ? new Response("private upstream error", { status: 503 })
+    : Response.json({ success: true, data: catalogProduct("p2") });
+  fixture.metadata.attempt = 1;
+  await assert.rejects(() => shoppingTools.getProductDetails.execute({ productId: "p2" }), RetryableError);
+  fixture.metadata.attempt = fixture.metadata.maxAttempts;
+  const result = await shoppingTools.getProductDetails.execute({ productId: "p2" });
+  assert.equal(result.product.id, "p2");
+  assert.equal(result.stock, null);
+  assert.match(result.stockError, /unknown/);
+  fixture.metadata.attempt = 1;
+});
+
+test("mismatched stock records cannot become availability for another product", async () => {
+  globalThis.fetch = async url => Response.json({ success: true, data: new URL(url).pathname.endsWith("/stock")
+    ? { productId: "someone-else", stock: 10, inStock: true, lowStock: false } : catalogProduct("p2") });
+  const result = await shoppingTools.getProductDetails.execute({ productId: "p2" });
+  assert.equal(result.stock, null);
+  assert.ok(result.stockError);
+});
+
+test("category outages retry and then return a sanitized unavailable result", async () => {
+  globalThis.fetch = async () => Response.json({ success: false, error: { message: marker } }, { status: 503 });
+  fixture.metadata.attempt = 1;
+  await assert.rejects(() => shoppingTools.getAllCategories.execute({}), RetryableError);
+  fixture.metadata.attempt = fixture.metadata.maxAttempts;
+  const result = await shoppingTools.getAllCategories.execute({});
+  assert.deepEqual(result.categories, []);
+  assert.ok(result.error);
+  assert.ok(!JSON.stringify(result).includes(marker));
+  fixture.metadata.attempt = 1;
+});
+
+
+test("mismatched product records fail before any stock lookup", async () => {
+  let reads = 0;
+  globalThis.fetch = async () => { reads++; return Response.json({ success: true, data: catalogProduct("p1") }); };
+  const result = await shoppingTools.getProductDetails.execute({ productId: "p2" });
+  assert.equal(reads, 1);
+  assert.equal(result.product, null);
+  assert.equal(result.stock, null);
+  assert.ok(result.error);
 });

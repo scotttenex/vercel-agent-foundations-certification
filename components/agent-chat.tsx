@@ -1,10 +1,9 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
-import { useChat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
+import { useRef, useState } from "react";
+import { useChat, type Chat } from "@ai-sdk/react";
 import type { ShoppingUIMessage } from "@/lib/agent";
-import { catalogLookupText } from "@/lib/shopping-presentation";
+import { ShoppingToolResult } from "@/components/shopping-tool-result";
 import {
   Conversation,
   ConversationContent,
@@ -22,11 +21,10 @@ import {
   PromptInputTools,
 } from "@/components/ai-elements/prompt-input";
 
-export function AgentChat() {
+export function AgentChat({ chat, onProductNavigate }: { chat: Chat<ShoppingUIMessage>; onProductNavigate: () => void }) {
   const [input, setInput] = useState("");
   const submitting = useRef(false);
-  const transport = useMemo(() => new DefaultChatTransport<ShoppingUIMessage>({ api: "/api/chat" }), []);
-  const { messages, sendMessage, status, error, clearError, setMessages } = useChat<ShoppingUIMessage>({ transport });
+  const { messages, sendMessage, status, error, clearError, setMessages } = useChat({ chat });
   const busy = status === "submitted" || status === "streaming";
 
   const handleSubmit = async (message: PromptInputMessage) => {
@@ -60,9 +58,8 @@ export function AgentChat() {
                   if (part.type === "text") {
                     return <MessageResponse key={`${message.id}-${index}`}>{part.text}</MessageResponse>;
                   }
-                  if (part.type === "tool-searchProducts") {
-                    const text = catalogLookupText(part, busy && message.id === messages.at(-1)?.id);
-                    return <p key={part.toolCallId} role="status" className="rounded-md border px-3 py-2 text-sm text-muted-foreground">{text}</p>;
+                  if (part.type === "tool-searchProducts" || part.type === "tool-getAllCategories" || part.type === "tool-getProductDetails" || part.type === "dynamic-tool") {
+                    return <ShoppingToolResult key={part.toolCallId} part={part} active={busy && message.id === messages.at(-1)?.id} onProductNavigate={onProductNavigate} />;
                   }
                   return null;
                 })}
