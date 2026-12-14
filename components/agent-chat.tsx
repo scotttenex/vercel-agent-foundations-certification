@@ -1,8 +1,6 @@
-"use client";
-
-import { useRef, useState } from "react";
-import { useChat, type Chat } from "@ai-sdk/react";
-import type { ShoppingUIMessage } from "@/lib/agent";
+import { useState } from "react";
+import { useChat } from "@ai-sdk/react";
+import type { ShoppingView } from "@/lib/shopping-client";
 import { ShoppingToolResult } from "@/components/shopping-tool-result";
 import {
   Conversation,
@@ -21,30 +19,62 @@ import {
   PromptInputTools,
 } from "@/components/ai-elements/prompt-input";
 
-export function AgentChat({ chat, onProductNavigate }: { chat: Chat<ShoppingUIMessage>; onProductNavigate: () => void }) {
+type NoticeProps = Pick<ShoppingView, "phase" | "pendingText"> & { onRetry: () => void };
+
+const notices = {
+  restoring: "Restoring your chat…",
+  resetting: "Starting a new chat…",
+  reconnecting: "Reconnecting to your chat…",
+  sending: "Finding an answer…",
+  pending: "This message hasn’t been confirmed. Retry to check and send it if needed.",
+  disconnected: "We lost the connection. Retry to check your chat.",
+  failed: "We couldn’t finish that response. You can send another message.",
+  expired: "This chat has expired. Start a new chat to continue.",
+  full: "This chat is full. Start a new chat to continue.",
+  "storage-error": "We couldn’t save your message. Enable browser storage and retry.",
+  "reset-error": "We couldn’t start a new chat. Select New chat to try again.",
+};
+
+export function ShoppingNotice({ phase, pendingText, onRetry }: NoticeProps) {
+  if (phase === "ready") return null;
+  if (phase === "restoring" || phase === "resetting" || phase === "reconnecting" || phase === "sending") {
+    return <p role="status" className="text-sm text-muted-foreground">{notices[phase]}</p>;
+  }
+  return (
+    <div role="alert" className="space-y-2 text-sm">
+      <p className="text-destructive">{notices[phase]}</p>
+      {pendingText && <p className="whitespace-pre-wrap wrap-anywhere">{pendingText}</p>}
+      {(phase === "pending" || phase === "disconnected" || phase === "storage-error") && (
+        <button type="button" className="underline underline-offset-4" onClick={onRetry}>Retry</button>
+      )}
+    </div>
+  );
+}
+
+type AgentChatProps = NoticeProps & {
+  chat: NonNullable<ShoppingView["chat"]>;
+  onSend: (text: string) => Promise<void>;
+  onProductNavigate: () => void;
+};
+
+export function AgentChat({ chat, phase, pendingText, onSend, onRetry, onProductNavigate }: AgentChatProps) {
   const [input, setInput] = useState("");
-  const submitting = useRef(false);
-  const { messages, sendMessage, status, error, clearError, setMessages } = useChat({ chat });
+  const { messages, status } = useChat({ chat });
   const busy = status === "submitted" || status === "streaming";
+  const disabled = busy || (phase !== "ready" && phase !== "failed");
 
   const handleSubmit = async (message: PromptInputMessage) => {
     const text = message.text.trim();
-    if (!text || busy || submitting.current) return;
-    submitting.current = true;
-    clearError();
+    if (!text || disabled) return;
     setInput("");
-    try {
-      await sendMessage({ text });
-    } finally {
-      submitting.current = false;
-    }
+    await onSend(text);
   };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <Conversation className="flex-1" aria-label="Shopping conversation">
         <ConversationContent>
-          {messages.length === 0 && (
+          {messages.length === 0 && phase === "ready" && (
             <ConversationEmptyState
               title="Find something you’ll love"
               description={'Ask about our products. Try “Show me some products,” then ask a follow-up.'}
@@ -66,16 +96,10 @@ export function AgentChat({ chat, onProductNavigate }: { chat: Chat<ShoppingUIMe
               </MessageContent>
             </Message>
           ))}
-          {busy && <p role="status" className="text-sm text-muted-foreground">{status === "submitted" ? "Finding an answer…" : "Replying…"}</p>}
-          {error && (
-            <div role="alert" className="space-y-2 text-sm">
-              <p className="text-destructive">We couldn’t finish that response. Try another message or start a new chat.</p>
-              <button type="button" className="underline underline-offset-4" onClick={() => {
-                setMessages([]);
-                clearError();
-                setInput("");
-              }}>Start a new chat</button>
-            </div>
+          {status === "streaming" ? (
+            <p role="status" className="text-sm text-muted-foreground">Replying…</p>
+          ) : (
+            <ShoppingNotice phase={phase} pendingText={pendingText} onRetry={onRetry} />
           )}
         </ConversationContent>
         <ConversationScrollButton />
@@ -89,7 +113,7 @@ export function AgentChat({ chat, onProductNavigate }: { chat: Chat<ShoppingUIMe
               value={input}
               onChange={event => setInput(event.currentTarget.value)}
               placeholder="Ask about products"
-              disabled={busy}
+              disabled={disabled}
               maxLength={4000}
             />
           </PromptInputBody>
@@ -98,7 +122,7 @@ export function AgentChat({ chat, onProductNavigate }: { chat: Chat<ShoppingUIMe
             <PromptInputSubmit
               aria-label="Send message"
               status={status}
-              disabled={busy || !input.trim()}
+              disabled={disabled || !input.trim()}
             />
           </PromptInputFooter>
         </PromptInput>

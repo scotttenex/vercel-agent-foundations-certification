@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { createShoppingUIStream, isAllowedShoppingOrigin } from "../lib/shopping-http.ts";
+import { createShoppingUIStream, createShoppingReplayStream, isAllowedShoppingOrigin } from "../lib/shopping-http.ts";
 
 const parts = [
   { type: "text-start", id: "t" },
@@ -10,6 +10,21 @@ const parts = [
   { type: "finish" },
 ];
 const readable = chunks => new ReadableStream({ start(controller) { chunks.forEach(chunk => controller.enqueue(chunk)); controller.close(); } });
+
+test("failed terminal replay drains the persisted tail and preserves every UI cursor", async () => {
+  const raw = parts.slice(0, 3);
+  function persisted() {
+    const stream = new ReadableStream({ start(controller) { raw.forEach(part => controller.enqueue(part)); } });
+    stream.getTailIndex = async () => raw.length - 1;
+    return { readable: stream, returnValue: Promise.reject(new Error("private marker")) };
+  }
+  const full = await Array.fromAsync(createShoppingReplayStream(persisted(), "stable"));
+  assert.equal(full.filter(chunk => chunk.type === "error").length, 1);
+  assert.ok(full.some(chunk => chunk.type === "text-delta"));
+  for (let cursor = 0; cursor <= full.length; cursor++) {
+    assert.deepEqual(await Array.fromAsync(createShoppingReplayStream(persisted(), "stable", cursor)), full.slice(cursor));
+  }
+});
 
 test("text streams before run completion, but the finish waits for its outcome", async () => {
   const completion = Promise.withResolvers();

@@ -1,61 +1,31 @@
-import { createUIMessageStreamResponse, safeValidateUIMessages } from "ai";
-import { start } from "workflow/api";
-import type { ShoppingUIMessage } from "@/lib/agent";
-import { shoppingRequestSchema } from "@/lib/shopping-contract";
-import { createShoppingUIStream, isAllowedShoppingOrigin } from "@/lib/shopping-http";
-import { shoppingTools } from "@/lib/tools";
-import { chatFlow } from "@/lib/workflows/chat-flow";
+import { createUIMessageStreamResponse } from "ai";
+import { after } from "next/server";
+import { createShoppingReplayStream } from "@/lib/shopping-http";
+import { reserveTurn, ShoppingSessionError } from "@/lib/shopping-session";
+import { ensureShoppingRun, reconcileShoppingSession } from "@/lib/shopping-runs";
+import { ownedShoppingSession, readShoppingBody, shoppingSubmissionSchema, shoppingError } from "@/lib/shopping-request";
 
 export const maxDuration = 300;
-const MAX_BODY_BYTES = 128 * 1024;
-
 export async function POST(request: Request) {
-  const origin = request.headers.get("origin");
-  if (!isAllowedShoppingOrigin(origin, request.url, process.env.NODE_ENV === "development")) {
-    return new Response("This chat request is not allowed.", { status: 403 });
-  }
-  if (!request.headers.get("content-type")?.includes("application/json")) {
-    return new Response("Send a JSON chat request.", { status: 415 });
-  }
-
-  let body: unknown;
   try {
-    const reader = request.body?.getReader();
-    if (!reader) return new Response("A message is required.", { status: 400 });
-    let size = 0;
-    const chunks: Uint8Array[] = [];
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_BODY_BYTES) {
-        await reader.cancel();
-        return new Response("This conversation is too long. Please start a new chat.", { status: 413 });
-      }
-      chunks.push(value);
-    }
-    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    return new Response("Send a valid chat request.", { status: 400 });
-  }
-
-  const parsed = shoppingRequestSchema.safeParse(body);
-  if (!parsed.success) return new Response("Send a valid shopping message.", { status: 400 });
-
-  const validated = await safeValidateUIMessages<ShoppingUIMessage>({
-    messages: parsed.data.messages,
-    tools: shoppingTools,
-  });
-  if (!validated.success) return new Response("This conversation contains an invalid message.", { status: 400 });
-
-  try {
-    const run = await start(chatFlow, [validated.data]);
-    console.info("[shopping.chat.started]", { runId: run.runId });
+    const parsed = shoppingSubmissionSchema.safeParse(await readShoppingBody(request));
+    if (!parsed.success) throw new ShoppingSessionError(400, "Send a valid shopping message.");
+    const { id, expectedRevision, message } = parsed.data;
+    let session = await ownedShoppingSession(id);
+    session = await reconcileShoppingSession(session);
+    const admission = (async () => {
+      const reserved = await reserveTurn(session, expectedRevision, message);
+      const turn = reserved.turns[message.id];
+      return { session: reserved, turn, run: await ensureShoppingRun(reserved, turn) };
+    })();
+    // Keep admission alive if the stream's connection is cancelled. Recovery
+    // also reconciles a reservation after a process crash or ambiguous start.
+    after(() => admission.then(() => {}, () => {}));
+    const accepted = await admission;
+    const { turn, run } = accepted;
     return createUIMessageStreamResponse({
-      stream: createShoppingUIStream(run),
-      headers: { "x-workflow-run-id": run.runId, "Cache-Control": "no-store" },
+      stream: createShoppingReplayStream(run, turn.assistantId),
+      headers: { "x-workflow-run-id": run.runId, "x-shopping-revision": String(accepted.session.revision), "Cache-Control": "no-store" },
     });
-  } catch {
-    return new Response("Shopping chat is temporarily unavailable. Please try again later.", { status: 503 });
-  }
+  } catch (error) { return shoppingError(error); }
 }

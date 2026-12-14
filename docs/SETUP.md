@@ -35,10 +35,15 @@ The project already exists. Keep its provided `API_BASE_URL` and `BYPASS_SECRET`
 | `BYPASS_SECRET` | Assigned server-side store API access value; preserve the existing project value. |
 | `VERCEL_OIDC_TOKEN` | Local authentication for AI Gateway and Sandbox, pulled by the CLI. Local tokens expire after approximately 12 hours. |
 | `AI_GATEWAY_API_KEY` | Optional alternative for Gateway. Not needed for the verified OIDC setup. If chosen, configure the intended Vercel environments too. |
+| `KV_REST_API_URL` | Managed Redis REST URL, injected by the connected `ship-shop-chat` Upstash Marketplace resource. |
+| `KV_REST_API_TOKEN` | Server-only Redis write token. Do not use `KV_REST_API_READ_ONLY_TOKEN` for history writes. |
+| `SHOPPING_REDIS_NAMESPACE` | Optional fixture isolation override. Normal keys separate Development, Production and Preview branches. |
 | `WORKFLOW_TEST_FAIL_ONCE` | Optional local retry demonstration; active only in development. Do not set it on Vercel. |
 | `NEXT_PUBLIC_SITE_URL` | Optional public metadata URL; not a secret. |
 
 Refresh authentication with `vercel env pull .env.local --environment development`, then restart the development server. Vercel deployments receive runtime OIDC authentication automatically.
+
+Shopping history uses managed Redis through Vercel Marketplace. The existing `ship-shop-chat` resource is connected to this project's Development, Preview and Production environments; pulling the environment retrieves its configuration. For a separate project, connect an Upstash Redis resource in Vercel Storage before running the chat. Standalone `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` aliases are also accepted. No additional Redis client package is required.
 
 ## Install and run
 
@@ -51,7 +56,7 @@ Open `http://localhost:3000`. Verify products load from the real API. Visit `/ad
 
 ## Workflow development
 
-`next.config.mjs` wraps the existing configuration with `withWorkflow` from `workflow/next`, enabling the compiler and internal routes. The installed Next.js integration uses the local world and stores state in `.next/workflow-data/`. No separate database service is needed for local development. The standalone local-world default is `.workflow-data/`; keep either directory out of Git.
+`next.config.mjs` wraps the existing configuration with `withWorkflow` from `workflow/next`, enabling the compiler and internal routes. The installed Next.js integration uses the local world and stores workflow state in `.next/workflow-data/`; conversation history separately uses the connected Redis resource. The standalone local-world default is `.workflow-data/`; keep either directory out of Git. Deleting local workflow state makes its old runs unavailable even if their Redis session has not yet expired.
 
 With the dev server running, use the same directory as Next.js for the queue health check:
 
@@ -86,4 +91,4 @@ Stop the dev server before a production build so both processes do not write to 
 
 ## Remaining work
 
-See [the slice plan](plans/store-agents-slices.md) and [the assignment checklist](ASSIGNMENT.md). The first durable shopping conversation and catalog search are implemented; see [slice 1](plans/slice-1-durable-shopping-chat.md) for its checks and limits. Rich product UI, returns, reconnect recovery, admin tools/computation/memory, and their behavioral checks remain to be built. Review starter authentication and secret handling during that implementation. Make the repository public before submitting it.
+See [the slice plan](plans/store-agents-slices.md) and [the assignment checklist](ASSIGNMENT.md). Durable shopping chat, rich catalog UI and [refresh/reconnect recovery](plans/slice-3-shopping-recovery.md) are implemented. Returns and admin tools/computation/memory remain to be built. Review starter authentication and secret handling during that implementation. Make the repository public before submitting it.

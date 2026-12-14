@@ -1,10 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Chat } from "@ai-sdk/react";
-import { DefaultChatTransport } from "ai";
-import type { ShoppingUIMessage } from "@/lib/agent";
-import { AgentChat } from "@/components/agent-chat";
+import { createShoppingClient, type ShoppingView } from "@/lib/shopping-client";
+import { AgentChat, ShoppingNotice } from "@/components/agent-chat";
 import {
   Sidebar,
   SidebarContent,
@@ -14,20 +12,48 @@ import {
 
 export function AgentSidebar() {
   const { isMobile, setOpenMobile } = useSidebar();
-  const [chat] = useState(() => new Chat<ShoppingUIMessage>({
-    transport: new DefaultChatTransport({ api: "/api/chat" }),
-  }));
-  useEffect(() => () => { void chat.stop(); }, [chat]);
+  const [view, setView] = useState<ShoppingView>({ phase: "restoring" });
+  const [client] = useState(() => createShoppingClient(setView));
+
+  useEffect(() => {
+    // Skip Strict Mode's discarded mount before creating a cookie session.
+    let mounted = true;
+    queueMicrotask(() => { if (mounted) void client.restore(); });
+    return () => {
+      mounted = false;
+      client.stop();
+    };
+  }, [client]);
 
   return (
     <Sidebar side="right" collapsible="offcanvas">
-      <SidebarHeader>
-        <div className="px-2 py-1.5 text-sm font-semibold">
-          Ship It Shop Agent
-        </div>
+      <SidebarHeader className="flex-row items-center justify-between px-4">
+        <div className="py-1.5 text-sm font-semibold">Ship It Shop Agent</div>
+        <button
+          type="button"
+          className="text-sm underline underline-offset-4 disabled:opacity-50"
+          disabled={view.phase === "restoring" || view.phase === "resetting"}
+          onClick={client.reset}
+        >
+          New chat
+        </button>
       </SidebarHeader>
       <SidebarContent className="overflow-hidden p-0">
-        <AgentChat chat={chat} onProductNavigate={() => { if (isMobile) setOpenMobile(false); }} />
+        {view.chat && view.phase !== "expired" && view.phase !== "resetting" && view.phase !== "reset-error" ? (
+          <AgentChat
+            key={view.chat.id}
+            chat={view.chat}
+            phase={view.phase}
+            pendingText={view.pendingText}
+            onSend={client.send}
+            onRetry={client.retry}
+            onProductNavigate={() => { if (isMobile) setOpenMobile(false); }}
+          />
+        ) : (
+          <div className="p-4">
+            <ShoppingNotice phase={view.phase} onRetry={client.retry} />
+          </div>
+        )}
       </SidebarContent>
     </Sidebar>
   );

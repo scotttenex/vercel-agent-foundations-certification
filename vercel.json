@@ -1,0 +1,6 @@
+{
+  "functions": {
+    "app/api/chat/route.ts": { "supportsCancellation": true },
+    "app/api/chat/[id]/stream/route.ts": { "supportsCancellation": true }
+  }
+}
