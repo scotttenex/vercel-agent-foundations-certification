@@ -63,6 +63,8 @@ Implementation and verification: [Slice 2 notes](slice-2-catalog-and-product-det
 
 ## Slice 3 — refresh/reconnect the same shopping run
 
+Implementation and verification: [Slice 3 notes](slice-3-shopping-recovery.md).
+
 **Outcome:** A customer refreshes during a response and resumes the same conversation without duplicate work or repeated content.
 **Scope:** `app/api/chat/[id]/stream/route.ts`, shopping POST route/workflow/client; minimal run/message/cursor persistence adapter if supported infrastructure requires one. Determine transport HTTP semantics from installed types rather than preserving the stub's POST by assumption.
 **Prerequisites:** Slice 1; run identity and message identifiers agreed before adding return actions.

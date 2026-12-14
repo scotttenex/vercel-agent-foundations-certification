@@ -6,7 +6,7 @@ We are adding **two separate assistants to this existing shop**: a shopping assi
 
 - Start with [the assignment explained simply](docs/ASSIGNMENT.md): what we are building, the requirements to demonstrate, and a suggested build order.
 - Follow [local setup](docs/SETUP.md) for prerequisites, environment variables, and the first checks.
-- The storefront and chat shells come from Vercel's starter. Shopping chat now streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Admin, returns, reconnect recovery, sandbox computation, and memory follow later.
+- The storefront and chat shells come from Vercel's starter. Shopping chat streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Redis saves conversation history so refresh and reconnect can recover the same run. Admin, returns, sandbox computation, and memory follow later.
 - `origin` points to [our certification repository](https://github.com/scotttenex/vercel-agent-foundations-certification), connected to the existing `tenex/vercel-agent-foundations-certification` Vercel project. The source template is [Vercel's certification shop starter](https://github.com/vercel-partner-solutions/vercel-certification-shop).
 
 The checklist is derived from the assignment supplied in this conversation. It is not an official weighted scoring rubric. The starter notes below describe the upstream template.
@@ -16,7 +16,7 @@ A Next.js e-commerce app used as the hands-on project for the [Vercel Agent Foun
 The repo has two layers:
 
 1. **A working storefront** — products, search, product pages, cart, promotions, and categories, backed by the live Vercel Swag Store API. There is no local product or cart database; reads happen in Server Components and mutations go through Server Actions, so the deployment-protection secret never reaches the client.
-2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable category, paginated search and product/stock detail tools. Catalog results render as product cards and rich detail content. Admin chat, return workflows, and the stream recovery endpoint remain starter stubs.
+2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable category, paginated search and product/stock detail tools. Catalog results render as product cards and rich detail content. Cookie-owned Redis history and an authorized stream endpoint support recovery. Admin chat and return workflows remain starter stubs.
 
 ## Tech stack
 
@@ -48,9 +48,13 @@ Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking a
 | `BYPASS_SECRET` | Yes | Vercel deployment-protection bypass secret. Sent as the `x-vercel-protection-bypass` header (and query param) on every Swag Store API call. Server-only — never give it a `NEXT_PUBLIC_` prefix. |
 | `API_BASE_URL` | No | Override the backend API base URL. Defaults to `https://vercel-agentic-swag-store-api.vercel.app/api`. |
 | `AI_GATEWAY_API_KEY` | Optional (local) | Vercel AI Gateway API key. Not needed when linked to a Vercel project via `vercel link` / OIDC. |
+| `KV_REST_API_URL` | Yes | Managed Redis REST URL, injected by the connected Vercel Marketplace integration. |
+| `KV_REST_API_TOKEN` | Yes | Server-only Redis write token. The read-only token cannot update chat history. |
+| `SHOPPING_REDIS_NAMESPACE` | No | Isolate integration fixtures. Defaults to the Vercel environment and, for previews, a hash of the Git branch. |
 | `NEXT_PUBLIC_SITE_URL` | No | Public site URL used for metadata. Defaults to `http://localhost:3000`. |
 
 `.env.local` is gitignored; `.env.example` is the redacted template.
+Standalone Upstash configuration can use `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` instead. The linked project has the `ship-shop-chat` managed Redis resource connected to Development, Preview and Production. Pull the environment after linking; never copy credentials into source.
 
 ## Scripts
 
@@ -64,6 +68,8 @@ Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking a
 | `pnpm smoke:shopping` | Verify a live shopping conversation and follow-up |
 | `pnpm smoke:catalog` | Verify live categories, pagination and product details |
 | `pnpm smoke:catalog-errors` | Run an isolated Workflow failure fixture; stop the normal dev server first |
+| `pnpm smoke:redis` | Exercise real Redis atomic reservations, ownership and idempotent completion in an isolated namespace |
+| `pnpm smoke:recovery` | Interrupt and resume live text/tool responses, then check saved history and foreign-session denial |
 
 Tests use Node's built-in test runner and the installed SDK/Next tooling.
 
@@ -78,7 +84,8 @@ app/
   admin/                   # /admin dashboard + /admin/login (demo auth)
   api/
     chat/route.ts          # validated customer chat and durable streaming
-    chat/[id]/stream/      # durable-agent stream resume — workshop stub (501)
+    chat/session/         # initialize, restore or explicitly reset cookie-owned history
+    chat/[id]/stream/      # authorized durable-agent replay, with UI chunk cursor
     admin/chat/route.ts    # admin agent chat — workshop stub (501)
   layout.tsx               # synchronous root layout (keeps routes statically renderable)
 lib/
@@ -90,6 +97,7 @@ lib/
   admin-auth.ts            # demo admin auth constants
   admin-actions.ts         # 'use server' admin login/logout
   agent.ts, tools.ts       # shopping WorkflowAgent and catalog tools
+  shopping-*.ts            # session storage, admission, replay and client recovery
   workflows/               # durable shopping chat; admin and return stubs
 components/
   cart-*.tsx               # cart provider, button, and sheet (client)
@@ -99,6 +107,12 @@ components/
 ```
 
 ## How it works
+
+### Shopping recovery
+
+An HttpOnly cookie owns one anonymous shopping conversation, with a fixed 24-hour lifetime. Redis holds canonical UI messages, revisions and turn/run associations. Each submission carries one stable message ID and an expected revision. Atomic reservation rejects conflicting turns; Workflow's atomic admission hook maps retries of that message to the original run. Completed replies are saved by a durable step, including when no browser is connected.
+
+On refresh, the client loads saved history and replays only an active assistant response with its original message ID. Reconnect reads the existing workflow; it never posts the last user message as a new task. An ambiguous submission retains its original ID in browser session storage. An explicit Retry reconciles server history before resubmitting that ID if still necessary. Rejected invalid/full submissions stay terminal across refreshes. Interrupted replies retain a visible per-message marker, and unfinished text is omitted from later model context. Missing attached Workflow runs require New chat. New chat creates a new conversation; the previous workflow can finish independently. See [Slice 3 design and verification](docs/plans/slice-3-shopping-recovery.md) for limits and failure behavior.
 
 ### Storefront & data layer
 

@@ -14,7 +14,9 @@
     "typecheck": "tsc --noEmit",
     "smoke:shopping": "node scripts/smoke-shopping.mjs",
     "smoke:catalog-errors": "node scripts/smoke-catalog-errors.mjs",
-    "smoke:catalog": "node scripts/smoke-catalog.mjs"
+    "smoke:catalog": "node scripts/smoke-catalog.mjs",
+    "smoke:redis": "node --env-file=.env.local scripts/smoke-redis.mjs",
+    "smoke:recovery": "node scripts/smoke-recovery.mjs"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.196",

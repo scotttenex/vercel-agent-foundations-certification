@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import { NextRequest } from "next/server.js";
 import { WorkflowAgent } from "@ai-sdk/workflow";
 import { Chat } from "@ai-sdk/react";
-import { APICallError, DefaultChatTransport } from "ai";
+import { APICallError } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import { RetryableError } from "workflow";
 
-// Exercise the real route, agent, tool and API helper, replacing only the
-// provider and durable runtime. No network or credentials are needed.
+// Run the real workflow, UI transform, agent and tools without a durable
+// context. The authenticated routes and persistence run in shopping-recovery.
 process.env.NODE_ENV = "development";
 process.env.WORKFLOW_TEST_FAIL_ONCE = "";
 process.env.API_BASE_URL = "https://fixture.invalid/api";
@@ -19,11 +18,8 @@ const path = relative => new URL(relative, new URL("../", import.meta.url)).href
 const moduleSource = source => ({ url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true });
 const fixture = globalThis.shipShopFixture = { Agent: WorkflowAgent, RetryableError, metadata: { stepId: "fixture", attempt: 1, maxAttempts: 3 }, runs: 0 };
 registerHooks({ resolve(specifier, context, nextResolve) {
-  if (specifier === "workflow/api" && context.parentURL === path("app/api/chat/route.ts")) {
-    return moduleSource("export const start=(...args)=>globalThis.shipShopFixture.start(...args)");
-  }
   if (specifier === "workflow" && context.parentURL === path("lib/workflows/chat-flow.ts")) {
-    return moduleSource("export const getWritable=()=>globalThis.shipShopFixture.writable");
+    return moduleSource("export const getWritable=()=>globalThis.shipShopFixture.writable; export function getWorkflowMetadata(){ throw Error('Unexpected durable context') }");
   }
   if (specifier === "workflow" && context.parentURL === path("lib/tools.ts")) {
     return moduleSource("export const RetryableError=globalThis.shipShopFixture.RetryableError; export const getStepMetadata=()=>globalThis.shipShopFixture.metadata");
@@ -37,37 +33,36 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   }
   return nextResolve(specifier, context);
 } });
-const { POST } = await import(path("app/api/chat/route.ts"));
+const { chatFlow } = await import(path("lib/workflows/chat-flow.ts"));
+const { createShoppingReplayStream } = await import(path("lib/shopping-http.ts"));
 const { shoppingTools } = await import(path("lib/tools.ts"));
 const { getProducts, getProductsPage } = await import(path("lib/api.ts"));
 const { catalogLookupText } = await import(path("lib/shopping-presentation.ts"));
 globalThis.fetch = async () => { throw new Error("Unexpected network access"); };
-fixture.start = async (flow, args) => {
-  fixture.runs++;
-  const stream = new TransformStream();
-  fixture.writable = stream.writable;
-  fixture.result = flow(...args);
-  // The test inspects this promise independently of the response consumer.
-  fixture.result.catch(() => {});
-  return { runId: `fixture-${fixture.runs}`, readable: stream.readable, returnValue: fixture.result };
-};
 const start = { type: "stream-start", warnings: [] };
 const finish = (reason = "stop") => ({ type: "finish", finishReason: { unified: reason, raw: reason }, usage: { inputTokens: { total: 1, noCache: 1 }, outputTokens: { total: 1, text: 1 } } });
 const answer = async () => ({ stream: convertArrayToReadableStream([start, { type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: "A useful answer" }, { type: "text-end", id: "t" }, finish()]) });
 const search = [start, { type: "tool-input-start", id: "call1", toolName: "searchProducts" }, { type: "tool-input-delta", id: "call1", delta: "{}" }, { type: "tool-input-end", id: "call1" }, { type: "tool-call", toolCallId: "call1", toolName: "searchProducts", input: "{}" }, finish("tool-calls")];
 const providerFailure = statusCode => async () => { throw new APICallError({ url: "https://fixture.invalid", message: marker, statusCode, responseHeaders: { "retry-after-ms": "0" }, requestBodyValues: {} }); };
 
-function createChat(doStream = answer, origin = "http://localhost:3000") {
+function createChat(doStream = answer) {
   fixture.model = new MockLanguageModelV4({ doStream });
   const chunks = [];
-  return {
-    chunks,
-    chat: new Chat({ transport: new DefaultChatTransport({ api: `${origin}/api/chat`, fetch: async (url, init) => {
-      const response = await POST(new NextRequest(url, { ...init, headers: { "content-type": "application/json", origin } }));
-      assert.equal(response.status, 200);
-      return new Response(response.body.pipeThrough(new TransformStream({ transform(chunk, controller) { chunks.push(new TextDecoder().decode(chunk)); controller.enqueue(chunk); } })), { headers: response.headers });
-    } }) }),
-  };
+  const chat = new Chat({ transport: {
+    async sendMessages({ messages }) {
+      const { readable, writable } = new TransformStream();
+      fixture.writable = writable;
+      fixture.result = chatFlow(messages);
+      const run = { readable, returnValue: fixture.result };
+      return createShoppingReplayStream(run, `fixture-${++fixture.runs}`).pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+          chunks.push(chunk);
+          controller.enqueue(chunk);
+        },
+      }));
+    },
+  } });
+  return { chat, chunks };
 }
 
 for (const statusCode of [401, 503]) {
@@ -80,8 +75,8 @@ for (const statusCode of [401, 503]) {
     await assert.rejects(fixture.result);
     assert.equal(chat.status, "error");
     assert.ok(chat.error);
-    assert.equal((chunks.join("").match(/"type":"error"/g) ?? []).length, 1);
-    assert.ok(!chunks.join("").includes(marker));
+    assert.equal(chunks.filter(chunk => chunk.type === "error").length, 1);
+    assert.ok(!JSON.stringify(chunks).includes(marker));
   });
 }
 
@@ -90,8 +85,8 @@ test("explicit model stream errors fail the workflow and appear once", async () 
   await chat.sendMessage({ text: "Find mugs" });
   await assert.rejects(fixture.result);
   assert.equal(chat.status, "error");
-  assert.equal((chunks.join("").match(/"type":"error"/g) ?? []).length, 1);
-  assert.ok(!chunks.join("").includes(marker));
+  assert.equal(chunks.filter(chunk => chunk.type === "error").length, 1);
+  assert.ok(!JSON.stringify(chunks).includes(marker));
 });
 
 test("failure after a catalog lookup preserves its result and reports failure", async () => {
@@ -106,21 +101,6 @@ test("failure after a catalog lookup preserves its result and reports failure", 
   assert.equal(chat.status, "error");
   assert.ok(chat.messages.at(-1).parts.some(part => part.type === "tool-searchProducts" && part.state === "output-available"));
   await assert.rejects(fixture.result);
-});
-
-test("both loopback names pass the actual normalized NextRequest route", async () => {
-  for (const origin of ["http://localhost:3000", "http://127.0.0.1:3000", "http://[::1]:3000"]) {
-    const { chat } = createChat(answer, origin);
-    await chat.sendMessage({ text: "Hello" });
-    assert.equal(chat.error, undefined);
-    assert.ok(chat.messages.at(-1).parts.some(part => part.type === "text" && part.text === "A useful answer"));
-  }
-  const before = fixture.runs;
-  for (const origin of ["https://example.com", "http://localhost:3001", "https://localhost:3000", "null", "bad origin"]) {
-    const response = await POST(new NextRequest("http://localhost:3000/api/chat", { method: "POST", headers: { origin, "content-type": "application/json" }, body: "{}" }));
-    assert.equal(response.status, 403);
-  }
-  assert.equal(fixture.runs, before);
 });
 
 test("a dropped successful response retries and can recover", async () => {
