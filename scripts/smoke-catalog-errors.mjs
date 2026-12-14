@@ -8,6 +8,7 @@ import { DefaultChatTransport } from "ai";
 
 let mode = "empty";
 let reads = 0;
+let scenarioReads = 0;
 const marker = "fixture-private-credential-never-forward";
 const fixture = createServer((request, response) => {
   if (!request.url.startsWith("/api/products?")) {
@@ -15,8 +16,13 @@ const fixture = createServer((request, response) => {
     return;
   }
   reads++;
+  scenarioReads++;
   response.setHeader("Content-Type", "application/json");
-  if (mode === "empty") response.end(JSON.stringify({ success: true, data: [] }));
+  if (mode === "drop-once" && scenarioReads === 1) {
+    response.flushHeaders();
+    response.write('{"success":true,"data":');
+    setTimeout(() => response.destroy(), 20);
+  } else if (mode === "empty" || mode === "drop-once") response.end(JSON.stringify({ success: true, data: [] }));
   else {
     response.statusCode = 403;
     response.end(JSON.stringify({ success: false, error: { code: "FORBIDDEN", message: marker, details: { credential: marker } } }));
@@ -43,8 +49,9 @@ try {
     await new Promise(resolve => setTimeout(resolve, 500));
   }
   assert.ok(ready, "Fixture dev server must become ready");
-  for (const scenario of ["empty", "permanent"]) {
+  for (const scenario of ["empty", "permanent", "drop-once"]) {
     mode = scenario;
+    scenarioReads = 0;
     const before = reads;
     let responseBody = Promise.resolve("");
     const chat = new Chat({ transport: new DefaultChatTransport({
@@ -61,11 +68,14 @@ try {
     assert.ok(result, "Each scenario must exercise the actual tool");
     assert.deepEqual(result.output.products, []);
     assert.equal(Boolean(result.output.error), scenario === "permanent");
-    assert.equal(reads - before, 1, "Empty results and permanent failures must not retry");
+    const expectedReads = scenario === "drop-once" ? 2 : 1;
+    assert.equal(reads - before, expectedReads, "Only interrupted successful responses should retry");
     assert.ok(!JSON.stringify(chat.messages).includes(marker));
     assert.ok(!(await responseBody).includes(marker));
-    assert.ok(!logs.includes(marker), "Store credentials and upstream error details must not reach logs");
-    console.log(`${scenario}: passed; one catalog read, honest result, no private upstream details`);
+    const privateLogLines = logs.split("\n").filter(line => line.includes(marker)).slice(0, 3)
+      .map(line => line.replaceAll(marker, "[fixture marker redacted]").slice(0, 600));
+    assert.ok(!logs.includes(marker), `Store credentials and upstream error details must not reach logs: ${privateLogLines.join("\n")}`);
+    console.log(`${scenario}: passed; ${expectedReads} catalog reads, honest result, no private upstream details`);
   }
   const chat = new Chat({ transport: new DefaultChatTransport({ api: `${base}/api/chat` }) });
   const before = reads;

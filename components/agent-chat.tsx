@@ -4,6 +4,7 @@ import { useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import type { ShoppingUIMessage } from "@/lib/agent";
+import { catalogLookupText } from "@/lib/shopping-presentation";
 import {
   Conversation,
   ConversationContent,
@@ -60,16 +61,7 @@ export function AgentChat() {
                     return <MessageResponse key={`${message.id}-${index}`}>{part.text}</MessageResponse>;
                   }
                   if (part.type === "tool-searchProducts") {
-                    let text = "Looking up products…";
-                    if (part.state === "output-error" || part.state === "output-denied") {
-                      text = "Products couldn’t be loaded. Please try again later.";
-                    } else if (part.state === "output-available") {
-                      text = part.output.error
-                        ? "Products couldn’t be loaded. Please try again later."
-                        : part.output.products.length === 0
-                          ? "No products matched that search."
-                          : `Found ${part.output.products.length} products in this selection.`;
-                    }
+                    const text = catalogLookupText(part, busy && message.id === messages.at(-1)?.id);
                     return <p key={part.toolCallId} role="status" className="rounded-md border px-3 py-2 text-sm text-muted-foreground">{text}</p>;
                   }
                   return null;

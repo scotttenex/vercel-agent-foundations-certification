@@ -21,7 +21,9 @@ async function searchProductsStep(input: z.infer<typeof searchProductsInputSchem
   }
 
   try {
-    const products = await getProducts({ search: input.search, limit: input.limit, page: 1 });
+    // Agent retries must read the upstream response again. Next.js's cache
+    // writer also logs credentialed URLs when a cached download is interrupted.
+    const products = await getProducts({ search: input.search, limit: input.limit, page: 1 }, { cache: "no-store" });
     return searchProductsOutputSchema.parse({
       products: products.map(product => ({
         id: product.id,

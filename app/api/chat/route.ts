@@ -1,8 +1,8 @@
-import { createModelCallToUIChunkTransform } from "@ai-sdk/workflow";
 import { createUIMessageStreamResponse, safeValidateUIMessages } from "ai";
 import { start } from "workflow/api";
 import type { ShoppingUIMessage } from "@/lib/agent";
 import { shoppingRequestSchema } from "@/lib/shopping-contract";
+import { createShoppingUIStream, isAllowedShoppingOrigin } from "@/lib/shopping-http";
 import { shoppingTools } from "@/lib/tools";
 import { chatFlow } from "@/lib/workflows/chat-flow";
 
@@ -11,7 +11,7 @@ const MAX_BODY_BYTES = 128 * 1024;
 
 export async function POST(request: Request) {
   const origin = request.headers.get("origin");
-  if (origin && origin !== new URL(request.url).origin) {
+  if (!isAllowedShoppingOrigin(origin, request.url, process.env.NODE_ENV === "development")) {
     return new Response("This chat request is not allowed.", { status: 403 });
   }
   if (!request.headers.get("content-type")?.includes("application/json")) {
@@ -52,10 +52,7 @@ export async function POST(request: Request) {
     const run = await start(chatFlow, [validated.data]);
     console.info("[shopping.chat.started]", { runId: run.runId });
     return createUIMessageStreamResponse({
-      stream: run.readable.pipeThrough(createModelCallToUIChunkTransform({
-        sendReasoning: false,
-        onError: () => "I couldn't finish that response. Please try again.",
-      })),
+      stream: createShoppingUIStream(run),
       headers: { "x-workflow-run-id": run.runId, "Cache-Control": "no-store" },
     });
   } catch {

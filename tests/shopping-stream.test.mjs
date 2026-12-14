@@ -1,0 +1,110 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { createShoppingUIStream, isAllowedShoppingOrigin } from "../lib/shopping-http.ts";
+
+const parts = [
+  { type: "text-start", id: "t" },
+  { type: "text-delta", id: "t", delta: "Hello" },
+  { type: "text-end", id: "t" },
+  { type: "finish" },
+];
+const readable = chunks => new ReadableStream({ start(controller) { chunks.forEach(chunk => controller.enqueue(chunk)); controller.close(); } });
+
+test("text streams before run completion, but the finish waits for its outcome", async () => {
+  const completion = Promise.withResolvers();
+  const reader = createShoppingUIStream({ readable: readable(parts), returnValue: completion.promise }).getReader();
+  const chunks = [];
+  while (!chunks.some(chunk => chunk.type === "text-delta")) chunks.push((await reader.read()).value);
+  let ended = false;
+  const remaining = (async () => {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) { ended = true; return; }
+      chunks.push(value);
+    }
+  })();
+  await setImmediate();
+  assert.equal(ended, false);
+  assert.equal(chunks.some(chunk => chunk.type === "finish"), false);
+  completion.resolve({});
+  await remaining;
+  assert.equal(chunks.filter(chunk => chunk.type === "finish").length, 1);
+  assert.equal(chunks.some(chunk => chunk.type === "error"), false);
+});
+
+test("a rejected completion produces one sanitized error and one finish", async () => {
+  for (const explicitError of [false, true]) {
+    const source = explicitError ? [...parts.slice(0, 3), { type: "error", error: new Error("private marker") }] : parts;
+    const chunks = await Array.fromAsync(createShoppingUIStream({ readable: readable(source), returnValue: Promise.reject(new Error("private marker")) }));
+    assert.equal(chunks.filter(chunk => chunk.type === "error").length, 1);
+    assert.equal(chunks.filter(chunk => chunk.type === "finish").length, 1);
+    assert.ok(!JSON.stringify(chunks).includes("private marker"));
+  }
+});
+
+test("a source read failure is sanitized and a later run rejection is observed", async () => {
+  const completion = Promise.withResolvers();
+  const chunks = await Array.fromAsync(createShoppingUIStream({
+    readable: new ReadableStream({ start(controller) { controller.error(new Error("private marker")); } }),
+    returnValue: completion.promise,
+  }));
+  completion.reject(new Error("late private marker"));
+  await setImmediate();
+  assert.equal(chunks.filter(chunk => chunk.type === "error").length, 1);
+  assert.equal(chunks.filter(chunk => chunk.type === "finish").length, 1);
+  assert.ok(!JSON.stringify(chunks).includes("private marker"));
+});
+
+test("a failed run ends a reader even if its source never closes", { timeout: 1000 }, async () => {
+  let cancelled = 0;
+  const chunks = await Array.fromAsync(createShoppingUIStream({
+    readable: new ReadableStream({ cancel() { cancelled++; } }),
+    returnValue: Promise.reject(new Error("private marker")),
+  }));
+  assert.equal(chunks.filter(chunk => chunk.type === "error").length, 1);
+  assert.equal(chunks.filter(chunk => chunk.type === "finish").length, 1);
+  assert.equal(cancelled, 1);
+});
+
+test("disconnect cancels only the reader and observes a later workflow failure", async () => {
+  const completion = Promise.withResolvers();
+  let cancelled = 0;
+  const reader = createShoppingUIStream({
+    readable: new ReadableStream({ cancel() { cancelled++; } }),
+    returnValue: completion.promise,
+  }).getReader();
+  await reader.read();
+  await reader.cancel();
+  completion.reject(new Error("late failure"));
+  await setImmediate();
+  assert.equal(cancelled, 1);
+});
+
+test("disconnect while waiting for completion does not write to a cancelled stream", async () => {
+  const completion = Promise.withResolvers();
+  const reader = createShoppingUIStream({ readable: readable(parts), returnValue: completion.promise }).getReader();
+  let finished = false;
+  const draining = (async () => {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      finished ||= value.type === "finish";
+    }
+  })();
+  await setImmediate();
+  await reader.cancel();
+  completion.reject(new Error("late failure"));
+  await draining;
+  await setImmediate();
+  assert.equal(finished, false);
+});
+
+test("production origins remain exact and missing Origin stays supported", () => {
+  assert.equal(isAllowedShoppingOrigin(null, "https://shop.example/api/chat", false), true);
+  assert.equal(isAllowedShoppingOrigin("https://shop.example", "https://shop.example/api/chat", false), true);
+  for (const origin of ["https://other.example", "https://shop.example:444", "http://shop.example", "https://shop.example/path", "null"]) {
+    assert.equal(isAllowedShoppingOrigin(origin, "https://shop.example/api/chat", false), false);
+  }
+  assert.equal(isAllowedShoppingOrigin("http://127.0.0.1:3000", "http://localhost:3000/api/chat", false), false);
+});

@@ -11,5 +11,7 @@ export async function chatFlow(messages: ShoppingUIMessage[]) {
     messages: await convertToModelMessages(messages, { ignoreIncompleteToolCalls: true }),
     writable: getWritable<ModelCallStreamPart>(),
   });
+  // The SDK resolves streamed model errors as data rather than throwing.
+  if ("error" in result) throw new Error("Shopping response failed.");
   return { messages: result.messages };
 }
