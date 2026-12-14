@@ -4,7 +4,7 @@ import { useMemo, useRef, useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport } from "ai";
 import type { ShoppingUIMessage } from "@/lib/agent";
-import { catalogLookupText } from "@/lib/shopping-presentation";
+import { ShoppingToolResult } from "@/components/shopping-tool-result";
 import {
   Conversation,
   ConversationContent,
@@ -60,9 +60,8 @@ export function AgentChat() {
                   if (part.type === "text") {
                     return <MessageResponse key={`${message.id}-${index}`}>{part.text}</MessageResponse>;
                   }
-                  if (part.type === "tool-searchProducts") {
-                    const text = catalogLookupText(part, busy && message.id === messages.at(-1)?.id);
-                    return <p key={part.toolCallId} role="status" className="rounded-md border px-3 py-2 text-sm text-muted-foreground">{text}</p>;
+                  if (part.type === "tool-searchProducts" || part.type === "tool-getAllCategories" || part.type === "tool-getProductDetails") {
+                    return <ShoppingToolResult key={part.toolCallId} part={part} active={busy && message.id === messages.at(-1)?.id} />;
                   }
                   return null;
                 })}

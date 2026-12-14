@@ -53,6 +53,8 @@ Build Slice 1 in these small pieces:
 
 ## Slice 2 — browse products and inspect details in chat
 
+Implementation and verification: [Slice 2 notes](slice-2-catalog-and-product-details.md).
+
 **Outcome:** Customers discover categories, browse/narrow the catalog and inspect a referenced product through cards and rich detail content.
 **Scope:** `lib/tools.ts`, `lib/agent.ts`, `lib/workflows/chat-flow.ts`, `components/agent-chat.tsx`; reuse `components/product-card.tsx`, `lib/format.ts`, API/types. Add focused conversation result components only where needed.
 **Prerequisites:** Slice 1's durable tool path.

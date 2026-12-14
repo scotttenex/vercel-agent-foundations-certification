@@ -8,7 +8,7 @@ export function catalogLookupText(part: CatalogPart, active: boolean) {
   }
   if (part.state === "output-available") {
     return part.output.error
-      ? "Products couldn’t be loaded. Please try again later."
+      ? part.output.error
       : part.output.products.length === 0
         ? "No products matched that search."
         : `Found ${part.output.products.length} products in this selection.`;

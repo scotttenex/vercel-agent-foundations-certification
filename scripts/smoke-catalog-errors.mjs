@@ -22,7 +22,7 @@ const fixture = createServer((request, response) => {
     response.flushHeaders();
     response.write('{"success":true,"data":');
     setTimeout(() => response.destroy(), 20);
-  } else if (mode === "empty" || mode === "drop-once") response.end(JSON.stringify({ success: true, data: [] }));
+  } else if (mode === "empty" || mode === "drop-once") response.end(JSON.stringify({ success: true, data: [], meta: { pagination: { page: 1, limit: 10, total: 0, totalPages: 0, hasNextPage: false, hasPreviousPage: false } } }));
   else {
     response.statusCode = 403;
     response.end(JSON.stringify({ success: false, error: { code: "FORBIDDEN", message: marker, details: { credential: marker } } }));

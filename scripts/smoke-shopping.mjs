@@ -43,7 +43,11 @@ const lookup = answer.parts.find(part => part.type === "tool-searchProducts" && 
 assert.ok(lookup, "The answer must contain a completed real catalog lookup");
 assert.equal(lookup.output.error, undefined, "The catalog lookup must succeed");
 assert.equal(lookup.output.products.length, 2);
-for (const product of lookup.output.products) assert.ok(text(answer).includes(product.name));
+for (const product of lookup.output.products) {
+  assert.ok(product.name);
+  assert.ok(product.url.startsWith("/products/"));
+  assert.ok(product.images?.length, "Rich catalog results must include images");
+}
 const second = lookup.output.products[1];
 
 await chat.sendMessage({ text: "What does the second one cost? Please give its name and price." });
