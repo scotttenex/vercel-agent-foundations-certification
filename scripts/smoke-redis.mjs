@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createSession, reserveTurn, attachRun, finishTurn, readSession, ShoppingSessionError } from "../lib/shopping-session.ts";
+import { createSession, reserveTurn, attachRun, finishTurn, readSession, ShoppingSessionError, failUnadmittedTurn } from "../lib/shopping-session.ts";
 process.env.SHOPPING_REDIS_NAMESPACE = `smoke-${crypto.randomUUID()}`;
 const { session } = await createSession();
 const message = { id: "same-message", role: "user", parts: [{ type: "text", text: "Find mugs" }] };
@@ -49,3 +49,27 @@ assert.equal(partLimit.turns["many-parts"].state, "failed");
 assert.equal(partLimit.messages.at(-1).parts.length, 1);
 await reserveTurn(partLimit, partLimit.revision, { ...message, id: "after-limit" });
 console.log(JSON.stringify({ passed: true, duplicateReservations: 8, oneAssistantId: true, idempotentCompletions: 4, twoTabWinners: 1, nestedArrays: true, boundedOutput: true, boundedParts: true, configuredStore: "managed Redis" }));
+
+const { session: legacy } = await createSession();
+await reserveTurn(legacy, 0, { ...message, id: "unadmitted" });
+const failed = await failUnadmittedTurn(legacy.id, legacy.ownerHash, "unadmitted");
+assert.equal(failed.activeMessageId, undefined);
+assert.equal(failed.revision, 2);
+await assert.rejects(failUnadmittedTurn(legacy.id, legacy.ownerHash, "unadmitted"), rejected(409));
+await reserveTurn(failed, failed.revision, { ...message, id: "attached" });
+await attachRun(legacy.id, legacy.ownerHash, "attached", "confirmed-run");
+await assert.rejects(failUnadmittedTurn(legacy.id, legacy.ownerHash, "attached"), rejected(409));
+assert.equal((await readSession(legacy.id, legacy.ownerHash)).activeMessageId, "attached");
+console.log(JSON.stringify({ unadmittedCleanup: true, confirmedRunProtected: true }));
+
+const { session: orphan } = await createSession();
+await reserveTurn(orphan, 0, message);
+await attachRun(orphan.id, orphan.ownerHash, message.id, "released-candidate");
+await assert.rejects(attachRun(orphan.id, orphan.ownerHash, message.id, "new-run", "wrong-candidate"), rejected(409));
+const replacement = await attachRun(orphan.id, orphan.ownerHash, message.id, "new-run", "released-candidate");
+assert.equal(replacement.turns[message.id].runId, "new-run");
+await attachRun(orphan.id, orphan.ownerHash, message.id, "new-run", "released-candidate");
+await assert.rejects(attachRun(orphan.id, orphan.ownerHash, message.id, "stale-racer", "released-candidate"), rejected(409));
+await finishTurn(orphan.id, orphan.ownerHash, message.id, undefined, "completed", "new-run");
+await assert.rejects(attachRun(orphan.id, orphan.ownerHash, message.id, "terminal-replacement", "new-run"), rejected(409));
+console.log(JSON.stringify({ guardedCandidateReplacement: true, terminalRunProtected: true }));

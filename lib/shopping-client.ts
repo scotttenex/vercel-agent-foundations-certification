@@ -6,7 +6,7 @@ import type { publicSession } from "./shopping-session";
 type Session = ReturnType<typeof publicSession>;
 type Pending = { id: string; text: string };
 type Phase = "restoring" | "ready" | "sending" | "reconnecting" | "resetting"
-  | "pending" | "disconnected" | "failed" | "expired" | "full" | "storage-error" | "reset-error";
+  | "pending" | "disconnected" | "failed" | "expired" | "full" | "storage-error" | "reset-error" | "unsupported";
 
 export type ShoppingView = {
   chat?: Chat<ShoppingUIMessage>;
@@ -90,7 +90,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   let transport: ShoppingTransport;
   let pending: Pending | undefined;
   let phase: Phase = "restoring";
-  let lastTurnFailed = false;
+  let lastTurnState: Session["lastTurnState"];
   let lifetime = new AbortController();
 
   function show(next: Phase) {
@@ -105,8 +105,9 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   }
 
   async function load(signal: AbortSignal, id?: string, reset = false) {
-    let response: Response;
+    let session: Session;
     if (id) {
+      let response: Response;
       const url = `${sessionApi}?id=${encodeURIComponent(id)}`;
       try {
         response = await request(url, { signal });
@@ -114,12 +115,18 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
         if (!(error instanceof ShoppingHttpError && error.status === 409)) throw error;
         response = await request(url, { signal });
       }
+      session = await response.json();
     } else {
-      response = await request(sessionApi, {
-        method: "POST", headers: jsonHeaders, body: JSON.stringify(reset ? { reset: true } : {}), signal,
+      // Every tab shares the session cookie. Hold the same lock for restore
+      // and reset until the full session response has been consumed.
+      session = await navigator.locks.request("shopping:session", { signal }, async () => {
+        signal.throwIfAborted();
+        const response = await request(sessionApi, {
+          method: "POST", headers: jsonHeaders, body: JSON.stringify(reset ? { reset: true } : {}), signal,
+        });
+        return response.json();
       });
     }
-    const session: Session = await response.json();
     signal.throwIfAborted();
     if (id && id !== session.id) throw new ShoppingHttpError(404);
     if (!id || !chat) {
@@ -129,7 +136,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       pending = readPending(session.id);
     }
     transport.revision = session.revision;
-    lastTurnFailed = session.lastTurnState === "failed";
+    lastTurnState = session.lastTurnState;
     transport.runId = session.activeTurn?.runId;
     chat.clearError();
     chat.messages = session.messages;
@@ -173,7 +180,9 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       let active: Session["activeTurn"];
       let failed = false;
       if (action !== "send") {
-        active = await load(signal, action === "retry" ? chat?.id : undefined, action === "reset");
+        const id = action === "retry" ? chat?.id : undefined;
+        if (!id && typeof globalThis.navigator?.locks?.request !== "function") return show("unsupported");
+        active = await load(signal, id, action === "reset");
       }
       signal.throwIfAborted();
       if (!chat) return;
@@ -202,7 +211,9 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
         }
         if (active) return show("disconnected");
       }
-      show(pending ? "pending" : failed || lastTurnFailed ? "failed" : "ready");
+      // A stream may exhaust its reconnects after the workflow has finished.
+      if (lastTurnState) failed = lastTurnState === "failed";
+      show(pending ? "pending" : failed ? "failed" : "ready");
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof ShoppingHttpError && error.status === 404) return show("expired");

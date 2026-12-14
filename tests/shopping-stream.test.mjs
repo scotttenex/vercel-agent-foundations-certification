@@ -5,11 +5,53 @@ import { createShoppingUIStream, createShoppingReplayStream, isAllowedShoppingOr
 
 const parts = [
   { type: "text-start", id: "t" },
-  { type: "text-delta", id: "t", delta: "Hello" },
+  { type: "text-delta", id: "t", text: "Hello" },
   { type: "text-end", id: "t" },
   { type: "finish" },
 ];
 const readable = chunks => new ReadableStream({ start(controller) { chunks.forEach(chunk => controller.enqueue(chunk)); controller.close(); } });
+
+test("wire cursors count orphan deltas and duplicate ends before framing repair", async () => {
+  const raw = [parts[1], parts[2], parts[2], parts[3]];
+  const expected = [
+    { type: "start", messageId: "stable" }, { type: "start-step" },
+    { type: "text-delta", id: "t", delta: "Hello" }, parts[2], parts[2],
+    { type: "finish-step" }, { type: "finish" },
+  ];
+  for (let cursor = 0; cursor <= expected.length; cursor++) {
+    const run = { readable: readable(raw), returnValue: Promise.resolve() };
+    assert.deepEqual(await Array.fromAsync(createShoppingReplayStream(run, "stable", cursor)), expected.slice(cursor));
+  }
+});
+
+test("EOF before the advertised tail fails even when the tail lookup finishes after EOF", async () => {
+  for (const strict of [true, false]) {
+    const stream = readable(parts.slice(0, 3));
+    const tail = Promise.withResolvers();
+    stream.getTailIndex = () => tail.promise;
+    const run = { readable: stream, returnValue: Promise.resolve() };
+    const replay = Array.fromAsync(createShoppingReplayStream(run, "stable", 0, strict));
+    await setImmediate();
+    tail.resolve(3);
+    if (strict) await assert.rejects(replay);
+    else {
+      const chunks = await replay;
+      assert.deepEqual(chunks.slice(-2).map(chunk => chunk.type), ["error", "finish"]);
+      assert.equal(chunks.filter(chunk => chunk.type === "error").length, 1);
+    }
+  }
+});
+
+test("strict replay propagates the original source and tail errors", async () => {
+  const failure = new Error("private marker");
+  for (const stream of [
+    new ReadableStream({ start(controller) { controller.error(failure); } }),
+    Object.assign(readable([]), { getTailIndex: async () => { throw failure; } }),
+  ]) {
+    const run = { readable: stream, returnValue: Promise.resolve() };
+    await assert.rejects(Array.fromAsync(createShoppingReplayStream(run, "stable", 0, true)), error => error === failure);
+  }
+});
 
 test("failed terminal replay drains the persisted tail and preserves every UI cursor", async () => {
   const raw = parts.slice(0, 3);

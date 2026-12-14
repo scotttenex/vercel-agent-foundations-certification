@@ -1,15 +1,22 @@
 import { createModelCallToUIChunkTransform, type ModelCallStreamPart } from "@ai-sdk/workflow";
 import type { UIMessageChunk } from "ai";
 
-const RESPONSE_ERROR = "I couldn't finish that response. Please try again.";
+export const RESPONSE_ERROR = "I couldn't finish that response. Please try again.";
 type ShoppingReadable = ReadableStream<ModelCallStreamPart> & { getTailIndex?: () => Promise<number> };
+
+export class ShoppingStreamOverflowError extends Error {}
+
+function checkedCount(count: number) {
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error("Invalid response stream length.");
+  if (count > 100000) throw new ShoppingStreamOverflowError("Response stream exceeded its limit.");
+  return count;
+}
 
 // A terminal workflow can leave its writable open. Read exactly the persisted
 // tail instead of relying on EOF or discarding chunks when the run fails.
 export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
-  if (!Number.isSafeInteger(count) || count < 0 || count > 100000) throw new Error("Invalid response stream length.");
+  let remaining = checkedCount(count);
   const reader = readable.getReader();
-  let remaining = count;
   return new ReadableStream<ModelCallStreamPart>({
     async pull(controller) {
       if (!remaining) {
@@ -26,8 +33,8 @@ export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
         if (result.done) throw new Error("Response stream ended before its persisted tail.");
         remaining--;
         controller.enqueue(result.value);
-      } catch {
-        controller.error(new Error("Response history could not be read."));
+      } catch (error) {
+        controller.error(error);
         void reader.cancel().catch(() => {});
       } finally { clearTimeout(timer); }
     },
@@ -42,10 +49,7 @@ function terminalAwareStream(readable: ShoppingReadable, completed: Promise<bool
   // A tail lookup is available on real Workflow streams. The timeout fallback
   // also supports a failed source which never opened a persisted stream.
   const boundary = completed.then(async succeeded => {
-    if (readable.getTailIndex) return readable.getTailIndex().then(index => {
-      if (!Number.isSafeInteger(index) || index < -1 || index >= 100000) throw new Error("Invalid response stream length.");
-      return index + 1;
-    });
+    if (readable.getTailIndex) return checkedCount((await readable.getTailIndex()) + 1);
     if (succeeded) return new Promise<number>(() => {});
     return new Promise<number>(resolve => setTimeout(() => resolve(consumed), 100));
   });
@@ -65,11 +69,14 @@ function terminalAwareStream(readable: ShoppingReadable, completed: Promise<bool
         ]);
         if (cancelled) return;
         if (result.done) {
+          // EOF may win the race before the workflow reports its final tail.
+          if (readable.getTailIndex && consumed < await boundary) throw new Error("Response stream ended before its persisted tail.");
+          if (cancelled) return;
           controller.close();
           void reader.cancel().catch(() => {});
         } else { consumed++; controller.enqueue(result.value); }
-      } catch {
-        if (!cancelled) controller.error(new Error("Response stream unavailable."));
+      } catch (error) {
+        if (!cancelled) controller.error(error);
         void reader.cancel().catch(() => {});
       } finally { settled = true; clearTimeout(timer); }
     },
@@ -133,9 +140,9 @@ export function createShoppingUIStream(run: {
           controller.enqueue(value);
           return;
         }
-      } catch {
+      } catch (error) {
         if (cancelled) return;
-        if (strict) controller.error(new Error("Response history could not be read."));
+        if (strict) controller.error(error);
         else {
           if (!sawError) controller.enqueue({ type: "error", errorText: RESPONSE_ERROR });
           controller.enqueue(finish);

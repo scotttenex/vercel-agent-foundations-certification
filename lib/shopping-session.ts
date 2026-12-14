@@ -58,9 +58,19 @@ if op == 'reserve' then
   s.revision = s.revision + 1
 elseif op == 'attach' then
   local t = s.turns[input.messageId]
-  if not t or (t.runId and t.runId ~= input.runId) then return cjson.encode({status=409}) end
+  if not t then return cjson.encode({status=409}) end
+  if t.runId and t.runId ~= input.runId then
+    if t.runId ~= input.previousRunId or s.activeMessageId ~= input.messageId or (t.state ~= 'starting' and t.state ~= 'running') then return cjson.encode({status=409}) end
+  end
   t.runId = input.runId
   if t.state == 'starting' then t.state = 'running' end
+elseif op == 'fail-unadmitted' then
+  local t = s.turns[input.messageId]
+  if not t or t.runId or t.state ~= 'starting' then return cjson.encode({status=409}) end
+  t.state = 'failed'
+  s.lastTurnState = 'failed'
+  if s.activeMessageId == input.messageId then s.activeMessageId = nil end
+  s.revision = s.revision + 1
 elseif op == 'finish' then
   local t = s.turns[input.messageId]
   if not t then return cjson.encode({status=404}) end
@@ -128,7 +138,8 @@ export async function reserveTurn(session: ShoppingSession, revision: number, me
   const turn: ShoppingTurn = { messageId: message.id, assistantId: randomUUID(), fingerprint, historyCount: 0, state: "starting" };
   return mutate("reserve", session.id, session.ownerHash, { messageId: message.id, fingerprint, revision, message: JSON.stringify(message), turn });
 }
-export const attachRun = (id: string, owner: string, messageId: string, runId: string) => mutate("attach", id, owner, { messageId, runId });
+export const failUnadmittedTurn = (id: string, owner: string, messageId: string) => mutate("fail-unadmitted", id, owner, { messageId });
+export const attachRun = (id: string, owner: string, messageId: string, runId: string, previousRunId?: string) => mutate("attach", id, owner, { messageId, runId, previousRunId });
 export const finishTurn = (id: string, owner: string, messageId: string, message: ShoppingUIMessage | undefined, state: "completed" | "failed", runId?: string) => mutate("finish", id, owner, {
   messageId, message: message ? JSON.stringify(message) : undefined, partCount: message?.parts.length ?? 0, state, runId,
   overflowMessage: JSON.stringify({ id: message?.id, role: "assistant", parts: [{ type: "text", text: "This response was too large to save. Please start a new chat." }] }),

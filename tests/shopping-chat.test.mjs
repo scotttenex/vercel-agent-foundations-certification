@@ -92,8 +92,20 @@ const getSession = "GET /api/chat/session?id=c1";
 const replay = "GET /api/chat/run%2F1/stream?id=c1&startIndex=";
 
 // Exercise Chat, WorkflowChatTransport and actual SSE parsing. Only replace
-// browser storage and HTTP, recording storage at the instant of each request.
+// browser storage, Web Locks and HTTP, recording storage at each request.
 function browser(t, ...responses) {
+  const queues = new Map();
+  const locks = {
+    request(name, options, callback) {
+      // Grant even if aborted in the queue to exercise the callback's own guard.
+      const previous = queues.get(name) ?? Promise.resolve();
+      const result = previous.then(() => (callback ?? options)({ name }));
+      queues.set(name, result.catch(() => {}));
+      return result;
+    },
+  };
+  const nav = { locks };
+  t.mock.getter(globalThis, "navigator", () => nav);
   const storage = new Map();
   const previous = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
@@ -115,13 +127,91 @@ function browser(t, ...responses) {
       contentType: new Headers(init.headers).get("content-type"),
       pending: JSON.parse(storage.get("shopping:pending:c1") ?? "null"), expected: !!response,
     });
-    return typeof response === "function" ? response() : response;
+    return typeof response === "function" ? response(requests.at(-1)) : response;
   });
   let view;
   const create = () => createShoppingClient(next => { view = next; });
   return { client: create(), create, requests, storage, get view() { return view; },
     get paths() { return requests.map(r => r.path); } };
 }
+
+test("concurrent first restores share one cookie and can reopen the accepted message", async t => {
+  const reading = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const histories = new Map();
+  let cookie;
+  const first = {
+    ok: true,
+    async json() {
+      reading.resolve();
+      await release.promise;
+      cookie = "c1";
+      return { id: cookie, messages: [], revision: 0 };
+    },
+  };
+  const history = () => session(histories.get(cookie), histories.has(cookie) ? 2 : 0, undefined, cookie);
+  const open = () => {
+    cookie ??= "c2"; // A racing cookie-less POST creates a different conversation.
+    return history();
+  };
+  const fixture = browser(t, first, open, ({ body }) => {
+    if (body.id !== cookie) return new Response(null, { status: 404 });
+    histories.set(cookie, [body.message, assistant]);
+    return stream();
+  }, history, open);
+  const lock = t.mock.method(navigator.locks, "request");
+  const other = fixture.create();
+  const restoring = fixture.client.restore();
+  await reading.promise;
+  const sending = other.restore().then(() => other.send("Show products"));
+  await new Promise(resolve => setImmediate(resolve));
+  const beforeRelease = fixture.paths;
+  release.resolve();
+  await Promise.all([restoring, sending]);
+  await fixture.client.restore();
+  assert.deepEqual(beforeRelease, ["POST /api/chat/session"]);
+  assert.equal(lock.mock.callCount(), 3, "only the three session POSTs need a lock");
+  assert.deepEqual(fixture.paths, ["POST /api/chat/session", "POST /api/chat/session", "POST /api/chat",
+    getSession, "POST /api/chat/session"]);
+  assert.equal(fixture.view.chat.id, "c1");
+  assert.deepEqual(fixture.view.chat.messages, [fixture.requests[2].body.message, assistant]);
+});
+
+test("stopped restores and resets queued behind a session POST never issue a request", async t => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const fixture = browser(t, () => { started.resolve(); return release.promise; });
+  const holding = fixture.client.restore();
+  await started.promise;
+  const reader = fixture.create();
+  const resetter = fixture.create();
+  const restoring = reader.restore();
+  const resetting = resetter.reset();
+  await new Promise(resolve => setImmediate(resolve));
+  reader.stop();
+  resetter.stop();
+  release.resolve(session());
+  await Promise.all([holding, restoring, resetting]);
+  assert.deepEqual(fixture.paths, ["POST /api/chat/session"]);
+  assert.equal(fixture.view.phase, "ready");
+});
+
+test("missing Web Locks blocks session creation and sending with browser and HTTPS guidance", async t => {
+  const fixture = browser(t);
+  navigator.locks = undefined;
+  await fixture.client.restore();
+  assert.equal(fixture.view.phase, "unsupported");
+  const html = renderToStaticMarkup(createElement(ShoppingNotice, fixture.view));
+  assert.match(html, /role="alert"/);
+  assert.match(html, /modern browser/i);
+  assert.match(html, /HTTPS/);
+  assert.doesNotMatch(html, /Retry/);
+  await fixture.client.send("Find a mug");
+  await fixture.client.retry();
+  await fixture.client.reset();
+  assert.equal(fixture.view.phase, "unsupported");
+  assert.deepEqual(fixture.paths, []);
+});
 
 test("a send persists one user message before POST, reconnects at SDK cursors and refreshes the revision", async t => {
   const history = [user, { ...assistant, id: "a0" }];
@@ -169,6 +259,39 @@ test("restore reconciles a starting turn and resumes once from zero without a su
   assert.equal(streamed[1].parts[0].text, "Hello");
   assert.deepEqual(fixture.view.chat.messages, [user, assistant]);
   assert.equal(fixture.view.phase, "ready");
+});
+
+const completedHistory = () => Response.json({ id: "c1", revision: 2, messages: [user, assistant], lastTurnState: "completed" });
+const failedHistory = () => Response.json({ id: "c1", revision: 2, messages: [user], lastTurnState: "failed" });
+
+for (const [state, phase, history] of [
+  ["completed", "ready", completedHistory],
+  ["failed", "failed", failedHistory],
+  ["active", "disconnected", () => session([user], 1, active)],
+]) {
+  test(`canonical ${state} history wins after three empty SDK reconnect streams`, async t => {
+    t.mock.method(console, "error", () => {}); // The SDK logs each empty stream.
+    const fixture = browser(t, session([user], 1, active), stream([]), stream([]), stream([]), history,
+      ...(state === "active" ? [session([user], 1, active), stream(), completedHistory] : []));
+    await fixture.client.restore();
+    assert.deepEqual(fixture.paths, ["POST /api/chat/session", replay + 0, replay + 0, replay + 0, getSession]);
+    assert.equal(fixture.view.phase, phase);
+    assert.equal(fixture.view.chat.error, undefined);
+    assert.deepEqual(fixture.view.chat.messages, state === "completed" ? [user, assistant] : [user]);
+    if (state === "active") {
+      await fixture.client.retry();
+      assert.deepEqual(fixture.paths.slice(5), [getSession, replay + 0, getSession]);
+      assert.equal(fixture.view.phase, "ready");
+      assert.deepEqual(fixture.view.chat.messages, [user, assistant]);
+    }
+  });
+}
+
+test("a clean SDK finish cannot mask a canonical failure", async t => {
+  const fixture = browser(t, session([user], 1, active), stream(), failedHistory);
+  await fixture.client.restore();
+  assert.equal(fixture.view.phase, "failed");
+  assert.deepEqual(fixture.view.chat.messages, [user]);
 });
 
 test("retry after a mid-tool disconnect rebuilds text and the tool exactly once before the history refresh", async t => {

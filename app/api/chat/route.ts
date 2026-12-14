@@ -3,6 +3,7 @@ import { after } from "next/server";
 import { createShoppingReplayStream } from "@/lib/shopping-http";
 import { reserveTurn, ShoppingSessionError } from "@/lib/shopping-session";
 import { ensureShoppingRun, reconcileShoppingSession } from "@/lib/shopping-runs";
+import { prepareShoppingHistory } from "@/lib/shopping-history";
 import { ownedShoppingSession, readShoppingBody, shoppingSubmissionSchema, shoppingError } from "@/lib/shopping-request";
 
 export const maxDuration = 300;
@@ -14,6 +15,13 @@ export async function POST(request: Request) {
     let session = await ownedShoppingSession(id);
     session = await reconcileShoppingSession(session);
     const admission = (async () => {
+      // Duplicate IDs are checked atomically by reserveTurn before revision checks.
+      if (!Object.hasOwn(session.turns, message.id)) {
+        if (session.activeMessageId || session.revision !== expectedRevision || session.messages.some(saved => saved.id === message.id)) {
+          throw new ShoppingSessionError(409, "The conversation changed. Reconnect before sending another message.");
+        }
+        await prepareShoppingHistory(id, [...session.messages, message]);
+      }
       const reserved = await reserveTurn(session, expectedRevision, message);
       const turn = reserved.turns[message.id];
       return { session: reserved, turn, run: await ensureShoppingRun(reserved, turn) };

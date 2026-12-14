@@ -31,6 +31,7 @@ const notices = {
   failed: "We couldn’t finish that response. You can send another message.",
   expired: "This chat has expired. Start a new chat to continue.",
   full: "This chat is full. Start a new chat to continue.",
+  unsupported: "To use shopping chat, open this site over HTTPS in a modern browser that supports Web Locks.",
   "storage-error": "We couldn’t save your message. Enable browser storage and retry.",
   "reset-error": "We couldn’t start a new chat. Select New chat to try again.",
 };

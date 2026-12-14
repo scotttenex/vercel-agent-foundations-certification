@@ -21,6 +21,12 @@ The cookie contains the conversation UUID and a random 256-bit secret. Redis sto
 
 Redis reservation and completion operations are atomic. Completed duplicate submissions retain their original assistant and run IDs. A new message must match the current revision and cannot overlap an active turn. Reads also use EVAL to avoid relying on a potentially lagging read replica. Message payloads remain opaque JSON strings inside the record, preserving nested empty arrays across Lua implementations.
 
+Cookie creation and explicit reset hold an origin Web Lock until the response body is consumed. A cancelled queued initialization cannot replace another tab's cookie. Browsers without Web Locks show actionable guidance and disable sending. Canonical completion clears stale transport error notices; failed and active turns retain their respective states.
+
+Session recovery and automatic stream reconnect wake a pending owner older than one minute with the original admission token. An unmaterialized candidate returns a retryable response until the SDK either creates it or releases its hook. Older records that already attached such a candidate use the same protocol; replacement requires an atomic match on the previous run ID and an active, nonterminal turn. Confirmed run identities remain stable.
+
+Before reserving a new turn, validate the prospective canonical model history. Failed or incomplete static or dynamic tool calls contain no completed facts and are omitted from model context; successful results still require an allowed tool and valid schema. Malformed history cannot reserve a new active slot. A legacy invalid reservation can be failed atomically only when it has no attached run and no admission hook owner.
+
 `after()` keeps reservation, workflow admission and attachment alive when the POST connection is cancelled. This is request-lifetime protection, not a substitute for durable admission: a process crash before admission is repaired by the next authenticated recovery request using the same token. `vercel.json` enables cancellation of abandoned response readers; cancelling a reader does not cancel its Workflow run.
 
 ### Streaming and completion
@@ -29,6 +35,8 @@ The resume endpoint uses GET, matching the installed WorkflowChatTransport. Curs
 
 Terminal replay drains the persisted stream tail, even if a failed workflow left its writable open. Snapshot reads are bounded and reject missing persisted chunks. Successful finalization propagates reconstruction failures to the durable step for retry instead of saving partial history as completed. SDK stream errors use `terminateOnError`; error callbacks do not throw into an unobserved background consumer. Failed turns can retain their available partial response and an explicit failure state.
 
+Durable reconstruction uses the same SDK framing normalization as the browser, after cursor positions have been counted. Duplicate end chunks therefore do not poison saved history. EOF before an advertised tail is an error. Deterministic streams over 100,000 raw chunks or irreparable UI framing save a bounded failed response and release the active slot; transient read/storage errors remain retryable. A failed save is not reclassified as a model failure and reconstructed a second time.
+
 The client lives above the mobile Sheet, preserving in-flight work across panel closure and breakpoint changes. Reset cancels the old client reader and prevents its later asynchronous result from replacing the new conversation. The old workflow can still finish its original history.
 
 ### Bounds and limitations
@@ -36,6 +44,7 @@ The client lives above the mobile Sheet, preserving in-flight work across panel 
 - One anonymous conversation per browser cookie, with a fixed 24-hour TTL. New chat replaces the cookie; old records expire naturally. This slice does not provide accounts, a conversation picker or cross-device history.
 - At most 40 canonical messages, 4,000 characters per submitted message, a 128 KiB request/history budget, 100 parts per message, and a 1 MiB record ceiling. An assistant larger than 256 KiB becomes a bounded failed response that clears the active reservation rather than wedging the chat.
 - Pending submission tracking requires browser session storage. If it is blocked, sending is disabled with a useful explanation. Restoring acknowledged server history remains possible.
+- Session initialization/reset also requires Web Locks in a secure context, such as HTTPS or localhost, to coordinate the shared cookie across tabs.
 - Redis outages return sanitized errors and never trigger an in-memory fallback. Workflow or history expiry requires a new chat. New messages use current catalog reads; old cards are historical results.
 - Local workflows depend on `.next/workflow-data/`; removing that directory removes those local runs. Production Workflow storage is separate from Redis conversation history.
 - Workflow durability and admission protect this read-only shopping slice. Return-service side-effect idempotency must be established separately in Slice 4.
@@ -62,10 +71,12 @@ Live smokes make real Gateway calls and store reads. `SHOPPING_SMOKE_URL` select
 
 ## Recorded evidence — 2026-12-14
 
-- All 81 offline tests passed. They cover installed SDK client behavior, cookie/run ownership, malformed input, origin checks, revision conflicts, ambiguous admission/attachment, terminal races, failed unclosed streams, deterministic UI cursors, truncated-stream rejection, explicit reset after expiry, and mobile component ownership.
-- Managed Redis checks passed eight simultaneous identical reservations, four simultaneous completions, one winning competing tab, stale/conflicting requests, foreign ownership denial, assistant-ID collision rejection, nested empty arrays, fixed expiry, finalizer run-ID attachment, oversized-output cleanup and the 100-part history limit.
+- All 117 offline tests passed. They cover installed SDK client behavior, cookie/run ownership, malformed input, origin checks, revision conflicts, ambiguous admission/attachment, stale pending recovery on session reads and automatic stream reconnects, legacy candidate materialization/replacement, failed and interrupted static/dynamic tool history, terminal races, failed unclosed streams, deterministic UI cursors, normalized duplicate framing, premature EOF, bounded stream failure, explicit reset after expiry, Web Lock races/cancellation, terminal notices and mobile component ownership.
+- TypeScript and diff checks passed. No lint command is configured in the starter.
+- Managed Redis checks passed eight simultaneous identical reservations, four simultaneous completions, one winning competing tab, stale/conflicting requests, foreign ownership denial, assistant-ID collision rejection, nested empty arrays, fixed expiry, finalizer run-ID attachment, oversized-output cleanup and the 100-part history limit. Follow-up checks verified guarded unadmitted cleanup, candidate replacement, stale replacement rejection and terminal-run protection.
 - Live shopping and catalog checks passed, including a follow-up, current categories, two distinct catalog pages and product details/stock.
 - Live recovery passed both mid-tool and mid-text disconnects, repeated authenticated replay, duplicate/stale submission handling and reload from canonical history.
-- Native Chrome verified a refresh during a live product response, two recovered mug cards, a $28.00 follow-up using the saved second product, and a second refresh preserving both turns. Dedicated mobile viewport validation remains incomplete because browser automation could not reliably control the DevTools width input; component and SDK tests cover the recovery owner across mobile Sheet remounts.
+- Native Chrome verified a refresh during a live product response and two recovered mug cards. An iPhone SE viewport (375 × 667) verified a follow-up using the saved second product, its $28.00 price, and another refresh preserving both turns without duplicate cards or an error notice.
+- The production build, isolated empty/permanent/transient/stock-failure fixtures and configured-credential scans of changed files and browser bundles passed after the review fixes.
 
-Final build, fixture and deployment evidence is recorded in the implementation PR. This slice is not the complete certification submission.
+Deployment evidence and independent review outcomes are recorded in PR #4. Runtime checks on its protected Preview still require authenticated access; local live checks use the connected Gateway, Workflow and managed Redis. This slice is not the complete certification submission.

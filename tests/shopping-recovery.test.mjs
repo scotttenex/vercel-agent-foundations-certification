@@ -4,7 +4,7 @@ import { registerHooks } from "node:module";
 import test, { beforeEach } from "node:test";
 import { NextRequest, NextResponse } from "next/server.js";
 import { parseJsonEventStream, uiMessageChunkSchema } from "ai";
-import { HookConflictError } from "workflow/errors";
+import { HookConflictError, HookNotFoundError, WorkflowStartError, WorkflowRunNotFoundError } from "workflow/errors";
 import { checkStream, createShoppingSmokeClient } from "../scripts/shopping-smoke-client.mjs";
 import { checkRecovery } from "../scripts/smoke-recovery.mjs";
 
@@ -32,6 +32,7 @@ registerHooks({
         export const start = (...args) => runtime.start(...args);
         export const getRun = id => runtime.getRun(id);
         export const getHookByToken = token => runtime.getHookByToken(token);
+        export const resumeHook = (...args) => runtime.resumeHook(...args);
       `);
     }
     if (specifier.startsWith("@/lib/")) return { url: path(`${specifier.slice(2)}.ts`), shortCircuit: true };
@@ -101,9 +102,15 @@ globalThis.fetch = async (url, init) => {
       session.revision++;
       break;
     case "attach":
-      if (!turn || (turn.runId && turn.runId !== input.runId)) return reply({ status: 409 });
+      if (!turn || (turn.runId && turn.runId !== input.runId && (turn.runId !== input.previousRunId || session.activeMessageId !== input.messageId || !["starting", "running"].includes(turn.state)))) return reply({ status: 409 });
       turn.runId = input.runId;
       if (turn.state === "starting") turn.state = "running";
+      break;
+    case "fail-unadmitted":
+      if (!turn || turn.runId || turn.state !== "starting") return reply({ status: 409 });
+      turn.state = session.lastTurnState = "failed";
+      if (session.activeMessageId === input.messageId) delete session.activeMessageId;
+      session.revision++;
       break;
     case "finish":
       if (turn.runId && input.runId !== turn.runId) return reply({ status: 409 });
@@ -149,7 +156,7 @@ beforeEach(() => {
       const runId = `run-${this.runs.size + 1}`;
       const done = Promise.withResolvers();
       const run = {
-        runId, context, state: "running", exists: Promise.resolve(true),
+        runId, context, createdAt: Promise.resolve(new Date()), state: "running", exists: Promise.resolve(true),
         get status() { return Promise.resolve(this.state); },
         get readable() { return this.getReadable({ startIndex: 0 }); },
         getReadable({ startIndex }) {
@@ -179,10 +186,18 @@ beforeEach(() => {
     },
     getRun(id) {
       this.lookups.push(id);
-      return this.runs.get(id) ?? { exists: Promise.resolve(false) };
+      return this.runs.get(id) ?? {
+        exists: Promise.resolve(false),
+        get status() { return Promise.reject(new WorkflowRunNotFoundError(id)); },
+      };
+    },
+    async resumeHook(token) {
+      throw new Error("Admission is still materializing");
     },
     async getHookByToken(token) {
-      return this.hooks.get(token);
+      const hook = this.hooks.get(token);
+      if (!hook) throw new HookNotFoundError(token);
+      return hook;
     },
   });
 });
@@ -251,6 +266,7 @@ test("sessions, submissions and run streams reject missing, wrong and unknown cr
   }
   assert.equal(runtime.lookups.length, before);
   assert.equal(runtime.starts.length, 1);
+  await owner.load();
   runtime.runs.get(runId).exists = Promise.resolve(false);
   assert.equal((await owner.request(streamPath(id, runId))).status, 404);
 });
@@ -581,5 +597,209 @@ test("an expired owned session requires an explicit new chat", async () => {
   const reset = await client.request("/api/chat/session", { method: "POST", headers: { "content-type": "application/json" }, body: '{"reset":true}' });
   assert.equal(reset.status, 200);
   assert.notEqual((await reset.json()).id, client.initial.id);
+  assert.equal(runtime.starts.length, 0);
+});
+
+
+test("recovery requeues an admitted stale pending owner with the same token", async () => {
+  runtime.hold = true;
+  const client = await open();
+  const original = runtime.start.bind(runtime);
+  runtime.start = async (...args) => {
+    const run = await original(...args);
+    run.state = "pending";
+    run.createdAt = Promise.resolve(new Date(Date.now() - 120000));
+    throw new WorkflowStartError(run.runId, "queue", new Error("queue unavailable"));
+  };
+  const response = await client.post(submission(client.initial));
+  const runId = checkStream(response);
+  await response.body.cancel();
+  runtime.start = async (...args) => {
+    const owner = runtime.hooks.get(args[2].hook.token);
+    if (owner) runtime.runs.get(owner.runId).state = "running";
+    return original(...args);
+  };
+  await client.load();
+  await client.load();
+  assert.equal(runtime.starts.length, 2);
+  assert.equal(new Set(runtime.starts.map(s => s.hook.token)).size, 1);
+  assert.equal(runtime.runs.size, 1);
+  assert.equal(runtime.runs.get(runId).state, "running");
+  runtime.runs.get(runId).end();
+});
+
+test("an unmaterialized candidate stays retryable and is never attached as an expired run", async () => {
+  const client = await open();
+  const original = runtime.start.bind(runtime);
+  runtime.start = async (flow, args, { hook }) => {
+    runtime.hooks.set(hook.token, { runId: "candidate" });
+    throw new HookConflictError(hook.token, "candidate", { kind: "start" });
+  };
+  assert.equal((await client.post(submission(client.initial))).status, 503);
+  assert.equal((await client.request(`/api/chat/session?id=${client.initial.id}`)).status, 503);
+  const record = [...store.values()][0];
+  assert.equal(record.turns.original.runId, undefined);
+  runtime.resumeHook = async token => {
+    runtime.hooks.delete(token);
+    throw new HookNotFoundError(token);
+  };
+  runtime.start = original;
+  const restored = await client.load();
+  assert.equal(restored.activeTurn, undefined);
+  assert.equal(restored.messages.length, 2);
+  assert.equal(runtime.runs.size, 1);
+});
+
+test("failed unknown tool history permits follow-ups while invalid history cannot reserve a turn", async () => {
+  const client = await open();
+  await client.send("Find mugs");
+  const record = [...store.values()][0];
+  const previous = JSON.parse(record.messages[1]);
+  previous.parts.unshift({ type: "dynamic-tool", toolName: "unknownCatalogTool", toolCallId: "bad", state: "output-error", input: {}, errorText: "private" });
+  previous.parts.unshift({ type: "tool-unknownCatalogTool", toolCallId: "streamed-bad", state: "output-error", input: {}, errorText: "private" });
+  record.messages[1] = JSON.stringify(previous);
+  const saved = await client.load();
+  await chunks(await client.post(submission(saved, user("next"))));
+  assert.equal(runtime.starts.length, 2);
+  assert.ok(!runtime.starts[1].history[1].parts.some(p => p.type === "dynamic-tool"));
+  assert.ok(!runtime.starts[1].history[1].parts.some(p => p.type === "tool-unknownCatalogTool"));
+  assert.ok(runtime.starts[1].history[1].parts.some(p => p.type === "tool-searchProducts" && p.state === "output-available"));
+  const invalid = JSON.parse(record.messages[1]);
+  invalid.parts.push({ type: "file", url: "https://invalid.example/", mediaType: "text/plain" });
+  record.messages[1] = JSON.stringify(invalid);
+  const before = await client.load();
+  for (const id of ["invalid", "constructor", "__proto__"]) {
+    assert.equal((await client.post(submission(before, user(id)))).status, 400);
+  }
+  const after = await client.load();
+  assert.equal(after.activeTurn, undefined);
+  assert.equal(after.revision, before.revision);
+});
+
+test("automatic stream reconnect requeues the same stale pending owner", async () => {
+  runtime.hold = true;
+  const client = await open();
+  const original = runtime.start.bind(runtime);
+  runtime.start = async (...args) => {
+    const run = await original(...args);
+    run.state = "pending";
+    run.createdAt = Promise.resolve(new Date(Date.now() - 120000));
+    throw new WorkflowStartError(run.runId, "queue", new Error("queue unavailable"));
+  };
+  const response = await client.post(submission(client.initial));
+  const runId = checkStream(response);
+  await response.body.cancel();
+  runtime.start = async (...args) => {
+    const owner = runtime.hooks.get(args[2].hook.token);
+    if (owner) runtime.runs.get(owner.runId).state = "running";
+    return original(...args);
+  };
+  const replay = await client.request(streamPath(client.initial.id, runId, 2));
+  checkStream(replay, runId);
+  await replay.body.cancel();
+  assert.equal(runtime.starts.length, 2);
+  assert.equal(runtime.runs.size, 1);
+  assert.equal(runtime.runs.get(runId).state, "running");
+  runtime.runs.get(runId).end();
+});
+
+test("a candidate attached by the previous version recovers only after SDK release", async () => {
+  const client = await open();
+  const original = runtime.start.bind(runtime);
+  runtime.start = async (flow, args, { hook }) => {
+    runtime.hooks.set(hook.token, { runId: "legacy-candidate" });
+    throw new HookConflictError(hook.token, "legacy-candidate", { kind: "start" });
+  };
+  assert.equal((await client.post(submission(client.initial))).status, 503);
+  const record = [...store.values()][0];
+  const turn = record.turns.original;
+  turn.runId = "legacy-candidate";
+  turn.state = "running";
+  const assistantId = turn.assistantId;
+  assert.equal((await client.request(`/api/chat/session?id=${client.initial.id}`)).status, 503);
+  assert.equal(turn.runId, "legacy-candidate");
+  runtime.resumeHook = async token => {
+    runtime.hooks.delete(token);
+    throw new HookNotFoundError(token);
+  };
+  runtime.start = original;
+  const recovered = await client.load();
+  assert.equal(recovered.activeTurn, undefined);
+  assert.equal(recovered.messages.length, 2);
+  assert.equal(recovered.messages[1].id, assistantId);
+  assert.equal(record.turns.original.runId, "run-1");
+  assert.equal(runtime.runs.size, 1);
+});
+
+test("recovery preserves a legacy candidate which materializes without replacement", async () => {
+  runtime.hold = true;
+  const client = await open();
+  const response = await client.post(submission(client.initial));
+  const runId = checkStream(response);
+  await response.body.cancel();
+  const run = runtime.runs.get(runId);
+  run.exists = Promise.resolve(false);
+  runtime.resumeHook = async () => { run.exists = Promise.resolve(true); };
+  const recovered = await client.load();
+  assert.equal(recovered.activeTurn.runId, runId);
+  assert.equal(runtime.starts.length, 1);
+  run.end();
+});
+
+for (const [name, unfinished] of [
+  ["unknown streamed input", [{ type: "tool-input-start", id: "interrupted", toolName: "unknownCatalogTool" }, { type: "tool-input-delta", id: "interrupted", delta: '{"product' }]],
+  ["known streamed input", [{ type: "tool-input-start", id: "interrupted", toolName: "getProductDetails" }, { type: "tool-input-delta", id: "interrupted", delta: '{"product' }]],
+  ["known input without a result", [{ type: "tool-call", toolCallId: "interrupted", toolName: "getProductDetails", input: { productId: "mug_001" } }]],
+]) {
+  test(`an interrupted ${name} cannot poison the next model invocation`, async () => {
+    runtime.parts = [...unfinished, { type: "error", error: new Error("private failure") }];
+    runtime.hold = true;
+    const client = await open();
+    const response = await client.post(submission(client.initial));
+    const runId = checkStream(response);
+    runtime.runs.get(runId).end("failed");
+    await chunks(response);
+    const saved = await client.load();
+    assert.equal(saved.lastTurnState, "failed");
+    assert.ok(saved.messages[1].parts.some(part => part.state === "input-streaming" || part.state === "input-available"));
+    runtime.parts = raw;
+    runtime.hold = false;
+    await chunks(await client.post(submission(saved, user("after-interruption"))));
+    assert.equal(runtime.runs.size, 2);
+    assert.ok(!runtime.starts[1].history.flatMap(message => message.parts).some(part => part.toolCallId === "interrupted"));
+  });
+}
+
+test("successful unknown tool results still fail validation before reservation", async () => {
+  const client = await open();
+  await client.send("Find mugs");
+  const record = [...store.values()][0];
+  const original = JSON.parse(record.messages[1]);
+  const saved = await client.load();
+  for (const type of ["dynamic-tool", "tool-unknownCatalogTool"]) {
+    record.messages[1] = JSON.stringify({ ...original, parts: [...original.parts, {
+      type, toolName: "unknownCatalogTool", toolCallId: "untrusted-success", state: "output-available", input: {}, output: { success: true },
+    }] });
+    assert.equal((await client.post(submission(saved, user("must-not-reserve")))).status, 400);
+    assert.equal(record.activeMessageId, undefined);
+    assert.equal(record.revision, saved.revision);
+  }
+  assert.equal(runtime.starts.length, 1);
+});
+
+
+test("legacy invalid reservations without an admitted owner release the active slot atomically", async () => {
+  const client = await open();
+  const record = [...store.values()][0];
+  const message = user("legacy");
+  record.messages = [JSON.stringify({ id: "invalid", role: "assistant", parts: [{ type: "file", url: "https://invalid.example", mediaType: "text/plain" }] }), JSON.stringify(message)];
+  record.turns.legacy = { messageId: "legacy", assistantId: "legacy-assistant", fingerprint: "old", historyCount: 2, state: "starting" };
+  record.activeMessageId = "legacy";
+  record.revision = 1;
+  const recovered = await client.load();
+  assert.equal(recovered.activeTurn, undefined);
+  assert.equal(recovered.lastTurnState, "failed");
+  assert.equal(recovered.revision, 2);
+  assert.deepEqual(await client.load(), recovered);
   assert.equal(runtime.starts.length, 0);
 });
