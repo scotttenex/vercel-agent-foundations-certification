@@ -199,6 +199,29 @@ test("an interrupted lookup stays interrupted after a successful follow-up", asy
 const pageMeta = (page = 1) => ({ pagination: { page, limit: 2, total: 4, totalPages: 2, hasNextPage: page < 2, hasPreviousPage: page > 1 } });
 const catalogProduct = id => ({ id, name: `Product ${id}`, price: 1250, currency: "USD", images: [], description: "A store product.", category: "fresh-category" });
 
+test("invalid details arguments produce a dynamic failure and still allow a follow-up", async () => {
+  let first = true;
+  const { chat } = createChat(async () => {
+    if (!first) return { stream: convertArrayToReadableStream([start, finish()]) };
+    first = false;
+    return { stream: convertArrayToReadableStream([
+      start, { type: "tool-call", toolCallId: "bad-details", toolName: "getProductDetails", input: "{}" }, finish("tool-calls"),
+    ]) };
+  });
+  globalThis.fetch = async () => { throw new Error("Invalid arguments must not reach the store"); };
+  await chat.sendMessage({ text: "Show product details" });
+  assert.equal(chat.status, "ready");
+  assert.equal(chat.error, undefined);
+  const failed = chat.messages.at(-1).parts.find(part => part.toolCallId === "bad-details");
+  assert.equal(failed.type, "dynamic-tool");
+  assert.equal(failed.toolName, "getProductDetails");
+  assert.equal(failed.state, "output-error");
+  fixture.model = new MockLanguageModelV4({ doStream: answer });
+  await chat.sendMessage({ text: "Please try again" });
+  assert.equal(chat.status, "ready");
+  assert.equal(chat.error, undefined);
+});
+
 test("live category slugs are discovered and filtered pages keep actual metadata", async () => {
   const requests = [];
   globalThis.fetch = async (url, init) => {

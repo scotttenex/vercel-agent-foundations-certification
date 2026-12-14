@@ -84,16 +84,16 @@ export function AgentPanelSync() {
       firstRun.current = false
       return
     }
-    const params = new URLSearchParams(window.location.search)
+    const url = new URL(window.location.href)
+    const params = url.searchParams
     const hasParam = params.has(CHAT_PARAM)
     if (effectiveOpen === hasParam) return // already in sync — no churn/loops
     if (effectiveOpen) params.set(CHAT_PARAM, CHAT_VALUE)
     else params.delete(CHAT_PARAM)
-    const qs = params.toString()
     window.history.replaceState(
       window.history.state,
       "",
-      qs ? `${pathname}?${qs}` : pathname,
+      `${url.pathname}${url.search}${url.hash}`,
     )
   }, [effectiveOpen, pathname])
 

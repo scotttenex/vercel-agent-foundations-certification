@@ -61,33 +61,41 @@ async function getAllCategoriesStep() {
   }
 }
 
-async function getProductDetailsStep(input: z.infer<typeof productDetailsInputSchema>) {
+async function getProductStep(input: z.infer<typeof productDetailsInputSchema>) {
   "use step";
-  let product;
   try {
     const record = await getProductById(input.productId, { cache: "no-store" });
     if (record.id !== input.productId) throw new Error("Product record does not match requested ID.");
-    product = productDetailsOutputSchema.shape.product.unwrap().parse({
+    const product = productDetailsOutputSchema.shape.product.unwrap().parse({
       ...productSummary(record), description: record.description, category: record.category,
     });
+    return { product };
   } catch (error) {
     retryCatalogFailure(error);
     const missing = error instanceof ApiRequestError && error.status === 404;
-    return { product: null, stock: null, notice: "Product details unavailable.", error: missing
+    return { product: null, error: missing
       ? "That product could not be found. Try searching the catalog again."
       : "I couldn't load that product right now. Please try again later." };
   }
-  let stock = null;
-  let stockError: string | undefined;
+}
+
+async function getStockStep(productId: string) {
+  "use step";
   try {
-    stock = productDetailsOutputSchema.shape.stock.unwrap().parse(await getProductStock(product.id));
-    if (stock.productId !== product.id) throw new Error("Stock record does not match product.");
+    const stock = productDetailsOutputSchema.shape.stock.unwrap().parse(await getProductStock(productId));
+    if (stock.productId !== productId) throw new Error("Stock record does not match product.");
+    return { stock };
   } catch (error) {
     retryCatalogFailure(error);
-    stock = null;
-    stockError = "Current availability couldn't be checked. Stock is unknown.";
+    return { stock: null, stockError: "Current availability couldn't be checked. Stock is unknown." };
   }
-  return { product, stock, stockError, notice: "The store API does not provide product option or variant data." };
+}
+
+async function getProductDetails(input: z.infer<typeof productDetailsInputSchema>) {
+  const result = await getProductStep(input);
+  if (!result.product) return { ...result, stock: null, notice: "Product details unavailable." };
+  const availability = await getStockStep(result.product.id);
+  return { ...result, ...availability, notice: "The store API does not provide product option or variant data." };
 }
 
 export const shoppingTools = {
@@ -101,6 +109,6 @@ export const shoppingTools = {
   }),
   getProductDetails: tool({
     description: "Get the description, price, images and current stock for a real product ID from earlier catalog results. Stock may be unknown; no option or variant data is available.",
-    inputSchema: productDetailsInputSchema, outputSchema: productDetailsOutputSchema, execute: getProductDetailsStep,
+    inputSchema: productDetailsInputSchema, outputSchema: productDetailsOutputSchema, execute: getProductDetails,
   }),
 };

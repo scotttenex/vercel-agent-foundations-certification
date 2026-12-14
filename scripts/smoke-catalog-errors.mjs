@@ -9,8 +9,26 @@ import { DefaultChatTransport } from "ai";
 let mode = "empty";
 let reads = 0;
 let scenarioReads = 0;
+let productReads = 0;
+let stockReads = 0;
 const marker = "fixture-private-credential-never-forward";
+const product = { id: "fixture-mug", name: "Fixture Mug", description: "A fixture mug", price: 1250, currency: "USD", category: "mugs", images: [] };
 const fixture = createServer((request, response) => {
+  if (mode.startsWith("stock-")) {
+    response.setHeader("Content-Type", "application/json");
+    if (request.url.startsWith("/api/products?")) {
+      response.end(JSON.stringify({ success: true, data: [product], meta: { pagination: { page: 1, limit: 10, total: 1, totalPages: 1, hasNextPage: false, hasPreviousPage: false } } }));
+    } else if (request.url.startsWith("/api/products/fixture-mug/stock?")) {
+      stockReads++;
+      if (mode === "stock-recovers" && stockReads === 2) response.end(JSON.stringify({ success: true, data: { productId: product.id, stock: 3, inStock: true, lowStock: true } }));
+      else { response.statusCode = 503; response.end(JSON.stringify({ success: false, error: { message: marker } })); }
+    } else if (request.url.startsWith("/api/products/fixture-mug?")) {
+      productReads++;
+      if (productReads === 1) response.end(JSON.stringify({ success: true, data: product }));
+      else { response.statusCode = 503; response.end(JSON.stringify({ success: false, error: { message: marker } })); }
+    } else response.writeHead(404).end();
+    return;
+  }
   if (!request.url.startsWith("/api/products?")) {
     response.writeHead(404).end();
     return;
@@ -84,6 +102,31 @@ try {
   assert.equal(reads, before);
   assert.match(chat.messages.at(-1).parts.filter(p => p.type === "text").map(p => p.text).join(""), /shop|product|store/i);
   console.log("unrelated request: passed; redirected to shopping without a catalog read");
+  for (const scenario of ["stock-recovers", "stock-unavailable"]) {
+    mode = scenario;
+    productReads = 0;
+    stockReads = 0;
+    const chat = new Chat({ transport: new DefaultChatTransport({ api: `${base}/api/chat`, fetch: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(90_000) }) }) });
+    await chat.sendMessage({ text: "Search for the fixture mug." });
+    assert.equal(chat.error, undefined);
+    await chat.sendMessage({ text: "Call getProductDetails exactly once for that mug to check details and stock. Report the result even if availability is unknown; do not start a second details lookup." });
+    assert.equal(chat.error, undefined);
+    const parts = chat.messages.at(-1).parts.filter(part => part.type === "tool-getProductDetails" && part.state === "output-available");
+    assert.equal(parts.length, 1);
+    assert.equal(parts[0].output.product?.id, product.id, "Previously loaded details must survive stock retries");
+    assert.equal(productReads, 1, "Stock retries must replay the checkpoint, not refetch the product");
+    if (scenario === "stock-recovers") {
+      assert.equal(stockReads, 2);
+      assert.equal(parts[0].output.stock.stock, 3);
+    } else {
+      assert.ok(stockReads >= 2 && stockReads <= 4);
+      assert.equal(parts[0].output.stock, null);
+      assert.match(parts[0].output.stockError, /unknown/);
+    }
+    assert.ok(!JSON.stringify(chat.messages).includes(marker));
+    assert.ok(!logs.includes(marker));
+    console.log(`${scenario}: passed; ${productReads} product read, ${stockReads} independent stock reads`);
+  }
 } finally {
   if (server.exitCode === null) {
     server.kill("SIGTERM");

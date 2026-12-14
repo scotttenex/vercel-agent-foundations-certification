@@ -7,13 +7,15 @@ interface ProductCardProps {
   product: Pick<Product, "id" | "name" | "price" | "currency" | "images">
   priority?: boolean
   imageSizes?: string
+  onNavigate?: () => void
 }
 
-export function ProductCard({ product, priority = false, imageSizes = "(min-width: 1024px) 25vw, (min-width: 640px) 33vw, 50vw" }: ProductCardProps) {
+export function ProductCard({ product, priority = false, imageSizes = "(min-width: 1024px) 25vw, (min-width: 640px) 33vw, 50vw", onNavigate }: ProductCardProps) {
   const image = product.images[0]
   return (
     <Link
       href={`/products/${product.id}`}
+      onNavigate={onNavigate}
       className="group block overflow-hidden rounded-lg border border-border bg-card transition-colors hover:border-foreground/20"
     >
       <div className="relative aspect-square overflow-hidden bg-secondary">
