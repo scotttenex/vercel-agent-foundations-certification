@@ -1,6 +1,6 @@
 import { createUIMessageStreamResponse } from "ai";
 import { after } from "next/server";
-import { createShoppingReplayStream } from "@/lib/shopping-http";
+import { createShoppingRunStream } from "@/lib/shopping-run-stream";
 import { reserveTurn, ShoppingSessionError } from "@/lib/shopping-session";
 import { ensureShoppingRun, reconcileShoppingSession } from "@/lib/shopping-runs";
 import { prepareShoppingHistory } from "@/lib/shopping-history";
@@ -31,8 +31,10 @@ export async function POST(request: Request) {
     after(() => admission.then(() => {}, () => {}));
     const accepted = await admission;
     const { turn, run } = accepted;
+    const { stream, settled } = createShoppingRunStream(accepted.session, turn, run, 0, request.signal);
+    after(settled);
     return createUIMessageStreamResponse({
-      stream: createShoppingReplayStream(run, turn.assistantId),
+      stream,
       headers: { "x-workflow-run-id": run.runId, "x-shopping-revision": String(accepted.session.revision), "Cache-Control": "no-store" },
     });
   } catch (error) { return shoppingError(error); }

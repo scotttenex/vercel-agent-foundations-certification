@@ -1,43 +1,31 @@
 import { getHookByToken, getRun, resumeHook, start } from "workflow/api";
 import { HookConflictError, HookNotFoundError, WorkflowRunNotFoundError, RunExpiredError } from "workflow/errors";
 import { chatFlow } from "./workflows/chat-flow";
-import { attachRun, failUnadmittedTurn, readSession, hash, sessionKey, ShoppingSessionError, type ShoppingSession, type ShoppingTurn } from "./shopping-session";
+import { attachRun, claimRunWake, failUnadmittedTurn, readSession, hash, sessionKey, ShoppingSessionError, type ShoppingSession, type ShoppingTurn } from "./shopping-session";
 import { finalizeShoppingTurn } from "./shopping-completion";
 import { prepareShoppingHistory } from "./shopping-history";
 
 export async function ensureShoppingRun(session: ShoppingSession, turn: ShoppingTurn) {
   // Admission identity is shared by retries, but never across environments.
   const token = `shopping:${hash(`${sessionKey(session.id)}:${turn.messageId}`)}`;
-  let previousRunId: string | undefined;
   if (turn.runId) {
     const existing = getRun(turn.runId);
-    if (await existing.exists) {
-      if (await existing.status !== "pending" || Date.now() - (await existing.createdAt).getTime() <= 60000) return existing;
-      // Same-token start wakes a stale pending owner without admitting a second run.
-    } else {
-      if (session.activeMessageId !== turn.messageId || !["starting", "running"].includes(turn.state)) {
-        throw new ShoppingSessionError(404, "Conversation not found or expired.");
-      }
-      // Earlier versions could attach a candidate before it became a run.
-      // Only the SDK can decide whether that candidate may still materialize.
-      let owner;
-      try { owner = await getHookByToken(token); }
-      catch (error) { if (!HookNotFoundError.is(error)) throw error; }
-      if (owner?.runId === turn.runId) {
-        try { await resumeHook(token, { type: "shopping-admission-recovery" }); }
-        catch (error) {
-          if (!HookNotFoundError.is(error)) throw new ShoppingSessionError(503, "Shopping chat is starting. Reconnect to try again.");
-          previousRunId = turn.runId;
-        }
-        if (!previousRunId) {
-          if (!await getRun(turn.runId).exists) throw new ShoppingSessionError(503, "Shopping chat is starting. Reconnect to try again.");
-          return getRun(turn.runId);
-        }
-      } else {
-        // A free token or a different owner proves the old candidate was released.
-        previousRunId = turn.runId;
+    // An attached ID is immutable, including records from older versions.
+    // Losing Workflow storage must never admit the same user task again.
+    if (!await existing.exists) throw new ShoppingSessionError(404, "Conversation not found or expired.");
+    if (await existing.status === "pending" && Date.now() - (await existing.createdAt).getTime() >= 60000) {
+      const hook = await getHookByToken(token);
+      if (hook.runId !== turn.runId) throw new ShoppingSessionError(404, "Conversation not found or expired.");
+      // A resolved hook targets this owner even if its token is later reused.
+      // Unlike start(), resumeHook() cannot admit a replacement run.
+      if (await claimRunWake(session, { ...turn, runId: turn.runId })) {
+        await resumeHook(hook, { type: "shopping-admission-recovery" });
       }
     }
+    return existing;
+  }
+  if (session.activeMessageId !== turn.messageId || turn.state !== "starting") {
+    throw new ShoppingSessionError(409, "The conversation changed. Reconnect before sending another message.");
   }
   let history;
   try { history = await prepareShoppingHistory(session.id, session.messages.slice(0, turn.historyCount)); }
@@ -78,7 +66,7 @@ export async function ensureShoppingRun(session: ShoppingSession, turn: Shopping
       }
       if (!await getRun(runId).exists) throw new ShoppingSessionError(503, "Shopping chat is starting. Reconnect to try again.");
     }
-    await attachRun(session.id, session.ownerHash, turn.messageId, runId, previousRunId);
+    await attachRun(session.id, session.ownerHash, turn.messageId, runId);
     console.info("[shopping.chat.accepted]", { runId, messageId: turn.messageId });
     return getRun(runId);
   }

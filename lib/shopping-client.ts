@@ -5,22 +5,27 @@ import type { publicSession } from "./shopping-session";
 
 type Session = ReturnType<typeof publicSession>;
 type Pending = { id: string; text: string };
+type Terminal = "invalid" | "full";
+type Stored = Pending | { terminal: Terminal };
 type Phase = "restoring" | "ready" | "sending" | "reconnecting" | "resetting"
-  | "pending" | "disconnected" | "failed" | "expired" | "full" | "storage-error" | "reset-error" | "unsupported";
+  | "pending" | "disconnected" | "failed" | "expired" | Terminal | "storage-error" | "reset-error" | "unsupported";
 
 export type ShoppingView = {
   chat?: Chat<ShoppingUIMessage>;
   phase: Phase;
   pendingText?: string;
+  interruptedAssistantIds?: string[];
 };
 
+const submissionApi = "/api/chat";
 const sessionApi = "/api/chat/session";
 const jsonHeaders = { "Content-Type": "application/json" };
 const pendingKey = (id: string) => `shopping:pending:${id}`;
 
-function readPending(id: string): Pending | undefined {
+function readPending(id: string): Stored | undefined {
   try {
     const saved = JSON.parse(sessionStorage.getItem(pendingKey(id)) ?? "null");
+    if (saved?.terminal === "invalid" || saved?.terminal === "full") return { terminal: saved.terminal };
     if (typeof saved?.id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(saved.id)
       && typeof saved.text === "string" && saved.text.trim() && saved.text.length <= 4000) {
       return { id: saved.id, text: saved.text };
@@ -40,15 +45,17 @@ function forgetPending(id: string) {
 
 class ShoppingHttpError extends Error {
   status: number;
-  constructor(status: number) {
+  submission: boolean;
+  constructor(status: number, submission = false) {
     super(`Shopping chat returned HTTP ${status}`);
     this.status = status;
+    this.submission = submission;
   }
 }
 
 async function request(url: RequestInfo | URL, init?: RequestInit) {
   const response = await fetch(url, { ...init, cache: "no-store" });
-  if (!response.ok) throw new ShoppingHttpError(response.status);
+  if (!response.ok) throw new ShoppingHttpError(response.status, url === submissionApi && init?.method === "POST");
   return response;
 }
 
@@ -61,7 +68,7 @@ class ShoppingTransport extends WorkflowChatTransport<ShoppingUIMessage> {
 
   constructor() {
     super({
-      api: "/api/chat",
+      api: submissionApi,
       prepareSendMessagesRequest: ({ id, messages }) => ({
         headers: jsonHeaders,
         body: { id, expectedRevision: this.revision, message: messages.at(-1) },
@@ -89,6 +96,8 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   let chat: ShoppingView["chat"];
   let transport: ShoppingTransport;
   let pending: Pending | undefined;
+  let terminal: Terminal | undefined;
+  let interruptedAssistantIds: string[] = [];
   let phase: Phase = "restoring";
   let lastTurnState: Session["lastTurnState"];
   let lifetime = new AbortController();
@@ -96,7 +105,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   function show(next: Phase) {
     phase = next;
     const visible = pending && chat?.messages.some(message => message.id === pending?.id);
-    publish({ chat, phase, pendingText: visible ? undefined : pending?.text });
+    publish({ chat, phase, interruptedAssistantIds, pendingText: visible ? undefined : pending?.text });
   }
 
   function stop() {
@@ -133,10 +142,13 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       if (reset && chat) forgetPending(chat.id);
       transport = new ShoppingTransport();
       chat = new Chat<ShoppingUIMessage>({ id: session.id, transport });
-      pending = readPending(session.id);
+      const saved = readPending(session.id);
+      pending = saved && "id" in saved ? saved : undefined;
+      terminal = saved && "terminal" in saved ? saved.terminal : undefined;
     }
     transport.revision = session.revision;
     lastTurnState = session.lastTurnState;
+    interruptedAssistantIds = session.interruptedAssistantIds ?? [];
     transport.runId = session.activeTurn?.runId;
     chat.clearError();
     chat.messages = session.messages;
@@ -186,6 +198,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       }
       signal.throwIfAborted();
       if (!chat) return;
+      if (terminal) return show(terminal);
 
       // Only an explicit retry may submit a saved, still-unacknowledged ID.
       if (!active && pending && (retryPending || action === "send")) {
@@ -217,7 +230,28 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof ShoppingHttpError && error.status === 404) return show("expired");
-      if (error instanceof ShoppingHttpError && error.status === 413) return show("full");
+      if (error instanceof ShoppingHttpError && error.submission && (error.status === 400 || error.status === 413) && chat && pending) {
+        // Retire the rejected ID before any further I/O, even if history is offline.
+        const rejectedId = pending.id;
+        pending = undefined;
+        terminal = error.status === 400 ? "invalid" : "full";
+        try {
+          sessionStorage.setItem(pendingKey(chat.id), JSON.stringify({ terminal }));
+        } catch {
+          forgetPending(chat.id);
+        }
+        chat.clearError();
+        chat.messages = chat.messages.filter(message => message.role !== "user" || message.id !== rejectedId);
+        show(terminal);
+        try {
+          await load(signal, chat.id);
+        } catch {
+          // Keep the last known history and terminal notice until a reload or reset.
+          return;
+        }
+        if (!signal.aborted) show(terminal);
+        return;
+      }
       if (action === "reset") return show("reset-error");
       show("disconnected");
     }

@@ -13,7 +13,8 @@ export async function prepareShoppingHistory(id: string, messages: ShoppingUIMes
   const canonical = messages.map(message => ({
     ...message,
     parts: message.role === "assistant" ? message.parts.filter(part =>
-      !(isToolUIPart(part) && part.state !== "output-available")) : message.parts,
+      !(isToolUIPart(part) && part.state !== "output-available")
+      && !((part.type === "text" || part.type === "reasoning") && part.state === "streaming")) : message.parts,
   })).filter(message => message.parts.length > 0);
   const parsed = shoppingRequestSchema.safeParse({ id, messages: canonical });
   if (parsed.success) {

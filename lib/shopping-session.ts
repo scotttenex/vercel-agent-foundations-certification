@@ -10,6 +10,7 @@ export class ShoppingSessionError extends Error {
 export type ShoppingTurn = {
   messageId: string; assistantId: string; fingerprint: string; historyCount: number;
   state: "starting" | "running" | "completed" | "failed"; runId?: string;
+  wake?: { id: string; at: number };
 };
 export type ShoppingSession = {
   id: string; ownerHash: string; expiresAt: number; revision: number;
@@ -59,11 +60,15 @@ if op == 'reserve' then
 elseif op == 'attach' then
   local t = s.turns[input.messageId]
   if not t then return cjson.encode({status=409}) end
-  if t.runId and t.runId ~= input.runId then
-    if t.runId ~= input.previousRunId or s.activeMessageId ~= input.messageId or (t.state ~= 'starting' and t.state ~= 'running') then return cjson.encode({status=409}) end
-  end
+  if not t.runId and (s.activeMessageId ~= input.messageId or t.state ~= 'starting') then return cjson.encode({status=409}) end
+  if t.runId and t.runId ~= input.runId then return cjson.encode({status=409}) end
   t.runId = input.runId
   if t.state == 'starting' then t.state = 'running' end
+elseif op == 'wake' then
+  local t = s.turns[input.messageId]
+  if not t or t.runId ~= input.runId or s.activeMessageId ~= input.messageId or (t.state ~= 'starting' and t.state ~= 'running') then return cjson.encode({session=s}) end
+  if t.wake and tonumber(ARGV[3]) - t.wake.at < 60000 then return cjson.encode({session=s}) end
+  t.wake = {id=input.wakeId, at=tonumber(ARGV[3])}
 elseif op == 'fail-unadmitted' then
   local t = s.turns[input.messageId]
   if not t or t.runId or t.state ~= 'starting' then return cjson.encode({status=409}) end
@@ -139,13 +144,22 @@ export async function reserveTurn(session: ShoppingSession, revision: number, me
   return mutate("reserve", session.id, session.ownerHash, { messageId: message.id, fingerprint, revision, message: JSON.stringify(message), turn });
 }
 export const failUnadmittedTurn = (id: string, owner: string, messageId: string) => mutate("fail-unadmitted", id, owner, { messageId });
-export const attachRun = (id: string, owner: string, messageId: string, runId: string, previousRunId?: string) => mutate("attach", id, owner, { messageId, runId, previousRunId });
+export const attachRun = (id: string, owner: string, messageId: string, runId: string) => mutate("attach", id, owner, { messageId, runId });
+export async function claimRunWake(session: ShoppingSession, turn: ShoppingTurn & { runId: string }) {
+  const wakeId = randomUUID();
+  const claimed = await mutate("wake", session.id, session.ownerHash, { messageId: turn.messageId, runId: turn.runId, wakeId });
+  return claimed.turns[turn.messageId]?.wake?.id === wakeId;
+}
 export const finishTurn = (id: string, owner: string, messageId: string, message: ShoppingUIMessage | undefined, state: "completed" | "failed", runId?: string) => mutate("finish", id, owner, {
   messageId, message: message ? JSON.stringify(message) : undefined, partCount: message?.parts.length ?? 0, state, runId,
   overflowMessage: JSON.stringify({ id: message?.id, role: "assistant", parts: [{ type: "text", text: "This response was too large to save. Please start a new chat." }] }),
 });
 export function publicSession(session: ShoppingSession) {
   const turn = session.activeMessageId ? session.turns[session.activeMessageId] : undefined;
+  const assistants = new Set(session.messages.filter(message => message.role === "assistant").map(message => message.id));
+  const interruptedAssistantIds = Object.values(session.turns)
+    .filter(turn => turn.state === "failed" && assistants.has(turn.assistantId)).map(turn => turn.assistantId);
   return { id: session.id, revision: session.revision, messages: session.messages, expiresAt: session.expiresAt, lastTurnState: session.lastTurnState,
+    interruptedAssistantIds,
     activeTurn: turn ? { messageId: turn.messageId, assistantId: turn.assistantId, runId: turn.runId, state: turn.state } : undefined };
 }

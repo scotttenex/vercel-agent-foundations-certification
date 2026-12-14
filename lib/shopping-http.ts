@@ -2,20 +2,25 @@ import { createModelCallToUIChunkTransform, type ModelCallStreamPart } from "@ai
 import type { UIMessageChunk } from "ai";
 
 export const RESPONSE_ERROR = "I couldn't finish that response. Please try again.";
+const MAX_RAW_PARTS = 100_000;
 type ShoppingReadable = ReadableStream<ModelCallStreamPart> & { getTailIndex?: () => Promise<number> };
 
 export class ShoppingStreamOverflowError extends Error {}
 
 function checkedCount(count: number) {
   if (!Number.isSafeInteger(count) || count < 0) throw new Error("Invalid response stream length.");
-  if (count > 100000) throw new ShoppingStreamOverflowError("Response stream exceeded its limit.");
   return count;
+}
+
+function checkLimit(count: number) {
+  if (count > MAX_RAW_PARTS) throw new ShoppingStreamOverflowError("Response stream exceeded its limit.");
 }
 
 // A terminal workflow can leave its writable open. Read exactly the persisted
 // tail instead of relying on EOF or discarding chunks when the run fails.
 export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
   let remaining = checkedCount(count);
+  checkLimit(remaining);
   const reader = readable.getReader();
   return new ReadableStream<ModelCallStreamPart>({
     async pull(controller) {
@@ -42,46 +47,84 @@ export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
   });
 }
 
-function terminalAwareStream(readable: ShoppingReadable, completed: Promise<boolean>) {
+function terminalAwareStream(readable: ShoppingReadable, completed: Promise<boolean>, overflow: () => void) {
   const reader = readable.getReader();
   let consumed = 0;
-  let cancelled = false;
-  // A tail lookup is available on real Workflow streams. The timeout fallback
-  // also supports a failed source which never opened a persisted stream.
-  const boundary = completed.then(async succeeded => {
-    if (readable.getTailIndex) return checkedCount((await readable.getTailIndex()) + 1);
-    if (succeeded) return new Promise<number>(() => {});
-    return new Promise<number>(resolve => setTimeout(() => resolve(consumed), 100));
-  });
-  void boundary.catch(() => {});
+  let tail: number | undefined;
+  let reading = false;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let boundary: Promise<void>;
+
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+    return reader.cancel().catch(() => {});
+  }
+
+  function fail(controller: ReadableStreamDefaultController<ModelCallStreamPart>, error: unknown) {
+    if (stopped) return;
+    controller.error(error);
+    void stop();
+  }
+
+  function endOverflow(controller: ReadableStreamDefaultController<ModelCallStreamPart>) {
+    // Close normally so the SDK drains every UI chunk produced by the bounded
+    // prefix (a retry commit can emit a batch). Report overflow after its flush.
+    overflow();
+    controller.close();
+    void stop();
+  }
+
+  // Apply a known tail only when the next raw part is requested. An oversized
+  // tail proves overflow once the transform has received the entire prefix.
+  function guardRead(controller: ReadableStreamDefaultController<ModelCallStreamPart>) {
+    if (tail === undefined) return;
+    if (consumed === MAX_RAW_PARTS && tail > MAX_RAW_PARTS) return endOverflow(controller);
+    if (consumed >= tail) {
+      controller.close();
+      void stop();
+    } else {
+      timer = setTimeout(() => fail(controller, new Error("Response stream timed out.")), 5000);
+    }
+  }
+
   return new ReadableStream<ModelCallStreamPart>({
+    start(controller) {
+      // Observe completion once instead of retaining a callback per live part.
+      boundary = completed.then(async succeeded => {
+        if (stopped) return;
+        if (readable.getTailIndex) tail = checkedCount((await readable.getTailIndex()) + 1);
+        // A failed source may never have opened a persisted stream.
+        else if (!succeeded) tail = await new Promise<number>(resolve => setTimeout(() => resolve(consumed), 100));
+        if (reading && !stopped) guardRead(controller);
+      }).catch(error => fail(controller, error));
+    },
     async pull(controller) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let settled = false;
       try {
-        const result = await Promise.race([
-          reader.read(),
-          boundary.then(async count => {
-            if (settled) return new Promise<never>(() => {});
-            if (consumed >= count) return { done: true as const, value: undefined };
-            return new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Response stream timed out.")), 5000); });
-          }),
-        ]);
-        if (cancelled) return;
+        reading = true;
+        guardRead(controller);
+        if (stopped) return;
+        const result = await reader.read();
+        if (stopped) return;
         if (result.done) {
           // EOF may win the race before the workflow reports its final tail.
-          if (readable.getTailIndex && consumed < await boundary) throw new Error("Response stream ended before its persisted tail.");
-          if (cancelled) return;
+          if (readable.getTailIndex) await boundary;
+          if (stopped) return;
+          if (consumed === MAX_RAW_PARTS && tail !== undefined && tail > MAX_RAW_PARTS) return endOverflow(controller);
+          if (tail !== undefined && consumed < tail) throw new Error("Response stream ended before its persisted tail.");
           controller.close();
-          void reader.cancel().catch(() => {});
-        } else { consumed++; controller.enqueue(result.value); }
+          void stop();
+        } else {
+          if (++consumed > MAX_RAW_PARTS) return endOverflow(controller);
+          controller.enqueue(result.value);
+        }
       } catch (error) {
-        if (!cancelled) controller.error(error);
-        void reader.cancel().catch(() => {});
-      } finally { settled = true; clearTimeout(timer); }
+        fail(controller, error);
+      } finally { reading = false; clearTimeout(timer); }
     },
-    cancel() { cancelled = true; return reader.cancel().catch(() => {}); },
-  });
+    cancel: stop,
+  }, { highWaterMark: 0 });
 }
 
 export function isAllowedShoppingOrigin(origin: string | null, requestUrl: string, development: boolean) {
@@ -109,7 +152,8 @@ export function createShoppingUIStream(run: {
   // Observe rejection immediately, including if the browser disconnects. A
   // closed SDK stream alone does not mean that the durable run succeeded.
   const completed = run.returnValue.then(() => true, () => false);
-  const reader = terminalAwareStream(run.readable, completed).pipeThrough(createModelCallToUIChunkTransform({
+  let overflowed = false;
+  const reader = terminalAwareStream(run.readable, completed, () => { overflowed = true; }).pipeThrough(createModelCallToUIChunkTransform({
     sendReasoning: false,
     onError: () => RESPONSE_ERROR,
   })).getReader();
@@ -124,7 +168,8 @@ export function createShoppingUIStream(run: {
           const { value, done } = await reader.read();
           if (cancelled) return;
           if (done) {
-            const succeeded = await completed;
+            if (overflowed && strict) throw new ShoppingStreamOverflowError("Response stream exceeded its limit.");
+            const succeeded = overflowed ? false : await completed;
             if (cancelled) return;
             if (!succeeded && !sawError) controller.enqueue({ type: "error", errorText: RESPONSE_ERROR });
             controller.enqueue(finish);

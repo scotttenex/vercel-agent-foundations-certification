@@ -45,6 +45,7 @@ export function AgentSidebar() {
             chat={view.chat}
             phase={view.phase}
             pendingText={view.pendingText}
+            interruptedAssistantIds={view.interruptedAssistantIds}
             onSend={client.send}
             onRetry={client.retry}
             onProductNavigate={() => { if (isMobile) setOpenMobile(false); }}

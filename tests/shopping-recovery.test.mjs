@@ -46,12 +46,13 @@ const sessionRoute = await import(path("app/api/chat/session/route.ts"));
 const chatRoute = await import(path("app/api/chat/route.ts"));
 const streamRoute = await import(path("app/api/chat/[id]/stream/route.ts"));
 const { finalizeShoppingTurn } = await import(path("lib/shopping-completion.ts"));
-const { sessionScript } = await import(path("lib/shopping-session.ts"));
+const { sessionScript, hash } = await import(path("lib/shopping-session.ts"));
 
 async function routeFetch(url, init) {
   const request = new NextRequest(url, init);
   const outgoing = new NextResponse();
   const after = [];
+  runtime.afterCallbacks = after;
   return cookies.run({
     after,
     get: name => request.cookies.get(name),
@@ -64,7 +65,7 @@ async function routeFetch(url, init) {
     else {
       const match = pathname.match(/^\/api\/chat\/([^/]+)\/stream$/);
       assert.ok(match);
-      response = await streamRoute.GET(request, { params: Promise.resolve({ id: decodeURIComponent(match[1]) }) });
+      response = await streamRoute[request.method](request, { params: Promise.resolve({ id: decodeURIComponent(match[1]) }) });
     }
     for (const cookie of outgoing.headers.getSetCookie()) response.headers.append("Set-Cookie", cookie);
     for (const callback of after) await callback();
@@ -102,9 +103,15 @@ globalThis.fetch = async (url, init) => {
       session.revision++;
       break;
     case "attach":
-      if (!turn || (turn.runId && turn.runId !== input.runId && (turn.runId !== input.previousRunId || session.activeMessageId !== input.messageId || !["starting", "running"].includes(turn.state)))) return reply({ status: 409 });
+      if (!turn || (!turn.runId && (session.activeMessageId !== input.messageId || turn.state !== "starting")) || (turn.runId && turn.runId !== input.runId)) return reply({ status: 409 });
       turn.runId = input.runId;
       if (turn.state === "starting") turn.state = "running";
+      break;
+    case "wake":
+      if (turn && turn.runId === input.runId && session.activeMessageId === input.messageId
+        && ["starting", "running"].includes(turn.state) && (!turn.wake || Number(now) - turn.wake.at >= 60000)) {
+        turn.wake = { id: input.wakeId, at: Number(now) };
+      }
       break;
     case "fail-unadmitted":
       if (!turn || turn.runId || turn.state !== "starting") return reply({ status: 409 });
@@ -155,6 +162,9 @@ beforeEach(() => {
       if (previous) throw new HookConflictError(hook.token, previous.runId, { kind: "start" });
       const runId = `run-${this.runs.size + 1}`;
       const done = Promise.withResolvers();
+      // The real SDK creates this promise lazily; this eager fixture also
+      // represents runs whose returnValue no response reader ever accesses.
+      void done.promise.catch(() => {});
       const run = {
         runId, context, createdAt: Promise.resolve(new Date()), state: "running", exists: Promise.resolve(true),
         get status() { return Promise.resolve(this.state); },
@@ -197,7 +207,7 @@ beforeEach(() => {
     async getHookByToken(token) {
       const hook = this.hooks.get(token);
       if (!hook) throw new HookNotFoundError(token);
-      return hook;
+      return { token, ...hook };
     },
   });
 });
@@ -614,14 +624,13 @@ test("recovery requeues an admitted stale pending owner with the same token", as
   const response = await client.post(submission(client.initial));
   const runId = checkStream(response);
   await response.body.cancel();
-  runtime.start = async (...args) => {
-    const owner = runtime.hooks.get(args[2].hook.token);
-    if (owner) runtime.runs.get(owner.runId).state = "running";
-    return original(...args);
+  runtime.resumeHook = async hook => {
+    runtime.runs.get(hook.runId).state = "running";
+    return hook;
   };
   await client.load();
   await client.load();
-  assert.equal(runtime.starts.length, 2);
+  assert.equal(runtime.starts.length, 1);
   assert.equal(new Set(runtime.starts.map(s => s.hook.token)).size, 1);
   assert.equal(runtime.runs.size, 1);
   assert.equal(runtime.runs.get(runId).state, "running");
@@ -689,61 +698,256 @@ test("automatic stream reconnect requeues the same stale pending owner", async (
   const response = await client.post(submission(client.initial));
   const runId = checkStream(response);
   await response.body.cancel();
-  runtime.start = async (...args) => {
-    const owner = runtime.hooks.get(args[2].hook.token);
-    if (owner) runtime.runs.get(owner.runId).state = "running";
-    return original(...args);
+  runtime.resumeHook = async hook => {
+    runtime.runs.get(hook.runId).state = "running";
+    return hook;
   };
   const replay = await client.request(streamPath(client.initial.id, runId, 2));
   checkStream(replay, runId);
   await replay.body.cancel();
-  assert.equal(runtime.starts.length, 2);
+  assert.equal(runtime.starts.length, 1);
   assert.equal(runtime.runs.size, 1);
   assert.equal(runtime.runs.get(runId).state, "running");
   runtime.runs.get(runId).end();
 });
 
-test("a candidate attached by the previous version recovers only after SDK release", async () => {
+for (const legacy of [false, true]) {
+  test(`a missing attached ${legacy ? "legacy candidate" : "confirmed run"} requires New chat without another admission`, async () => {
+    runtime.hold = true;
+    const client = await open();
+    const response = await client.post(submission(client.initial));
+    const runId = checkStream(response);
+    await response.body.cancel();
+    const run = runtime.runs.get(runId);
+    const turn = [...store.values()][0].turns.original;
+    if (legacy) turn.state = "starting";
+    runtime.runs.delete(runId);
+    runtime.hooks.clear();
+    const starts = runtime.starts.length;
+    assert.equal((await client.request(`/api/chat/session?id=${client.initial.id}`)).status, 404);
+    assert.equal((await client.request(streamPath(client.initial.id, runId))).status, 404);
+    assert.equal((await client.post(submission(client.initial))).status, 404);
+    assert.equal(runtime.starts.length, starts);
+    assert.equal(turn.runId, runId);
+    run.end();
+  });
+}
+
+for (const resumed of [false, true]) {
+  test(`an open ${resumed ? "resumed" : "initial"} stream wakes its young pending owner after one minute`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    runtime.hold = runtime.openTail = true;
+    runtime.parts = [];
+    const client = await open();
+    const original = runtime.start.bind(runtime);
+    runtime.start = async (...args) => {
+      const run = await original(...args);
+      run.state = "pending";
+      throw new WorkflowStartError(run.runId, "queue", new Error("queue unavailable"));
+    };
+    let response = await client.post(submission(client.initial));
+    const runId = checkStream(response);
+    const run = runtime.runs.get(runId);
+    const token = runtime.starts[0].hook.token;
+    const wakes = [];
+    runtime.resumeHook = async hook => {
+      assert.equal(hook.token, token);
+      assert.equal(hook.runId, runId);
+      wakes.push(Date.now());
+      return hook;
+    };
+    const advance = async milliseconds => {
+      t.mock.timers.tick(milliseconds);
+      for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+    };
+    if (resumed) {
+      await response.body.cancel();
+      await advance(5000);
+      response = await client.request(streamPath(client.initial.id, runId));
+    }
+    await advance(resumed ? 50000 : 55000);
+    assert.equal(wakes.length, 0);
+    await advance(5000);
+    assert.equal(wakes.length, 1);
+    await advance(55000);
+    assert.equal(wakes.length, 1);
+    await advance(5000);
+    assert.equal(wakes.length, 2);
+    assert.ok(wakes[1] - wakes[0] >= 60000);
+    assert.equal(runtime.starts.length, 1);
+    await response.body.cancel();
+    await advance(0);
+    await advance(120000);
+    assert.equal(wakes.length, 2);
+    assert.equal(run.state, "pending");
+    run.end();
+  });
+}
+
+for (const failAt of [1, 2]) {
+  test(`a missing attached run at status lookup ${failAt} returns an expired conversation`, async () => {
+    runtime.hold = true;
+    const client = await open();
+    const response = await client.post(submission(client.initial));
+    const runId = checkStream(response);
+    await response.body.cancel();
+    await new Promise(resolve => setImmediate(resolve));
+    const run = runtime.runs.get(runId);
+    let reads = 0;
+    Object.defineProperty(run, "status", { get() {
+      return ++reads === failAt ? Promise.reject(new WorkflowRunNotFoundError(runId)) : Promise.resolve("running");
+    } });
+    assert.equal((await client.request(`/api/chat/session?id=${client.initial.id}`)).status, 404);
+    if (failAt === 1) {
+      reads = 0;
+      assert.equal((await client.request(streamPath(client.initial.id, runId))).status, 404);
+    }
+    assert.equal(runtime.starts.length, 1);
+    run.end();
+  });
+}
+
+for (const leave of ["disconnect", "abort", "overflow"]) {
+  test(`response completion monitoring stops on ${leave} without starting SDK return-value polling`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    runtime.hold = true;
+    if (leave === "overflow") runtime.parts = Array(100001).fill({ type: "commit-step", commitAttemptId: "padding" });
+    const client = await open();
+    const original = runtime.start.bind(runtime);
+    let completionPolls = 0;
+    let statusReads = 0;
+    runtime.start = async (...args) => {
+      const run = await original(...args);
+      const promise = run.returnValue;
+      Object.defineProperty(run, "returnValue", { get() { completionPolls++; return promise; } });
+      Object.defineProperty(run, "status", { get() { statusReads++; return Promise.resolve(run.state); } });
+      return run;
+    };
+    const connection = new AbortController();
+    const response = await client.post(submission(client.initial), connection.signal);
+    assert.equal(completionPolls, 0);
+    if (leave === "disconnect") await response.body.cancel();
+    else if (leave === "abort") connection.abort();
+    else assert.ok((await chunks(response)).some(chunk => chunk.type === "error"));
+    for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+    const reads = statusReads;
+    t.mock.timers.tick(10000);
+    for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(statusReads, reads);
+    runtime.runs.get(checkStream(response)).end();
+  });
+}
+
+test("duplicate submissions and concurrent readers share one pending wake per minute", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  runtime.hold = true;
   const client = await open();
-  const original = runtime.start.bind(runtime);
-  runtime.start = async (flow, args, { hook }) => {
-    runtime.hooks.set(hook.token, { runId: "legacy-candidate" });
-    throw new HookConflictError(hook.token, "legacy-candidate", { kind: "start" });
-  };
-  assert.equal((await client.post(submission(client.initial))).status, 503);
-  const record = [...store.values()][0];
-  const turn = record.turns.original;
-  turn.runId = "legacy-candidate";
-  turn.state = "running";
-  const assistantId = turn.assistantId;
-  assert.equal((await client.request(`/api/chat/session?id=${client.initial.id}`)).status, 503);
-  assert.equal(turn.runId, "legacy-candidate");
-  runtime.resumeHook = async token => {
-    runtime.hooks.delete(token);
-    throw new HookNotFoundError(token);
-  };
-  runtime.start = original;
-  const recovered = await client.load();
-  assert.equal(recovered.activeTurn, undefined);
-  assert.equal(recovered.messages.length, 2);
-  assert.equal(recovered.messages[1].id, assistantId);
-  assert.equal(record.turns.original.runId, "run-1");
-  assert.equal(runtime.runs.size, 1);
+  const body = submission(client.initial);
+  const response = await client.post(body);
+  const runId = checkStream(response);
+  await response.body.cancel();
+  await new Promise(resolve => setImmediate(resolve));
+  const run = runtime.runs.get(runId);
+  run.state = "pending";
+  run.createdAt = Promise.resolve(new Date(Date.now() - 120000));
+  let wakes = 0;
+  runtime.resumeHook = async hook => { wakes++; return hook; };
+  const duplicate = await client.post(body);
+  assert.equal(checkStream(duplicate), runId);
+  await duplicate.body.cancel();
+  assert.equal(wakes, 1);
+  await client.load();
+  const readers = await Promise.all(Array.from({ length: 8 }, () => client.request(streamPath(client.initial.id, runId))));
+  for (const reader of readers) await reader.body.cancel();
+  assert.equal(wakes, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(60000);
+  await client.load();
+  assert.equal(wakes, 2);
+  assert.equal(runtime.starts.length, 1);
+  run.end();
 });
 
-test("recovery preserves a legacy candidate which materializes without replacement", async () => {
+test("a POST aborted during admission attaches the owner without starting a response watchdog", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  runtime.hold = true;
+  const client = await open();
+  const connection = new AbortController();
+  const original = runtime.start.bind(runtime);
+  let polls = 0;
+  runtime.start = async (...args) => {
+    const run = await original(...args);
+    run.state = "pending";
+    const promise = run.returnValue;
+    Object.defineProperty(run, "returnValue", { get() { polls++; return promise; } });
+    connection.abort();
+    return run;
+  };
+  const response = await client.post(submission(client.initial), connection.signal);
+  const runId = checkStream(response);
+  assert.equal([...store.values()][0].turns.original.runId, runId);
+  assert.equal(polls, 0);
+  assert.equal(runtime.offsets.length, 0);
+  const lookups = runtime.lookups.length;
+  t.mock.timers.tick(120000);
+  for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runtime.lookups.length, lookups);
+  await response.body.cancel();
+  runtime.runs.get(runId).end();
+});
+
+test("cancelling a reader retains its in-flight pending wake through the route lifetime", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  runtime.hold = runtime.openTail = true;
+  runtime.parts = [];
+  const client = await open();
+  const response = await client.post(submission(client.initial));
+  const callbacks = runtime.afterCallbacks;
+  const run = runtime.runs.get(checkStream(response));
+  run.state = "pending";
+  const gate = Promise.withResolvers();
+  let wakes = 0;
+  runtime.resumeHook = async hook => { wakes++; await gate.promise; return hook; };
+  t.mock.timers.tick(60000);
+  for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wakes, 1);
+  let settled = false;
+  const retained = Promise.all(callbacks.map(callback => callback())).then(() => { settled = true; });
+  await response.body.cancel();
+  for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  gate.resolve();
+  await retained;
+  assert.equal(settled, true);
+  t.mock.timers.tick(120000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wakes, 1);
+  run.end();
+});
+
+test("a pending watchdog stops checking once the original owner runs, while its response continues", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   runtime.hold = true;
   const client = await open();
   const response = await client.post(submission(client.initial));
   const runId = checkStream(response);
-  await response.body.cancel();
   const run = runtime.runs.get(runId);
-  run.exists = Promise.resolve(false);
-  runtime.resumeHook = async () => { run.exists = Promise.resolve(true); };
-  const recovered = await client.load();
-  assert.equal(recovered.activeTurn.runId, runId);
-  assert.equal(runtime.starts.length, 1);
+  run.state = "pending";
+  t.mock.timers.tick(5000);
+  await new Promise(resolve => setImmediate(resolve));
+  run.state = "running";
+  t.mock.timers.tick(5000);
+  await new Promise(resolve => setImmediate(resolve));
+  const lookups = runtime.lookups.length;
+  t.mock.timers.tick(120000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runtime.lookups.length, lookups);
   run.end();
+  t.mock.timers.tick(1000);
+  const wire = await chunks(response);
+  assert.ok(wire.some(chunk => chunk.type === "text-delta"));
+  assert.equal(wire.at(-1).type, "finish");
+  assert.equal(wire.some(chunk => chunk.type === "error"), false);
 });
 
 for (const [name, unfinished] of [
@@ -803,3 +1007,149 @@ test("legacy invalid reservations without an admitted owner release the active s
   assert.deepEqual(await client.load(), recovered);
   assert.equal(runtime.starts.length, 0);
 });
+
+test("unfinished assistant text stays visibly interrupted but is omitted from later model context", async () => {
+  runtime.hold = true;
+  runtime.parts = raw.slice(0, 9);
+  const client = await open();
+  const response = await client.post(submission(client.initial));
+  const runId = checkStream(response);
+  runtime.runs.get(runId).end("failed");
+  await chunks(response);
+  const interrupted = await client.load();
+  const assistant = interrupted.messages[1];
+  assert.ok(assistant.parts.some(part => part.type === "text" && part.state === "streaming"));
+  assert.deepEqual(interrupted.interruptedAssistantIds, [assistant.id]);
+  runtime.parts = raw;
+  runtime.hold = false;
+  await chunks(await client.post(submission(interrupted, user("followup"))));
+  const context = runtime.starts[1].history;
+  assert.ok(!context.flatMap(message => message.parts).some(part => part.type === "text" && part.text === "A useful "));
+  assert.ok(context.flatMap(message => message.parts).some(part => part.type === "tool-searchProducts" && part.state === "output-available"));
+  const later = await client.load();
+  assert.equal(later.lastTurnState, "completed");
+  assert.deepEqual(later.interruptedAssistantIds, [assistant.id]);
+  assert.deepEqual(later.messages[1], assistant);
+  assert.deepEqual(await client.load(), later);
+});
+
+for (const otherActive of [false, true]) {
+  test(`a failed unadmitted legacy turn cannot restart ${otherActive ? "beside an active turn" : "after release"}`, async () => {
+    runtime.hold = true;
+    const client = await open();
+    const record = [...store.values()][0];
+    const legacy = user("legacy-failed");
+    record.messages = [JSON.stringify(legacy)];
+    record.turns[legacy.id] = { messageId: legacy.id, assistantId: "legacy-assistant", fingerprint: hash(JSON.stringify(legacy)), historyCount: 1, state: "failed" };
+    record.revision = 2;
+    record.lastTurnState = "failed";
+    let response;
+    if (otherActive) response = await client.post(submission(await client.load(), user("other-active")));
+    const starts = runtime.starts.length;
+    const duplicate = await client.post(submission({ ...client.initial, revision: 0 }, legacy));
+    assert.equal(duplicate.status, 409);
+    assert.equal(runtime.starts.length, starts);
+    assert.equal(record.turns[legacy.id].runId, undefined);
+    assert.equal(record.turns[legacy.id].state, "failed");
+    if (response) {
+      assert.equal(record.activeMessageId, "other-active");
+      await response.body.cancel();
+      runtime.runs.get(checkStream(response)).end();
+    }
+  });
+}
+
+for (const resumed of [false, true]) {
+  test(`the first pending wake is not inferred from ${resumed ? "crossing the threshold during setup" : "a slow initial admission"}`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    runtime.hold = runtime.openTail = true;
+    runtime.parts = [];
+    const client = await open();
+    const original = runtime.start.bind(runtime);
+    let wakes = 0;
+    runtime.resumeHook = async hook => { wakes++; return hook; };
+    runtime.start = async (...args) => {
+      const run = await original(...args);
+      run.state = "pending";
+      if (!resumed) run.createdAt = Promise.resolve(new Date(Date.now() - 120000));
+      throw new WorkflowStartError(run.runId, "queue", new Error("queue unavailable"));
+    };
+    let response = await client.post(submission(client.initial));
+    const runId = checkStream(response);
+    const run = runtime.runs.get(runId);
+    if (resumed) {
+      await response.body.cancel();
+      await new Promise(resolve => setImmediate(resolve));
+      run.createdAt = Promise.resolve(new Date(Date.now() - 59999));
+      const readable = run.getReadable.bind(run);
+      run.getReadable = args => { t.mock.timers.tick(2); return readable(args); };
+      response = await client.request(streamPath(client.initial.id, runId));
+    }
+    assert.equal(wakes, 0);
+    t.mock.timers.tick(5000);
+    for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(wakes, 1);
+    assert.equal(runtime.starts.length, 1);
+    await response.body.cancel();
+    run.end();
+  });
+}
+
+test("HEAD does not open a replay reader or pending watchdog", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const client = await open();
+  const lookups = runtime.lookups.length;
+  const response = await client.request(streamPath(client.initial.id, "unused"), { method: "HEAD" });
+  assert.equal(response.status, 405);
+  assert.equal(response.body, null);
+  assert.equal(response.headers.get("Allow"), "GET");
+  t.mock.timers.tick(120000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runtime.lookups.length, lookups);
+  assert.equal(runtime.starts.length, 0);
+  assert.equal(runtime.offsets.length, 0);
+});
+
+for (const scenario of ["lookup failure", "recent reconnect"]) {
+  test(`a pending ${scenario} retries eligibility on the next five-second check`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    runtime.hold = runtime.openTail = true;
+    runtime.parts = [];
+    const client = await open();
+    let response = await client.post(submission(client.initial));
+    const runId = checkStream(response);
+    const run = runtime.runs.get(runId);
+    run.state = "pending";
+    let wakes = 0;
+    runtime.resumeHook = async hook => { wakes++; return hook; };
+    const advance = async milliseconds => {
+      t.mock.timers.tick(milliseconds);
+      for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve));
+    };
+    if (scenario === "lookup failure") {
+      const lookup = runtime.getHookByToken.bind(runtime);
+      let fail = true;
+      runtime.getHookByToken = async token => {
+        if (fail) { fail = false; throw new Error("transient hook service failure"); }
+        return lookup(token);
+      };
+      await advance(60000);
+      assert.equal(wakes, 0);
+      await advance(5000);
+      assert.equal(wakes, 1);
+    } else {
+      await advance(60000);
+      assert.equal(wakes, 1);
+      await response.body.cancel();
+      await advance(0);
+      await advance(54000);
+      response = await client.request(streamPath(client.initial.id, runId));
+      await advance(5000);
+      assert.equal(wakes, 1);
+      await advance(5000);
+      assert.equal(wakes, 2);
+    }
+    await response.body.cancel();
+    run.end();
+  });
+}

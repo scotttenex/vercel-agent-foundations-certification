@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { z } from "zod";
+import { RunExpiredError, WorkflowRunNotFoundError } from "workflow/errors";
 import { isAllowedShoppingOrigin } from "./shopping-http";
 import { SESSION_COOKIE, sessionIdentity, readSession, ShoppingSessionError } from "./shopping-session";
 
@@ -38,6 +39,9 @@ export async function ownedShoppingSession(id?: string) {
   return readSession(identity.id, identity.ownerHash);
 }
 export function shoppingError(error: unknown) {
+  if (WorkflowRunNotFoundError.is(error) || RunExpiredError.is(error)) {
+    error = new ShoppingSessionError(404, "Conversation not found or expired.");
+  }
   return new Response(error instanceof ShoppingSessionError ? error.message : "Shopping chat is temporarily unavailable. Reconnect to try again.", {
     status: error instanceof ShoppingSessionError ? error.status : 503, headers: { "Cache-Control": "no-store" },
   });

@@ -16,8 +16,9 @@ registerHooks({
   resolve(specifier, context, nextResolve) {
     let source;
     if (specifier.startsWith("@/components/ai-elements/")) {
-      const names = ["Conversation", "ConversationContent", "ConversationEmptyState", "ConversationScrollButton", "Message", "MessageContent", "MessageResponse", "PromptInput", "PromptInputBody", "PromptInputFooter", "PromptInputSubmit", "PromptInputTextarea", "PromptInputTools"];
-      source = `import {createElement} from ${react}; function Wrapper({children}) {return createElement("div",null,children)}; ${names.map(name => `export const ${name}=Wrapper;`).join("")}`;
+      const names = ["Conversation", "ConversationContent", "ConversationEmptyState", "ConversationScrollButton", "Message", "MessageContent", "MessageResponse", "PromptInput", "PromptInputBody", "PromptInputFooter", "PromptInputTools"];
+      source = `import {createElement} from ${react}; function Wrapper({children}) {return createElement("div",null,children)}; ${names.map(name => `export const ${name}=Wrapper;`).join("")}
+        export const PromptInputSubmit = "button", PromptInputTextarea = "textarea";`;
     } else if (specifier === "next/link") {
       source = `import {createElement} from ${react}; export default function Link({children,onNavigate,...props}) {if(onNavigate)globalThis.shoppingNavigations.push(onNavigate);return createElement("a",props,children)}`;
     } else if (specifier === "next/image") {
@@ -294,6 +295,37 @@ test("a clean SDK finish cannot mask a canonical failure", async t => {
   assert.deepEqual(fixture.view.chat.messages, [user]);
 });
 
+test("a partial assistant response stays visibly interrupted after a successful turn and reload", async t => {
+  const partial = { ...assistant, id: "partial", parts: [{ type: "text", text: "Two items matched" }] };
+  const history = (messages, lastTurnState) => Response.json({
+    id: "c1", revision: messages.length, messages, lastTurnState, interruptedAssistantIds: [partial.id],
+  });
+  const completed = () => history([user, partial, fixture.requests[1].body.message, assistant], "completed");
+  const fixture = browser(t, history([user, partial], "failed"), stream(), completed, completed,
+    session([], 0, undefined, "new"));
+  await fixture.client.restore();
+  assert.equal(fixture.view.phase, "failed");
+  assert.match(render(fixture.view.chat, fixture.view), /Two items matched.*role="status"[^>]*>[^<]*interrupted/i);
+
+  await fixture.client.send("Which items?");
+  const checkHistory = () => {
+    assert.equal(fixture.view.phase, "ready");
+    assert.deepEqual(fixture.view.interruptedAssistantIds, [partial.id]);
+    assert.deepEqual(fixture.view.chat.messages[1], partial);
+    const html = render(fixture.view.chat, fixture.view);
+    assert.match(html, /Two items matched.*role="status"[^>]*>[^<]*interrupted.*Which items\?.*Hello/i);
+    assert.equal(html.match(/interrupted/gi).length, 1);
+    assert.doesNotMatch(html, /couldn’t finish/);
+  };
+  checkHistory();
+  fixture.client.stop();
+  const next = fixture.create();
+  await next.restore();
+  checkHistory();
+  await next.reset();
+  assert.deepEqual(fixture.view.interruptedAssistantIds, []);
+});
+
 test("retry after a mid-tool disconnect rebuilds text and the tool exactly once before the history refresh", async t => {
   const chunks = [
     ...answer.slice(0, 5),
@@ -367,6 +399,125 @@ test("a pending message survives refresh and a 409 without posting again until e
   await next.retry();
   assert.deepEqual(fixture.paths.slice(3), [getSession, "POST /api/chat", getSession, getSession, "POST /api/chat", getSession]);
   assert.deepEqual(fixture.requests[7].body, { ...fixture.requests[1].body, expectedRevision: 2 });
+  assert.equal(fixture.storage.size, 0);
+});
+
+const savedKey = "shopping:pending:c1";
+const savedMessage = { id: "saved", text: "Find a mug" };
+const httpError = status => new Response(null, { status });
+
+for (const [status, reason] of [[400, "invalid"], [413, "full"]]) {
+  test(`submission ${status} replaces the optimistic message with history and stays terminal until New chat succeeds`, async t => {
+    const canonical = () => session([user, assistant], 2);
+    const fixture = browser(t, session(), httpError(status), canonical, canonical, lost,
+      session([], 0, undefined, "new"));
+    const checkTerminal = async client => {
+      assert.equal(fixture.view.phase, reason);
+      assert.equal(fixture.view.pendingText, undefined);
+      assert.deepEqual(fixture.view.chat.messages, [user, assistant]);
+      const html = render(fixture.view.chat, fixture.view);
+      assert.match(html, /role="alert".*new chat/i);
+      assert.match(html, reason === "full" ? /chat is full/i : /invalid|can’t continue|cannot continue/i);
+      assert.doesNotMatch(html, /Retry|Rejected question/);
+      assert.match(html, /<textarea[^>]*disabled/);
+      assert.match(html, /<button[^>]*disabled/);
+      const count = fixture.requests.length;
+      await client.retry();
+      await client.send("Another submission");
+      assert.equal(fixture.requests.length, count);
+    };
+    await fixture.client.restore();
+    await fixture.client.send("Rejected question");
+    assert.deepEqual(fixture.paths, ["POST /api/chat/session", "POST /api/chat", getSession]);
+    const marker = JSON.parse(fixture.storage.get(savedKey));
+    assert.deepEqual(marker, { terminal: reason });
+    assert.deepEqual(fixture.requests[2].pending, marker);
+    await checkTerminal(fixture.client);
+    fixture.client.stop();
+    const next = fixture.create();
+    await next.restore();
+    await checkTerminal(next);
+    await next.reset();
+    assert.equal(fixture.view.phase, "reset-error");
+    assert.deepEqual(JSON.parse(fixture.storage.get(savedKey)), marker);
+    await next.reset();
+    assert.deepEqual(fixture.requests.at(-1).pending, marker);
+    assert.equal(fixture.storage.has(savedKey), false);
+    assert.equal(fixture.view.chat.id, "new");
+    assert.equal(fixture.view.phase, "ready");
+  });
+
+  test(`a rejected retry (${status}) remains retired when canonical history is unavailable`, async t => {
+    const history = () => session([user, assistant], 2);
+    const fixture = browser(t, history, history, httpError(status), lost, history);
+    fixture.storage.set(savedKey, JSON.stringify(savedMessage));
+    await fixture.client.restore();
+    assert.equal(fixture.view.phase, "pending");
+    await fixture.client.retry();
+    assert.equal(fixture.requests[2].body.message.id, savedMessage.id);
+    assert.equal(fixture.view.phase, reason);
+    assert.deepEqual(fixture.view.chat.messages, [user, assistant]);
+    assert.equal(fixture.view.pendingText, undefined);
+    await fixture.client.retry();
+    fixture.client.stop();
+    const next = fixture.create();
+    await next.restore();
+    assert.equal(fixture.view.phase, reason);
+    await next.retry();
+    assert.deepEqual(fixture.paths, ["POST /api/chat/session", getSession, "POST /api/chat", getSession, "POST /api/chat/session"]);
+  });
+
+  test(`session restore and history ${status} keep a legacy pending message recoverable`, async t => {
+    const fixture = browser(t, httpError(status), session(), httpError(status));
+    fixture.storage.set(savedKey, JSON.stringify(savedMessage));
+    await fixture.client.restore();
+    assert.equal(fixture.view.phase, "disconnected");
+    await fixture.client.retry();
+    assert.equal(fixture.view.phase, "pending");
+    await fixture.client.retry();
+    assert.equal(fixture.view.phase, "disconnected");
+    assert.equal(fixture.view.pendingText, savedMessage.text);
+    assert.deepEqual(JSON.parse(fixture.storage.get(savedKey)), savedMessage);
+    assert.deepEqual(fixture.paths, ["POST /api/chat/session", "POST /api/chat/session", getSession]);
+  });
+
+  test(`replay ${status} preserves an unrelated pending message through reconciliation`, async t => {
+    const fixture = browser(t, session([user], 1, active), httpError(status),
+      session([user], 1, active), stream(), completedHistory);
+    fixture.storage.set(savedKey, JSON.stringify(savedMessage));
+    await fixture.client.restore();
+    assert.equal(fixture.view.phase, "disconnected");
+    assert.deepEqual(JSON.parse(fixture.storage.get(savedKey)), savedMessage);
+    await fixture.client.retry();
+    assert.equal(fixture.view.phase, "pending");
+    assert.equal(fixture.view.pendingText, savedMessage.text);
+    assert.deepEqual(fixture.paths, ["POST /api/chat/session", replay + 0, getSession, replay + 0, getSession]);
+  });
+
+  test(`automatic replay ${status} during send does not retire the accepted submission`, async t => {
+    const fixture = browser(t, session(), stream(answer.slice(0, 3)), httpError(status),
+      () => session([fixture.requests[1].body.message, assistant], 2));
+    await fixture.client.restore();
+    await fixture.client.send("Find a mug");
+    assert.equal(fixture.view.phase, "disconnected");
+    assert.deepEqual(JSON.parse(fixture.storage.get(savedKey)), fixture.requests[1].pending);
+    await fixture.client.retry();
+    assert.equal(fixture.view.phase, "ready");
+    assert.equal(fixture.storage.size, 0);
+    assert.deepEqual(fixture.paths, ["POST /api/chat/session", "POST /api/chat", replay + 3, getSession]);
+  });
+}
+
+test("submission 503 reconciles history before resending the same pending ID", async t => {
+  const fixture = browser(t, session(), httpError(503), session(), stream(),
+    () => session([fixture.requests[1].body.message, assistant], 2));
+  await fixture.client.restore();
+  await fixture.client.send("Find a mug");
+  assert.equal(fixture.view.phase, "disconnected");
+  await fixture.client.retry();
+  assert.deepEqual(fixture.paths, ["POST /api/chat/session", "POST /api/chat", getSession, "POST /api/chat", getSession]);
+  assert.deepEqual(fixture.requests[3].body, fixture.requests[1].body);
+  assert.equal(fixture.view.phase, "ready");
   assert.equal(fixture.storage.size, 0);
 });
 

@@ -30,6 +30,7 @@ const notices = {
   disconnected: "We lost the connection. Retry to check your chat.",
   failed: "We couldn’t finish that response. You can send another message.",
   expired: "This chat has expired. Start a new chat to continue.",
+  invalid: "This chat can’t continue. Start a new chat to send your message.",
   full: "This chat is full. Start a new chat to continue.",
   unsupported: "To use shopping chat, open this site over HTTPS in a modern browser that supports Web Locks.",
   "storage-error": "We couldn’t save your message. Enable browser storage and retry.",
@@ -52,13 +53,13 @@ export function ShoppingNotice({ phase, pendingText, onRetry }: NoticeProps) {
   );
 }
 
-type AgentChatProps = NoticeProps & {
+type AgentChatProps = NoticeProps & Pick<ShoppingView, "interruptedAssistantIds"> & {
   chat: NonNullable<ShoppingView["chat"]>;
   onSend: (text: string) => Promise<void>;
   onProductNavigate: () => void;
 };
 
-export function AgentChat({ chat, phase, pendingText, onSend, onRetry, onProductNavigate }: AgentChatProps) {
+export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = [], onSend, onRetry, onProductNavigate }: AgentChatProps) {
   const [input, setInput] = useState("");
   const { messages, status } = useChat({ chat });
   const busy = status === "submitted" || status === "streaming";
@@ -94,6 +95,9 @@ export function AgentChat({ chat, phase, pendingText, onSend, onRetry, onProduct
                   }
                   return null;
                 })}
+                {message.role === "assistant" && interruptedAssistantIds.includes(message.id) && (
+                  <p role="status" className="text-sm text-muted-foreground">This response was interrupted.</p>
+                )}
               </MessageContent>
             </Message>
           ))}
