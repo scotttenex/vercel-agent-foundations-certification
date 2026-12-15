@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import type { ShoppingView } from "@/lib/shopping-client";
 import { ShoppingToolResult } from "@/components/shopping-tool-result";
+import { SavedReturnCards } from "@/components/shopping-return-result";
+import { returnTaskSchema } from "@/lib/return-contract";
 import {
   Conversation,
   ConversationContent,
@@ -53,17 +55,24 @@ export function ShoppingNotice({ phase, pendingText, onRetry }: NoticeProps) {
   );
 }
 
-type AgentChatProps = NoticeProps & Pick<ShoppingView, "interruptedAssistantIds"> & {
+type AgentChatProps = NoticeProps & Pick<ShoppingView, "interruptedAssistantIds" | "returnReferences"> & {
   chat: NonNullable<ShoppingView["chat"]>;
   onSend: (text: string) => Promise<void>;
   onProductNavigate: () => void;
 };
 
-export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = [], onSend, onRetry, onProductNavigate }: AgentChatProps) {
+export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = [], returnReferences = [], onSend, onRetry, onProductNavigate }: AgentChatProps) {
   const [input, setInput] = useState("");
   const { messages, status } = useChat({ chat });
   const busy = status === "submitted" || status === "streaming";
   const disabled = busy || (phase !== "ready" && phase !== "failed");
+  const receivedActions = new Set(messages.flatMap(message => message.parts.flatMap(part => {
+    if ((part.type === "tool-returnOrder" || (part.type === "dynamic-tool" && part.toolName === "returnOrder")) && part.state === "output-available") {
+      const result = returnTaskSchema.safeParse(part.output);
+      if (result.success) return [result.data.actionId];
+    }
+    return [];
+  })));
 
   const handleSubmit = async (message: PromptInputMessage) => {
     const text = message.text.trim();
@@ -79,7 +88,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
           {messages.length === 0 && phase === "ready" && (
             <ConversationEmptyState
               title="Find something you’ll love"
-              description={'Ask about our products. Try “Show me some products,” then ask a follow-up.'}
+              description="Ask about products or start a return with your order number and reason."
             />
           )}
           {messages.map(message => (
@@ -90,7 +99,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
                   if (part.type === "text") {
                     return <MessageResponse key={`${message.id}-${index}`}>{part.text}</MessageResponse>;
                   }
-                  if (part.type === "tool-searchProducts" || part.type === "tool-getAllCategories" || part.type === "tool-getProductDetails" || part.type === "dynamic-tool") {
+                  if (part.type === "tool-returnOrder" || part.type === "tool-searchProducts" || part.type === "tool-getAllCategories" || part.type === "tool-getProductDetails" || part.type === "dynamic-tool") {
                     return <ShoppingToolResult key={part.toolCallId} part={part} active={busy && message.id === messages.at(-1)?.id} onProductNavigate={onProductNavigate} />;
                   }
                   return null;
@@ -101,6 +110,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
               </MessageContent>
             </Message>
           ))}
+          <SavedReturnCards references={returnReferences.filter(reference => !receivedActions.has(reference.actionId))} />
           {status === "streaming" ? (
             <p role="status" className="text-sm text-muted-foreground">Replying…</p>
           ) : (
@@ -117,7 +127,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
               aria-label="Message the shopping assistant"
               value={input}
               onChange={event => setInput(event.currentTarget.value)}
-              placeholder="Ask about products"
+              placeholder="Ask about products or returns"
               disabled={disabled}
               maxLength={4000}
             />

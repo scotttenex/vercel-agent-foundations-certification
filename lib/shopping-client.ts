@@ -15,6 +15,8 @@ export type ShoppingView = {
   phase: Phase;
   pendingText?: string;
   interruptedAssistantIds?: string[];
+  returnReferences?: Session["returnReferences"];
+  returnSessionId?: string;
 };
 
 const submissionApi = "/api/chat";
@@ -98,6 +100,8 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   let pending: Pending | undefined;
   let terminal: Terminal | undefined;
   let interruptedAssistantIds: string[] = [];
+  let returnReferences: Session["returnReferences"] = [];
+  let returnSessionId: string | undefined;
   let phase: Phase = "restoring";
   let lastTurnState: Session["lastTurnState"];
   let lifetime = new AbortController();
@@ -105,7 +109,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   function show(next: Phase) {
     phase = next;
     const visible = pending && chat?.messages.some(message => message.id === pending?.id);
-    publish({ chat, phase, interruptedAssistantIds, pendingText: visible ? undefined : pending?.text });
+    publish({ chat, phase, interruptedAssistantIds, returnReferences, returnSessionId, pendingText: visible ? undefined : pending?.text });
   }
 
   function stop() {
@@ -149,6 +153,8 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
     transport.revision = session.revision;
     lastTurnState = session.lastTurnState;
     interruptedAssistantIds = session.interruptedAssistantIds ?? [];
+    returnReferences = session.returnReferences ?? [];
+    returnSessionId = session.id;
     transport.runId = session.activeTurn?.runId;
     chat.clearError();
     chat.messages = session.messages;
@@ -170,6 +176,33 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
     return { active, failed: !!error && !(error instanceof ShoppingHttpError) };
   }
 
+  async function handleParentError(signal: AbortSignal, error: unknown, fallback: "disconnected" | Terminal = "disconnected") {
+    const missing = error instanceof ShoppingHttpError && error.status === 404;
+    const transient = error instanceof TypeError || (error instanceof ShoppingHttpError && error.status >= 500);
+    if (!missing && !transient) return show(fallback);
+
+    // Discover saved returns even when the parent cannot be reconciled.
+    // This read never starts, resumes or replaces a chat or return run.
+    try {
+      const id = chat?.id ?? returnSessionId;
+      const response = await request(`/api/chat/returns${id ? `?id=${encodeURIComponent(id)}` : ""}`, { signal });
+      const saved: Pick<Session, "id" | "returnReferences"> = await response.json();
+      signal.throwIfAborted();
+      if (id && saved.id !== id) throw new ShoppingHttpError(404);
+      returnSessionId = saved.id;
+      returnReferences = saved.returnReferences;
+    } catch (discoveryError) {
+      if (signal.aborted) return;
+      if (!(discoveryError instanceof ShoppingHttpError && discoveryError.status === 404)) {
+        return show(missing ? "disconnected" : fallback);
+      }
+      returnReferences = [];
+      // A retry must still check the original session if the cookie changed.
+      if (missing) returnSessionId = undefined;
+    }
+    show(missing ? "expired" : fallback);
+  }
+
   async function run(action: "restore" | "retry" | "reset" | "send", text?: string) {
     // Retrying a failed initial restore must not submit a message first
     // discovered in storage by that restore.
@@ -178,6 +211,10 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       if (phase === "resetting") return;
       stop();
       lifetime = new AbortController();
+      if (action === "reset") {
+        returnReferences = [];
+        returnSessionId = undefined;
+      }
       show(action === "reset" ? "resetting" : "restoring");
     } else if (action === "retry") {
       if (phase !== "pending" && phase !== "disconnected" && phase !== "storage-error") return;
@@ -192,7 +229,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       let active: Session["activeTurn"];
       let failed = false;
       if (action !== "send") {
-        const id = action === "retry" ? chat?.id : undefined;
+        const id = action === "retry" ? chat?.id ?? returnSessionId : undefined;
         if (!id && typeof globalThis.navigator?.locks?.request !== "function") return show("unsupported");
         active = await load(signal, id, action === "reset");
       }
@@ -229,7 +266,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       show(pending ? "pending" : failed ? "failed" : "ready");
     } catch (error) {
       if (signal.aborted) return;
-      if (error instanceof ShoppingHttpError && error.status === 404) return show("expired");
+      if (action === "reset") return show("reset-error");
       if (error instanceof ShoppingHttpError && error.submission && (error.status === 400 || error.status === 413) && chat && pending) {
         // Retire the rejected ID before any further I/O, even if history is offline.
         const rejectedId = pending.id;
@@ -245,15 +282,14 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
         show(terminal);
         try {
           await load(signal, chat.id);
-        } catch {
-          // Keep the last known history and terminal notice until a reload or reset.
-          return;
+        } catch (historyError) {
+          if (signal.aborted) return;
+          return handleParentError(signal, historyError, terminal);
         }
         if (!signal.aborted) show(terminal);
         return;
       }
-      if (action === "reset") return show("reset-error");
-      show("disconnected");
+      return handleParentError(signal, error);
     }
   }
 

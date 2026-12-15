@@ -73,6 +73,8 @@ Implementation and verification: [Slice 3 notes](slice-3-shopping-recovery.md).
 
 ## Slice 4 — background returns with truthful progress and safe retries
 
+Implementation and verification: [Slice 4 notes](slice-4-background-returns.md).
+
 **Outcome:** A return request starts promptly, continues after disconnection and reports actual processing state.
 **Scope:** `lib/workflows/return-flow.ts`, shopping tool/workflow/UI, return API adapters in `lib/api.ts` only where required; focused retry/recovery tests.
 **Prerequisites:** Slices 1 and 3. Bounded design spike (estimate: 1–2 hours) resolves two contracts: (a) “acknowledge filing ... as soon as workflow starts” (`docs/ASSIGNMENT.md:51`) versus actual `createReturn` completion; (b) notification/refund/file service idempotency and reconciliation after remote success but before workflow checkpoint. Inspect assigned service docs/contracts; do not assert exactly-once effects based on durable steps alone.

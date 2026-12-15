@@ -9,7 +9,7 @@ export async function chatFlow(messages: ShoppingUIMessage[], context?: Shopping
 
   let result;
   try {
-    const agent = createShoppingAgent();
+    const agent = createShoppingAgent(context && { id: context.id, ownerHash: context.ownerHash, messageId: context.messageId });
     result = await agent.stream({
       messages: await convertToModelMessages(messages, { ignoreIncompleteToolCalls: true }),
       writable: getWritable<ModelCallStreamPart>(),

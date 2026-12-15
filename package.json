@@ -16,7 +16,10 @@
     "smoke:catalog-errors": "node scripts/smoke-catalog-errors.mjs",
     "smoke:catalog": "node scripts/smoke-catalog.mjs",
     "smoke:redis": "node --env-file=.env.local scripts/smoke-redis.mjs",
-    "smoke:recovery": "node scripts/smoke-recovery.mjs"
+    "smoke:recovery": "node scripts/smoke-recovery.mjs",
+    "smoke:returns": "node scripts/smoke-returns.mjs",
+    "smoke:return-errors": "node scripts/smoke-return-errors.mjs",
+    "smoke:return-redis": "node --env-file=.env.local scripts/smoke-return-redis.mjs"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.196",

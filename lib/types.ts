@@ -2,10 +2,11 @@ export type OrderStatus =
   | "pending"
   | "paid"
   | "shipped"
+  | "fulfilled"
   | "delivered"
   | "cancelled";
-export type ReturnStatus = "pending" | "approved" | "rejected" | "processed";
-export type ReturnDecision = "approved" | "rejected" | null;
+export type ReturnStatus = "pending" | "processing" | "completed";
+export type ReturnDecision = "approved" | "rejected" | "needs_info" | null;
 
 export const CATEGORY_SLUGS = [
   "bottles",
@@ -137,8 +138,8 @@ export interface Order {
   createdAt: string;
 }
 
-export type BackOfficeReturnStatus = "pending" | "processing" | "completed";
-export type BackOfficeReturnDecision = "approved" | "rejected" | "needs_info";
+export type BackOfficeReturnStatus = ReturnStatus;
+export type BackOfficeReturnDecision = NonNullable<ReturnDecision>;
 
 export type SupportTicketStatus = "open" | "pending" | "resolved" | "closed";
 export type SupportTicketPriority = "low" | "normal" | "high" | "urgent";
@@ -226,9 +227,9 @@ export interface Return {
   callback: string | null;
   items: { productId: string; quantity: number }[];
   reason: string;
-  status: "pending" | "approved" | "rejected" | "processed";
+  status: ReturnStatus;
   scheduledFireAt: string;
-  decision: "approved" | "rejected" | null;
+  decision: ReturnDecision;
   refundAmount: number | null;
   notes: string | null;
   createdAt: string;
