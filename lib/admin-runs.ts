@@ -5,7 +5,7 @@ import { finalizeAdminTurn } from "./admin-completion";
 import { prepareAdminHistory } from "./admin-history";
 import {
   adminSessionKey, AdminSessionError, attachAdminRun, claimAdminWake, failUnadmittedAdminTurn,
-  readAdminSession, type AdminSession, type AdminTurn, type AdminTurnContext,
+  readAdminSession, releaseAdminWake, type AdminSession, type AdminTurn, type AdminTurnContext,
 } from "./admin-session";
 import { hash } from "./shopping-session";
 
@@ -16,7 +16,7 @@ function turnContext(session: AdminSession, turn: AdminTurn): AdminTurnContext {
   };
 }
 
-export async function ensureAdminRun(session: AdminSession, turn: AdminTurn) {
+export async function ensureAdminRun(session: AdminSession, turn: AdminTurn, canWake?: () => Promise<boolean>) {
   const context = turnContext(session, turn);
   const token = `admin:${hash(`${adminSessionKey(context)}:${turn.messageId}`)}`;
   if (turn.runId) {
@@ -26,7 +26,14 @@ export async function ensureAdminRun(session: AdminSession, turn: AdminTurn) {
     if (await run.status === "pending" && Date.now() - (await run.createdAt).getTime() >= 60000) {
       const hook = await getHookByToken(token);
       if (hook.runId !== turn.runId) throw new AdminSessionError(404);
-      if (await claimAdminWake(context, turn.runId)) await resumeHook(hook, { type: "admin-admission-recovery" });
+      // Polling readers can close while hook/claim I/O is in flight. Admission
+      // callers omit this guard so accepted work still survives disconnects.
+      if (canWake && !await canWake()) return run;
+      const claimId = await claimAdminWake(context, turn.runId);
+      if (claimId) {
+        if (canWake && !await canWake()) await releaseAdminWake(context, turn.runId, claimId);
+        else await resumeHook(hook, { type: "admin-admission-recovery" });
+      }
     }
     return run;
   }

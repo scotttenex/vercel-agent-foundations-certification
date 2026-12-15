@@ -15,7 +15,9 @@ export async function adminChatFlow(messages: AdminUIMessage[], context: AdminTu
       messages: await convertToModelMessages(messages, { ignoreIncompleteToolCalls: true }),
       writable: getWritable<ModelCallStreamPart>(),
     });
-    if ("error" in result) throw new Error("Admin response failed.");
+    if ("error" in result || (result.finishReason !== "stop" && result.finishReason !== "tool-calls")) {
+      throw new Error("Admin response failed.");
+    }
   } catch {
     await finalizeAdminTurn(turn, true);
     throw new Error("Admin response failed.");

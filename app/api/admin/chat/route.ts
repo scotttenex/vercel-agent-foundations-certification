@@ -1,7 +1,7 @@
 import { createUIMessageStreamResponse } from "ai";
 import { after } from "next/server";
 import { prepareAdminHistory } from "@/lib/admin-history";
-import { adminError, adminSubmissionSchema, authorizeAdminRequest, ownedAdminSession, readAdminBody } from "@/lib/admin-request";
+import { adminError, adminSubmissionSchema, authorizeAdminRequest, ownedAdminSession, revalidateAdminIdentity, readAdminBody } from "@/lib/admin-request";
 import { createAdminRunStream } from "@/lib/admin-run-stream";
 import { ensureAdminRun, reconcileAdminSession } from "@/lib/admin-runs";
 import { AdminSessionError, reserveAdminTurn } from "@/lib/admin-session";
@@ -13,8 +13,10 @@ export async function POST(request: Request) {
     const owner = await authorizeAdminRequest(request);
     const parsed = adminSubmissionSchema.safeParse(await readAdminBody(request));
     if (!parsed.success) throw new AdminSessionError(400);
+    await revalidateAdminIdentity(owner);
     const { id, expectedRevision, message } = parsed.data;
     const session = await reconcileAdminSession(await ownedAdminSession(owner, id));
+    await revalidateAdminIdentity(owner);
     const admission = (async () => {
       // Preflight history before reservation. Duplicate IDs are compared
       // atomically before the revision check, including after completion.
@@ -30,6 +32,7 @@ export async function POST(request: Request) {
     // Cancelling this connection must not cancel an accepted turn.
     after(() => admission.then(() => {}, () => {}));
     const { reserved, turn, run } = await admission;
+    await revalidateAdminIdentity(owner);
     const { stream, settled } = createAdminRunStream(reserved, turn, run, 0, request.signal);
     after(settled);
     return createUIMessageStreamResponse({

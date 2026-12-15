@@ -55,6 +55,7 @@ const completed = {
 beforeEach(() => {
   Object.assign(runtime, {
     writable: {}, outcome: "completed", writeError: false, writes: [], authReads: 0,
+    result: { messages: [], finishReason: "stop" },
     models: 0, storeReads: 0, revoked: false, revokeAfter: Infinity, outage: false,
     async stream(input) {
       this.input = input;
@@ -63,7 +64,7 @@ beforeEach(() => {
         this.models++;
         if (step === 0) await this.settings.tools.getAllCategories.execute({});
       }
-      return { messages: [] };
+      return this.result;
     },
   });
 });
@@ -112,27 +113,52 @@ test("an auth service failure cannot send model input or expose Redis errors", a
   assert.deepEqual(runtime.writes.map(write => write.failed), [true]);
 });
 
-for (const mode of ["thrown", "streamed"]) {
-  test(`${mode} model failures are sanitized, preserve the run identity and save once`, async () => {
+for (const finishReason of ["stop", "tool-calls"]) {
+  test(`${finishReason} completes the turn once`, async () => {
+    runtime.result.finishReason = finishReason;
+    assert.deepEqual(await adminChatFlow([user], context), { state: "completed" });
+    assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: false }]);
+  });
+}
+
+for (const finishReason of ["length", "content-filter", "error", "other", "unknown", "unexpected", undefined]) {
+  test(`${finishReason ?? "missing"} finishReason fails the turn once`, async () => {
+    if (finishReason === undefined) delete runtime.result.finishReason;
+    else runtime.result.finishReason = finishReason;
+    await assert.rejects(adminChatFlow([user], context), { message: "Admin response failed." });
+    assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: true }]);
+  });
+}
+
+for (const mode of ["thrown", "streamed", "streamed with undefined error"]) {
+  test(`model failure (${mode}) is sanitized, preserves the run identity and saves once`, async () => {
     runtime.stream = async () => {
       if (mode === "thrown") throw Error("sensitive provider detail");
-      return { error: "sensitive provider detail" };
+      return { ...runtime.result, error: mode === "streamed" ? "sensitive provider detail" : undefined };
     };
     await assert.rejects(adminChatFlow([user], context), { message: "Admin response failed." });
     assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: true }]);
   });
 }
 
-for (const cause of ["write failure", "bounded result"]) {
-  test(`${cause} does not enter the agent or finalize a second time`, async () => {
-    runtime.writeError = cause === "write failure";
-    runtime.outcome = "failed";
-    await assert.rejects(adminChatFlow([user], context), runtime.writeError ? /save unavailable/ : /could not be saved/);
-    assert.deepEqual(runtime.writes.map(write => write.failed), [false]);
+for (const [finishReason, failed] of [["stop", false], ["length", true]]) {
+  test(`write failure after ${finishReason} does not re-enter the agent or finalize twice`, async () => {
+    runtime.result.finishReason = finishReason;
+    runtime.writeError = true;
+    await assert.rejects(adminChatFlow([user], context), { message: "save unavailable" });
+    assert.deepEqual(runtime.writes.map(write => write.failed), [failed]);
     assert.equal(runtime.models, 2);
     assert.equal(runtime.storeReads, 1);
   });
 }
+
+test("a bounded result does not re-enter the agent or finalize twice", async () => {
+  runtime.outcome = "failed";
+  await assert.rejects(adminChatFlow([user], context), /could not be saved/);
+  assert.deepEqual(runtime.writes.map(write => write.failed), [false]);
+  assert.equal(runtime.models, 2);
+  assert.equal(runtime.storeReads, 1);
+});
 
 test("follow-ups retain validated tool results but drop interrupted calls and text without re-executing tools", async () => {
   const assistant = { id: "prior", role: "assistant", parts: [

@@ -65,9 +65,15 @@ globalThis.fetch = async (url, init) => {
   if (key !== sessions.adminSessionScript) {
     assert.match(target, /^shipshop:admin:auth:/);
     runtime.authReads++;
-    return Response.json({ result: records.get(target) ?? null });
+    if (runtime.authWait) await runtime.authWait.promise;
+    if (runtime.authUnavailable) throw Error("sensitive auth failure");
+    const result = records.get(target) ?? null;
+    if (runtime.onAuthReply) await runtime.onAuthReply(result);
+    if (runtime.authReplyWait) await runtime.authReplyWait.promise;
+    return Response.json({ result });
   }
   runtime.conversationReads++;
+  if (runtime.exchangeWait) await runtime.exchangeWait.promise;
   if (runtime.unavailable) throw Error("sensitive storage detail");
   if (next && (records.get(target) ?? "") === previous) {
     if (runtime.dropAttach && JSON.parse(next).turns.ask?.state === "running") throw Error("sensitive storage detail");
@@ -82,20 +88,23 @@ beforeEach(async () => {
   Object.assign(runtime, {
     runs: new Map(), hooks: new Map(), starts: [], lookups: [], offsets: [], wakes: [], after: [],
     authReads: 0, conversationReads: 0, unavailable: false, dropAttach: false, lostReply: false,
+    admissionWait: undefined, exchangeWait: undefined, controllers: [], onAuthReply: undefined, authReplyWait: undefined, authWait: undefined, authUnavailable: false, statusWait: undefined,
     state: "completed", parts: raw, open: false, tail: undefined, tailFailure: false, tailWait: undefined, cancellations: 0,
     async start(flow, [history, context], { hook }) {
       this.starts.push({ flow, history, context, hook });
+      if (this.admissionWait) await this.admissionWait.promise;
       if (this.hooks.has(hook.token)) throw new HookConflictError(hook.token, this.hooks.get(hook.token), { kind: "start" });
       const runId = "run-" + (this.runs.size + 1);
       const run = {
         runId, state: this.state, exists: true, createdAt: new Date(), parts: this.parts,
-        get status() { return this.state; },
+        get status() { return runtime.statusWait?.promise ?? this.state; },
         get returnValue() { throw Error("Polling returnValue leaks readers"); },
         getReadable({ startIndex }) {
           runtime.offsets.push(startIndex);
           const parts = this.parts;
           const stream = new ReadableStream({
             start(controller) {
+              runtime.controllers.push(controller);
               for (const part of parts.slice(startIndex)) controller.enqueue(part);
               if (!runtime.open) controller.close();
             },
@@ -499,4 +508,474 @@ test("the admin client resumes a severed POST at its UI cursor and submits only 
   await client.send("Are there any others?");
   assert.equal(runtime.starts.length, 2);
   assert.deepEqual(runtime.starts[1].history.slice(0, 2), saved);
+});
+
+
+test("stalled Workflow status cannot suspend logout checks or reader cleanup", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "running";
+  runtime.open = true;
+  runtime.parts = [];
+  const response = await request("", body(s));
+  const output = chunks(response);
+  await setImmediate();
+  const wait = runtime.statusWait = Promise.withResolvers();
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  const reads = runtime.authReads;
+  const cancelled = runtime.cancellations;
+  await auth.revokeAdminToken(token);
+  t.mock.timers.tick(4000);
+  await setImmediate();
+  assert.ok(runtime.authReads > reads);
+  assert.equal(runtime.cancellations, cancelled + 1);
+  assert.ok((await output).every(c => c.type === "start" || c.type === "start-step"));
+  await Promise.all(runtime.after.map(cb => cb()));
+  wait.resolve("running");
+  await setImmediate();
+  const stoppedReads = runtime.authReads;
+  t.mock.timers.tick(10000);
+  await setImmediate();
+  assert.equal(runtime.authReads, stoppedReads);
+});
+
+for (const outcome of ["valid", "revoked", "unavailable"]) {
+  test(`overdue authorization holds chunks during a slow ${outcome} lookup`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const s = await create();
+    runtime.state = "running";
+    runtime.open = true;
+    runtime.parts = [];
+    const response = await request("", body(s));
+    const received = [];
+    const consume = (async () => {
+      for await (const item of parseJsonEventStream({ stream: response.body, schema: uiMessageChunkSchema })) {
+        assert.ok(item.success);
+        received.push(item.value);
+      }
+    })();
+    await setImmediate();
+    const baseline = [...received];
+    const wait = runtime.authWait = Promise.withResolvers();
+    t.mock.timers.tick(5000);
+    await setImmediate();
+    const reads = runtime.authReads;
+    for (const part of raw) runtime.controllers.at(-1).enqueue(part);
+    await setImmediate();
+    assert.deepEqual(received, baseline);
+    t.mock.timers.tick(5000);
+    await setImmediate();
+    assert.equal(runtime.authReads, reads, "authorization is single flight");
+    if (outcome === "revoked") await auth.revokeAdminToken(token);
+    if (outcome === "unavailable") runtime.authUnavailable = true;
+    runtime.authWait = undefined;
+    wait.resolve();
+    await setImmediate();
+    if (outcome === "valid") {
+      runtime.runs.get("run-1").state = "completed";
+      t.mock.timers.tick(1000);
+      await setImmediate();
+    }
+    await consume;
+    assert.equal(received.some(c => c.type === "text-delta"), outcome === "valid");
+    if (outcome !== "valid") assert.deepEqual(received, baseline);
+    await Promise.all(runtime.after.map(cb => cb()));
+  });
+}
+
+for (const path of ["", "/session"]) {
+  test(`logout during a delayed ${path || "chat"} POST body blocks conversation access`, async () => {
+    const s = await create();
+    const reads = runtime.conversationReads;
+    let controller;
+    const req = new Request(base + path, {
+      method: "POST", duplex: "half",
+      headers: { cookie: "admin_auth=" + token, origin: "https://shop.invalid", "content-type": "application/json" },
+      body: new ReadableStream({ start(c) { controller = c; } }),
+    });
+    const pending = path ? sessionRoute.POST(req) : chatRoute.POST(req);
+    await setImmediate();
+    await auth.revokeAdminToken(token);
+    controller.enqueue(new TextEncoder().encode(JSON.stringify(path ? {} : body(s))));
+    controller.close();
+    await denied(await pending, 401);
+    assert.equal(runtime.conversationReads, reads);
+    assert.equal(runtime.starts.length, 0);
+  });
+}
+
+for (const boundary of ["session reconciliation", "replay existence", "duplicate admission"]) {
+ for (const status of [401, 503]) {
+  test(`authorization failure ${status} during ${boundary} denies the protected response`, async () => {
+    const s = await create();
+    await chunks(await request("", body(s)));
+    const run = runtime.runs.get("run-1");
+    const wait = Promise.withResolvers();
+    let pending;
+    if (boundary === "duplicate admission") await restore(s);
+    if (boundary === "session reconciliation") {
+      runtime.tailWait = wait;
+      pending = request(sessionPath(s.id));
+    } else {
+      Object.defineProperty(run, "exists", { get() { return wait.promise; } });
+      pending = boundary === "replay existence" ? request(streamPath(s.id)) : request("", body(s));
+    }
+    await setImmediate();
+    if (status === 401) await auth.revokeAdminToken(token);
+    else runtime.authUnavailable = true;
+    wait.resolve(true);
+    await denied(await pending, status);
+    assert.equal(runtime.starts.length, 1);
+    await denied(await request(sessionPath(s.id)), status);
+  });
+ }
+}
+
+for (const prose of [raw, raw.slice(0, -2), raw.slice(0, 8), []]) {
+  test(`failed finalization preserves tools and excludes ended/interrupted prose (${prose.length} parts)`, async () => {
+    const s = await create();
+    runtime.state = "failed";
+    runtime.parts = prose;
+    const all = await chunks(await request("", body(s)));
+    assert.equal(all.filter(c => c.type === "error").length, 1);
+    assert.equal(all.at(-1).type, "finish");
+    const saved = await restore(s);
+    assert.equal(saved.lastTurnState, "failed");
+    const parts = saved.messages.at(-1)?.role === "assistant" ? saved.messages.at(-1).parts : [];
+    assert.ok(parts.filter(p => p.type === "text" || p.type === "reasoning").every(p => p.state === "streaming"));
+    if (prose.length) assert.ok(parts.some(p => p.type === "tool-getAllCategories" && p.state === "output-available"));
+    runtime.state = "completed";
+    runtime.parts = raw;
+    await chunks(await request("", body(saved, user("follow"))));
+    const prior = runtime.starts[1].history.filter(m => m.role === "assistant");
+    assert.ok(prior.every(m => !m.parts.some(p => p.type === "text" || p.type === "reasoning")));
+    assert.equal(runtime.starts.length, 2);
+  });
+}
+
+
+test("logout during conversation creation denies its response", async () => {
+  const wait = runtime.exchangeWait = Promise.withResolvers();
+  const pending = request("/session", {});
+  await setImmediate();
+  await auth.revokeAdminToken(token);
+  runtime.exchangeWait = undefined;
+  wait.resolve();
+  await denied(await pending, 401);
+  assert.equal(runtime.starts.length, 0);
+});
+
+test("a stalled wake cannot delay revocation or schedule further wake attempts", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "pending";
+  runtime.open = true;
+  runtime.parts = [];
+  const response = await request("", body(s));
+  const output = chunks(response);
+  await setImmediate();
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  const wait = Promise.withResolvers();
+  runtime.resumeHook = async hook => { runtime.wakes.push(hook); await wait.promise; };
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.equal(runtime.wakes.length, 1);
+  await auth.revokeAdminToken(token);
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.ok((await output).every(c => c.type === "start" || c.type === "start-step"));
+  await Promise.all(runtime.after.map(cb => cb()));
+  wait.resolve();
+  await setImmediate();
+  t.mock.timers.tick(65000);
+  await setImmediate();
+  assert.equal(runtime.wakes.length, 1);
+});
+
+for (const ending of ["disconnect", "expiry"]) {
+  test(`${ending} cleans up despite stalled authorization and status`, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const s = await create();
+    runtime.state = "running";
+    runtime.open = true;
+    runtime.parts = [];
+    const controller = new AbortController();
+    const response = await request("", body(s), { signal: controller.signal });
+    const output = chunks(response);
+    await setImmediate();
+    const statusWait = runtime.statusWait = Promise.withResolvers();
+    t.mock.timers.tick(1000);
+    await setImmediate();
+    const authWait = runtime.authWait = Promise.withResolvers();
+    t.mock.timers.tick(4000);
+    await setImmediate();
+    const cancelled = runtime.cancellations;
+    if (ending === "disconnect") controller.abort();
+    else t.mock.timers.tick(86400000);
+    await setImmediate();
+    assert.equal(runtime.cancellations, cancelled + 1);
+    await output;
+    await Promise.all(runtime.after.map(cb => cb()));
+    const reads = runtime.authReads;
+    authWait.resolve();
+    statusWait.resolve("running");
+    await setImmediate();
+    t.mock.timers.tick(10000);
+    await setImmediate();
+    assert.equal(runtime.authReads, reads);
+  });
+}
+
+
+for (const ending of ["logout", "disconnect"]) {
+ for (const lookupPoint of ["hook", "claim"]) {
+ test(`a delayed ${lookupPoint} lookup cannot wake after ${ending}`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "pending";
+  runtime.open = true;
+  runtime.parts = [];
+  const controller = new AbortController();
+  const response = await request("", body(s), { signal: controller.signal });
+  const output = chunks(response);
+  await setImmediate();
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  const wait = Promise.withResolvers();
+  const lookup = runtime.getHookByToken.bind(runtime);
+  if (lookupPoint === "hook") runtime.getHookByToken = async token => { await wait.promise; return lookup(token); };
+  else runtime.exchangeWait = wait;
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  if (ending === "logout") await auth.revokeAdminToken(token);
+  else controller.abort();
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  await output;
+  wait.resolve();
+  await setImmediate();
+  assert.equal(runtime.wakes.length, 0);
+  await Promise.all(runtime.after.map(cb => cb()));
+  if (ending === "disconnect") {
+    runtime.exchangeWait = undefined;
+    runtime.getHookByToken = lookup;
+    const reconnect = new AbortController();
+    const next = await request(streamPath(s.id), undefined, { signal: reconnect.signal });
+    assert.equal(next.status, 200);
+    assert.equal(runtime.wakes.length, 1, "an unused claim cannot throttle reconnect");
+    reconnect.abort();
+    await chunks(next);
+  }
+ });
+}
+}
+
+
+for (const status of [401, 503]) {
+ test(`authorization failure ${status} after new admission preserves its accepted run`, async () => {
+  const s = await create();
+  const wait = runtime.admissionWait = Promise.withResolvers();
+  const pending = request("", body(s));
+  await setImmediate();
+  assert.equal(runtime.starts.length, 1);
+  if (status === 401) await auth.revokeAdminToken(token);
+  else runtime.authUnavailable = true;
+  wait.resolve();
+  await denied(await pending, status);
+  const accepted = [...records.values()].map(v => JSON.parse(v)).find(v => v.id === s.id);
+  assert.equal(accepted.activeMessageId, "ask");
+  assert.equal(accepted.turns.ask.runId, "run-1");
+  assert.equal(runtime.starts.length, 1);
+  assert.equal(runtime.runs.size, 1);
+ });
+}
+
+test("an early heartbeat timer reschedules until authorization is due", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => schedule(callback, delay === 5000 ? 4999 : delay, ...args));
+  const s = await create();
+  runtime.state = "running";
+  runtime.open = true;
+  runtime.parts = [];
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const response = await request("", body(s), { signal: controller.signal });
+  const output = chunks(response);
+  await setImmediate();
+  const before = runtime.authReads;
+  t.mock.timers.tick(4999);
+  await setImmediate();
+  await auth.revokeAdminToken(token);
+  const cancellations = runtime.cancellations;
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.ok(runtime.authReads > before);
+  assert.equal(runtime.cancellations, cancellations + 1);
+  await output;
+});
+
+
+test("a delayed pre-logout identity snapshot cannot renew authorization", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "running";
+  runtime.open = true;
+  runtime.parts = [];
+  const response = await request("", body(s));
+  const received = [];
+  const output = (async () => {
+    for await (const item of parseJsonEventStream({ stream: response.body, schema: uiMessageChunkSchema })) {
+      assert.ok(item.success);
+      received.push(item.value);
+    }
+  })();
+  await setImmediate();
+  const baseline = [...received];
+  const reads = runtime.authReads;
+  const wait = runtime.authReplyWait = Promise.withResolvers();
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.equal(runtime.authReads, reads + 1);
+  await auth.revokeAdminToken(token);
+  t.mock.timers.tick(6000);
+  for (const part of raw) runtime.controllers.at(-1).enqueue(part);
+  runtime.authReplyWait = undefined;
+  wait.resolve();
+  await setImmediate();
+  await output;
+  assert.ok(runtime.authReads >= reads + 2, "stale success requires a fresh check");
+  assert.deepEqual(received, baseline);
+});
+
+test("chunk-triggered renewal replaces an overdue heartbeat instead of leaking a timer", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const timers = [];
+  t.mock.method(globalThis, "setTimeout", (callback, delay) => {
+    const timer = { callback, delay, active: true };
+    timers.push(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, "clearTimeout", timer => { if (timer) timer.active = false; });
+  const s = await create();
+  runtime.state = "running";
+  runtime.open = true;
+  runtime.parts = [];
+  const controller = new AbortController();
+  const response = await request("", body(s), { signal: controller.signal });
+  const output = chunks(response);
+  await setImmediate();
+  t.mock.timers.tick(5001);
+  for (const part of raw) runtime.controllers.at(-1).enqueue(part);
+  await setImmediate();
+  assert.equal(timers.filter(t => t.active && t.delay === 5000).length, 1);
+  controller.abort();
+  await output;
+  await setImmediate();
+  assert.equal(timers.filter(t => t.active && t.delay === 5000).length, 0);
+});
+
+test("oversized failed prose preserves bounded tools and excludes the fallback notice from model context", async () => {
+  const s = await create();
+  runtime.state = "failed";
+  runtime.parts = raw.map(part => part.type === "text-delta" ? { ...part, text: "x".repeat(262145) } : part);
+  await chunks(await request("", body(s)));
+  const saved = await restore(s);
+  assert.equal(saved.lastTurnState, "failed");
+  const parts = saved.messages.at(-1).parts;
+  assert.ok(parts.some(p => p.type === "tool-getAllCategories"));
+  assert.ok(parts.some(p => p.type === "text" && p.state === "streaming" && /too large/.test(p.text)));
+  runtime.state = "completed";
+  runtime.parts = raw;
+  await chunks(await request("", body(saved, user("follow"))));
+  assert.ok(runtime.starts[1].history.filter(m => m.role === "assistant").every(m => !m.parts.some(p => p.type === "text" || p.type === "reasoning")));
+});
+
+
+for (const boundary of ["session", "submission", "replay"]) {
+ test(`a stale final identity reply cannot release the ${boundary} response`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  await chunks(await request("", body(s)));
+  await restore(s);
+  const wait = Promise.withResolvers();
+  const captured = Promise.withResolvers();
+  // Initial route authentication is current; hold the last response-boundary
+  // check, after any body/conversation/admission work.
+  let reads = 0;
+  const target = boundary === "submission" ? 4 : 2;
+  runtime.onAuthReply = async () => {
+    if (++reads === target) { captured.resolve(); await wait.promise; }
+  };
+  const pending = boundary === "session" ? request(sessionPath(s.id))
+    : boundary === "submission" ? request("", body(s)) : request(streamPath(s.id));
+  await captured.promise;
+  await auth.revokeAdminToken(token);
+  t.mock.timers.tick(6000);
+  wait.resolve();
+  await denied(await pending, 401);
+  assert.equal(runtime.starts.length, 1);
+ });
+}
+
+test("repeatedly stale HTTP verification fails with a bounded 503", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  let reads = 0;
+  runtime.onAuthReply = async () => { if (++reads > 1) t.mock.timers.tick(5001); };
+  await denied(await request(sessionPath(s.id)), 503);
+  assert.equal(reads, 3, "one initial check and two bounded response checks");
+});
+
+test("a stalled wake does not delay terminal status or response completion", { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "pending";
+  runtime.open = true;
+  const response = await request("", body(s));
+  const output = chunks(response);
+  await setImmediate();
+  const run = runtime.runs.get("run-1");
+  run.createdAt = new Date(Date.now() - 61000);
+  const wait = Promise.withResolvers();
+  runtime.resumeHook = async hook => { runtime.wakes.push(hook); await wait.promise; };
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.equal(runtime.wakes.length, 1);
+  run.state = "completed";
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal((await output).at(-1).type, "finish");
+  await Promise.all(runtime.after.map(cb => cb()));
+  wait.resolve();
+  await setImmediate();
+  t.mock.timers.tick(65000);
+  await setImmediate();
+  assert.equal(runtime.wakes.length, 1);
+});
+
+test("a permanent wake ownership failure ends the stream instead of retrying", { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "pending";
+  runtime.open = true;
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const output = chunks(await request("", body(s), { signal: controller.signal }));
+  await setImmediate();
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  let lookups = 0;
+  runtime.getHookByToken = async token => { lookups++; return { token, runId: "foreign-run" }; };
+  const before = runtime.cancellations;
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  const all = await output;
+  assert.equal(all.filter(c => c.type === "error").length, 1);
+  assert.equal(all.at(-1).type, "finish");
+  assert.ok(runtime.cancellations > before);
+  t.mock.timers.tick(15000);
+  await setImmediate();
+  assert.equal(lookups, 1);
+  await denied(await request(streamPath(s.id)), 404);
+  await Promise.all(runtime.after.map(cb => cb()));
 });

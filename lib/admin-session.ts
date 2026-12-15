@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isToolUIPart } from "ai";
 import type { AdminUIMessage } from "./admin-agent";
 import { hash, sessionKey } from "./shopping-session";
 
@@ -160,7 +161,14 @@ export async function claimAdminWake(context: AdminTurnContext, runId: string) {
     const at = Date.now();
     if (!turn.wake || at - turn.wake.at >= 60000) turn.wake = { id, at };
   });
-  return saved.turns[context.messageId].wake?.id === id;
+  return saved.turns[context.messageId].wake?.id === id ? id : false;
+}
+
+export function releaseAdminWake(context: AdminTurnContext, runId: string, claimId: string) {
+  return update(context, session => {
+    const turn = matchingTurn(session, context);
+    if (turn.runId === runId && turn.state === "running" && turn.wake?.id === claimId) delete turn.wake;
+  });
 }
 
 export function failUnadmittedAdminTurn(context: AdminTurnContext) {
@@ -181,7 +189,11 @@ export function finishAdminTurn(context: AdminTurnContext & { runId: string }, m
     if (message) {
       if (message.id !== turn.assistantId || message.role !== "assistant") throw new AdminSessionError(409);
       if (message.parts.length > 100 || Buffer.byteLength(JSON.stringify(message)) > 262144) {
-        session.messages.push({ id: turn.assistantId, role: "assistant", parts: [{ type: "text", text: "This response was too large to save. Please start a new chat." }] });
+        const notice = { type: "text" as const, text: "This response was too large to save. Please start a new chat.", state: "streaming" as const };
+        const tools = message.parts.filter(part => isToolUIPart(part) && part.state === "output-available" && !part.preliminary);
+        const bounded = { id: turn.assistantId, role: "assistant" as const, parts: [...tools, notice] };
+        session.messages.push(bounded.parts.length <= 100 && Buffer.byteLength(JSON.stringify(bounded)) <= 262144
+          ? bounded : { ...bounded, parts: [notice] });
         state = "failed";
       } else session.messages.push(message);
     }

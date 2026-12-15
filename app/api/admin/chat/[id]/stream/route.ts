@@ -1,7 +1,7 @@
 import { createUIMessageStreamResponse } from "ai";
 import { after } from "next/server";
 import { getRun } from "workflow/api";
-import { adminError, authorizeAdminRequest, ownedAdminSession } from "@/lib/admin-request";
+import { adminError, authorizeAdminRequest, ownedAdminSession, revalidateAdminIdentity } from "@/lib/admin-request";
 import { createAdminRunStream } from "@/lib/admin-run-stream";
 import { ensureAdminRun } from "@/lib/admin-runs";
 import { AdminSessionError } from "@/lib/admin-session";
@@ -22,6 +22,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     after(() => admission.then(() => {}, () => {}));
     const run = await admission;
     if (!await run.exists) throw new AdminSessionError(404);
+    await revalidateAdminIdentity(owner);
     const { stream, settled } = createAdminRunStream(session, turn, run, Number(cursor), request.signal);
     after(settled);
     return createUIMessageStreamResponse({

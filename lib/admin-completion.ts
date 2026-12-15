@@ -48,6 +48,12 @@ export async function finalizeAdminTurn(context: AdminTurnContext & { runId: str
     state = "failed";
     message = { id: context.assistantId, role: "assistant", parts: [{ type: "text", text: RESPONSE_ERROR }] };
   }
+  if (state === "failed" && message) {
+    // A part can end before the turn fails. Keep it out of future model input.
+    for (const part of message.parts) {
+      if (part.type === "text" || part.type === "reasoning") part.state = "streaming";
+    }
+  }
   const saved = await finishAdminTurn(context, message?.parts.length ? message : undefined, state);
   const result = saved.turns[context.messageId].state;
   if (result !== "completed" && result !== "failed") throw new Error("Response history could not be saved.");

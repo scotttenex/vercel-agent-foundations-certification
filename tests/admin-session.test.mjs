@@ -11,7 +11,7 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
 } });
 const {
   AdminSessionError, adminSessionKey, adminSessionScript, createAdminConversation, readAdminSession, publicAdminSession,
-  reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake,
+  reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake, releaseAdminWake,
 } = await import(moduleURL);
 hooks.deregister();
 
@@ -147,4 +147,25 @@ test("oversized responses release the turn with a bounded interrupted assistant 
   await finishAdminTurn(large, answer(large.assistantId, "a".repeat(131072)), "completed");
   await assert.rejects(reserveAdminTurn(session, 6, user("extra")), status(413));
   assert.equal((await readAdminSession(session)).revision, 6);
+});
+
+
+test("wake release requires the exact claim identity and cannot clear a later owner", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  owner.expiresAt = Date.now() + 120000;
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  await attachAdminRun(turn, turn.runId);
+  const first = await claimAdminWake(turn, turn.runId);
+  assert.equal(typeof first, "string");
+  await releaseAdminWake(turn, turn.runId, "wrong-claim");
+  assert.equal(await claimAdminWake(turn, turn.runId), false);
+  t.mock.timers.tick(60000);
+  const second = await claimAdminWake(turn, turn.runId);
+  assert.equal(typeof second, "string");
+  assert.notEqual(first, second);
+  await releaseAdminWake(turn, turn.runId, first);
+  assert.equal(await claimAdminWake(turn, turn.runId), false);
+  await releaseAdminWake(turn, turn.runId, second);
+  assert.equal(typeof await claimAdminWake(turn, turn.runId), "string");
 });
