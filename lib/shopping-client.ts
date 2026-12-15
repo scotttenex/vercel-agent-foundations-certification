@@ -16,6 +16,7 @@ export type ShoppingView = {
   pendingText?: string;
   interruptedAssistantIds?: string[];
   returnReferences?: Session["returnReferences"];
+  returnSessionId?: string;
 };
 
 const submissionApi = "/api/chat";
@@ -108,7 +109,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
   function show(next: Phase) {
     phase = next;
     const visible = pending && chat?.messages.some(message => message.id === pending?.id);
-    publish({ chat, phase, interruptedAssistantIds, returnReferences, pendingText: visible ? undefined : pending?.text });
+    publish({ chat, phase, interruptedAssistantIds, returnReferences, returnSessionId, pendingText: visible ? undefined : pending?.text });
   }
 
   function stop() {
@@ -153,6 +154,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
     lastTurnState = session.lastTurnState;
     interruptedAssistantIds = session.interruptedAssistantIds ?? [];
     returnReferences = session.returnReferences ?? [];
+    returnSessionId = session.id;
     transport.runId = session.activeTurn?.runId;
     chat.clearError();
     chat.messages = session.messages;
@@ -174,8 +176,12 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
     return { active, failed: !!error && !(error instanceof ShoppingHttpError) };
   }
 
-  async function discoverReturns(signal: AbortSignal) {
-    // Missing parent runs cannot prevent discovery of independent returns.
+  async function handleParentError(signal: AbortSignal, error: unknown, fallback: "disconnected" | Terminal = "disconnected") {
+    const missing = error instanceof ShoppingHttpError && error.status === 404;
+    const transient = error instanceof TypeError || (error instanceof ShoppingHttpError && error.status >= 500);
+    if (!missing && !transient) return show(fallback);
+
+    // Discover saved returns even when the parent cannot be reconciled.
     // This read never starts, resumes or replaces a chat or return run.
     try {
       const id = chat?.id ?? returnSessionId;
@@ -185,14 +191,16 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       if (id && saved.id !== id) throw new ShoppingHttpError(404);
       returnSessionId = saved.id;
       returnReferences = saved.returnReferences;
-      return show("expired");
     } catch (discoveryError) {
       if (signal.aborted) return;
-      if (!(discoveryError instanceof ShoppingHttpError && discoveryError.status === 404)) return show("disconnected");
+      if (!(discoveryError instanceof ShoppingHttpError && discoveryError.status === 404)) {
+        return show(missing ? "disconnected" : fallback);
+      }
       returnReferences = [];
-      returnSessionId = undefined;
-      return show("expired");
+      // A retry must still check the original session if the cookie changed.
+      if (missing) returnSessionId = undefined;
     }
+    show(missing ? "expired" : fallback);
   }
 
   async function run(action: "restore" | "retry" | "reset" | "send", text?: string) {
@@ -258,7 +266,7 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
       show(pending ? "pending" : failed ? "failed" : "ready");
     } catch (error) {
       if (signal.aborted) return;
-      if (error instanceof ShoppingHttpError && error.status === 404) return discoverReturns(signal);
+      if (action === "reset") return show("reset-error");
       if (error instanceof ShoppingHttpError && error.submission && (error.status === 400 || error.status === 413) && chat && pending) {
         // Retire the rejected ID before any further I/O, even if history is offline.
         const rejectedId = pending.id;
@@ -276,15 +284,12 @@ export function createShoppingClient(publish: (view: ShoppingView) => void) {
           await load(signal, chat.id);
         } catch (historyError) {
           if (signal.aborted) return;
-          if (historyError instanceof ShoppingHttpError && historyError.status === 404) return discoverReturns(signal);
-          // Keep the last known history and terminal notice until a reload or reset.
-          return;
+          return handleParentError(signal, historyError, terminal);
         }
         if (!signal.aborted) show(terminal);
         return;
       }
-      if (action === "reset") return show("reset-error");
-      show("disconnected");
+      return handleParentError(signal, error);
     }
   }
 

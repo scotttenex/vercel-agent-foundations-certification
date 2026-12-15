@@ -60,6 +60,30 @@ test("chat acknowledges a saved return once and leaves the next question enabled
   assert.doesNotMatch(html, /<textarea[^>]*disabled|private upstream|filed|refund|email/i);
 });
 
+test("only a changed reason receipt shows a fixed accessible warning in restored chat", () => {
+  const conflict = { ...part, toolCallId: "return-2", output: { ...receipt, notice: "original_reason_retained" } };
+  const messages = [
+    { role: "assistant", id: "original", parts: [part] },
+    { role: "assistant", id: "repeat", parts: [conflict] },
+  ];
+  const chat = new Chat({ messages: structuredClone(messages) });
+  const html = renderToStaticMarkup(createElement(AgentChat, { chat, phase: "ready" }));
+  assert.equal(html.match(/aria-label="Order return"/g)?.length, 2);
+  assert.equal(html.match(/role="alert"/g)?.length, 1);
+  assert.match(html, /role="alert"[^>]*>The original reason was kept\. Your new reason wasn’t applied\./);
+  assert.doesNotMatch(html, /private upstream|original_reason_retained/);
+  assert.deepEqual(chat.messages, messages);
+  assert.doesNotMatch(result({ message: "The original reason was kept." }), /role="alert"|original reason/);
+  assert.match(result({ ...conflict.output, status: "filed" }), /Return filed.*original reason was kept/);
+});
+
+test("a changed reason before admission renders the warning without a processing acknowledgment", () => {
+  const html = result({ notice: "original_reason_retained", admission: "unconfirmed" });
+  assert.match(html, /original reason was kept/);
+  assert.match(html, /Checking saved return request/);
+  assert.doesNotMatch(html, /Return request received for processing|Return filed/);
+});
+
 test("a saved action reference restores a card after the parent lost its receipt, without rewriting messages", () => {
   const message = { role: "assistant", id: "answer", parts: [{ ...part, state: "output-error", errorText: "private upstream" }] };
   const chat = new Chat({ messages: [message] });

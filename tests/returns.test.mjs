@@ -29,6 +29,7 @@ registerHooks({
       export const RetryableError = f.RetryableError;
       export const getStepMetadata = () => ({ attempt: f.attempt, maxAttempts: 3 });
       export const getWorkflowMetadata = () => ({workflowRunId: f.runId});
+      export const sleep = async duration => { f.sleeps.push(duration); await f.onSleep?.(duration); };
     `);
     if (specifier.startsWith("@/lib/")) return { url: path(specifier.slice(2) + ".ts"), shortCircuit: true };
     if (context.parentURL?.startsWith(path("lib/")) && specifier.startsWith(".")) {
@@ -42,7 +43,7 @@ const { shoppingTools, createShoppingTools } = await import("../lib/tools.ts");
 const { prepareShoppingHistory } = await import("../lib/shopping-history.ts");
 const { sessionScript, sessionKey, hash, publicSession, readSession, finishTurn } = await import("../lib/shopping-session.ts");
 const { returnScript, updateReturn, reserveReturnStep, attachReturnStep } = await import("../lib/shopping-returns.ts");
-const { lookupOrderStep, notifyReturnStep, authorizeRefundStep, fileReturnStep } = await import("../lib/return-steps.ts");
+const { lookupOrderStep, notifyReturnStep, authorizeRefundStep, fileReturnStep, readReturnSettlementStep, expireReturnIntentStep } = await import("../lib/return-steps.ts");
 const { GET } = await import("../app/api/chat/returns/[id]/route.ts");
 
 const owner = { id: crypto.randomUUID(), ownerHash: hash("a".repeat(64)), messageId: "original" };
@@ -118,7 +119,8 @@ beforeEach(t => {
       activeMessageId: owner.messageId, messages: [{ id: owner.messageId, role: "user", parts: [{ type: "text", text: "Return my order" }] }],
       turns: { [owner.messageId]: { state: "running", messageId: owner.messageId, assistantId: "assistant", runId: "parent" } },
     }]]), cookie: owner.id + "." + "a".repeat(64),
-    beforeWrite: undefined, afterWrite: undefined, calls: [], lookup: () => ok(order), authorize: () => ok(authorization), file: () => ok(filed),
+    beforeWrite: undefined, afterWrite: undefined, sleeps: [], onSleep: undefined,
+    calls: [], lookup: () => ok(order), authorize: () => ok(authorization), file: () => ok(filed),
     async start(flow, args, { hook }) {
       this.referencesAtStart = structuredClone(session().turns[owner.messageId].returnReferences);
       this.starts.push(hook);
@@ -366,6 +368,8 @@ test("one confirmed admission under a race, lost admission response, repeat, and
   assert.ok(!JSON.stringify(record).includes(input.reason));
   assert.deepEqual(await submit({ ...input, reason: " Wrong size " }), a);
   const conflict = await submit({ ...input, reason: "Changed my mind" });
+  assert.equal(conflict.notice, "original_reason_retained");
+  assert.equal(ledger().task.notice, undefined);
   assert.equal(conflict.actionId, a.actionId);
   assert.match(conflict.message, /reason/i);
   assert.deepEqual(ledger(), record);
@@ -388,6 +392,30 @@ test("racing dispatchers cannot both acquire the same effect", async () => {
   assert.equal(ledger().task.notification, "simulated");
   assert.equal((await child()).status, "filed");
   assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file"]);
+});
+
+test("a changed reason before child attachment returns a warning without acknowledging admission", async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const start = fixture.start.bind(fixture);
+  fixture.start = async (...args) => {
+    const run = await start(...args);
+    started.resolve();
+    await release.promise;
+    return run;
+  };
+  const original = submit();
+  await started.promise;
+  try {
+    const conflict = await submit({ ...input, reason: "A revised reason" });
+    assert.equal(conflict.notice, "original_reason_retained");
+    assert.equal(conflict.admission, "unconfirmed");
+    assert.equal(ledger().task.admission, undefined);
+    assert.equal(ledger().reasonHash, hash(input.reason));
+    assert.equal(fixture.starts.length, 1);
+  } finally { release.resolve(); }
+  await original;
+  assert.equal((await child()).status, "filed");
 });
 
 test("concurrent identical edits each commit once without losing increments", async () => {
@@ -466,9 +494,9 @@ test("rejected filing retries twice, completed effects survive checkpoints and s
   await notifyReturnStep(run);
   await authorizeRefundStep(run);
   for (fixture.attempt = 1; fixture.attempt <= 2; fixture.attempt++) {
-    await assert.rejects(fileReturnStep(run), RetryableError);
+    assert.deepEqual(await fileReturnStep(run, fixture.attempt), { kind: "retry_filing", nextAttempt: fixture.attempt + 1 });
   }
-  const final = await fileReturnStep(run);
+  const final = await fileReturnStep(run, 3);
   assert.equal(final.actionId, task.actionId);
   assert.equal(final.status, "filed");
   assert.equal(final.notification, "simulated");
@@ -489,10 +517,12 @@ test("transient lookup can retry before any dispatch; repeated explicit rejectio
   await notifyReturnStep(run);
   await authorizeRefundStep(run);
   fixture.file = () => reject(503, "RETURN_TEMPORARILY_UNAVAILABLE");
-  // Even duplicate deliveries of the same step attempt cannot bypass the cap.
-  await assert.rejects(fileReturnStep(run), RetryableError);
-  await assert.rejects(fileReturnStep(run), RetryableError);
-  assert.equal((await fileReturnStep(run)).status, "failed");
+  assert.deepEqual(await fileReturnStep(run), { kind: "retry_filing", nextAttempt: 2 });
+  assert.deepEqual(await fileReturnStep(run, 2), { kind: "retry_filing", nextAttempt: 3 });
+  // A stale delivery cannot consume the next attempt's retry permission.
+  assert.deepEqual(await fileReturnStep(run), { kind: "retry_filing", nextAttempt: 3 });
+  assert.equal(fixture.calls.filter(call => call === "file").length, 2);
+  assert.equal((await fileReturnStep(run, 3)).status, "failed");
   assert.equal((await child()).status, "failed");
   assert.deepEqual(fixture.calls, ["lookup", "lookup", "notify", "authorize", "file", "file", "file"]);
 });
@@ -522,17 +552,152 @@ for (const [stage, response, status = "outcome_unknown"] of [
   });
 }
 
-test("a second execution sees unresolved intent, only the dispatcher may later confirm", async () => {
+test("a competing step completion waits for original authorization and then files once", async () => {
+  await submit();
+  const run = runContext();
+  await lookupOrderStep(run);
+  await notifyReturnStep(run);
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  fixture.authorize = () => { started.resolve(); return response.promise; };
+  // The original dispatcher has no workflow continuation. Only the competing
+  // delivery's result advances the canonical child, modeling it winning the journal.
+  const first = authorizeRefundStep(run);
+  await started.promise;
+  fixture.onSleep = async () => {
+    response.resolve(ok(authorization));
+    await first;
+  };
+  assert.equal((await child()).status, "filed");
+  assert.deepEqual(fixture.sleeps, ["5s"]);
+  assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file"]);
+});
+
+test("a competing filing completion preserves a late verified rejection and its retry", async () => {
+  await submit();
+  const run = runContext();
+  await lookupOrderStep(run);
+  await notifyReturnStep(run);
+  await authorizeRefundStep(run);
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  fixture.file = () => { started.resolve(); return response.promise; };
+  const first = fileReturnStep(run);
+  await started.promise;
+  fixture.onSleep = async duration => {
+    if (duration !== "5s") return;
+    response.resolve(reject(503, "RETURN_TEMPORARILY_UNAVAILABLE"));
+    await first;
+    fixture.file = () => ok(filed);
+  };
+  assert.equal((await child()).status, "filed");
+  assert.deepEqual(fixture.sleeps, ["5s", "2s"]);
+  assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file", "file"]);
+});
+
+test("the original workflow may win completion without waiting or duplicate dispatch", async () => {
   await submit();
   const started = Promise.withResolvers();
   const response = Promise.withResolvers();
   fixture.authorize = () => { started.resolve(); return response.promise; };
-  const first = child();
+  const original = child();
   await started.promise;
-  assert.equal((await authorizeRefundStep(runContext())).status, "outcome_unknown");
+  const before = structuredClone(ledger());
+  const duplicate = await authorizeRefundStep(runContext());
+  assert.equal(duplicate.kind, "pending");
+  assert.deepEqual(ledger(), before);
+  assert.deepEqual(await readReturnSettlementStep(runContext()), duplicate);
+  assert.deepEqual(ledger(), before);
   response.resolve(ok(authorization));
-  assert.equal((await first).status, "filed");
+  assert.equal((await original).status, "filed");
+  assert.deepEqual(fixture.sleeps, []);
   assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file"]);
+});
+
+for (const effect of ["authorize", "file"]) {
+  test(`unresolved ${effect} waits 90 seconds, retains intent, and allows a late checkpoint only`, async () => {
+    const receipt = await submit();
+    const run = runContext();
+    await lookupOrderStep(run);
+    await notifyReturnStep(run);
+    if (effect === "file") await authorizeRefundStep(run);
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    fixture[effect] = () => { started.resolve(); return response.promise; };
+    const original = effect === "file" ? fileReturnStep(run) : authorizeRefundStep(run);
+    await started.promise;
+    const intent = ledger().intent;
+    assert.equal((await child()).status, "outcome_unknown");
+    fixture.runStatus = "completed";
+    assert.deepEqual(fixture.sleeps, Array(18).fill("5s"));
+    assert.deepEqual(ledger().intent, intent);
+    const calls = [...fixture.calls];
+    response.resolve(ok(effect === "file" ? filed : authorization));
+    await original;
+    assert.equal(ledger().intent, undefined);
+    const current = await (await get(receipt.actionId)).json();
+    assert.equal(current.status, effect === "file" ? "filed" : "outcome_unknown");
+    assert.deepEqual(fixture.calls, calls);
+  });
+}
+
+test("confirmation racing intent expiration wins the compare-and-set and preserves progress", async () => {
+  await submit();
+  const run = runContext();
+  await lookupOrderStep(run);
+  await notifyReturnStep(run);
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  fixture.authorize = () => { started.resolve(); return response.promise; };
+  const original = authorizeRefundStep(run);
+  await started.promise;
+  const pending = await authorizeRefundStep(run);
+  fixture.beforeWrite = async action => {
+    if (action.task.status !== "outcome_unknown") return;
+    fixture.beforeWrite = undefined;
+    response.resolve(ok(authorization));
+    await original;
+  };
+  const settled = await expireReturnIntentStep(run, pending);
+  assert.equal(settled.status, "authorizing");
+  assert.deepEqual(settled.refund, refund);
+  assert.equal(ledger().intent, undefined);
+  assert.equal((await child()).status, "filed");
+  assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file"]);
+});
+
+test("overlapping filing deliveries consume each verified retry permission once", async () => {
+  await submit();
+  const run = runContext();
+  await lookupOrderStep(run);
+  await notifyReturnStep(run);
+  await authorizeRefundStep(run);
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const started = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    fixture.file = () => { started.resolve(); return response.promise; };
+    const dispatcher = fileReturnStep(run, attempt);
+    await started.promise;
+    const before = ledger();
+    const duplicates = await Promise.all(Array.from({ length: 4 }, () => fileReturnStep(run, attempt)));
+    assert.ok(duplicates.every(result => result.kind === "pending"));
+    assert.deepEqual(ledger(), before);
+    response.resolve(reject(503, "RETURN_TEMPORARILY_UNAVAILABLE"));
+    await dispatcher;
+    if (attempt < 3) {
+      assert.deepEqual(await fileReturnStep(run, attempt), { kind: "retry_filing", nextAttempt: attempt + 1 });
+    }
+    assert.equal(fixture.calls.filter(call => call === "file").length, attempt);
+  }
+  assert.equal((await child()).failure, "filing_exhausted");
+  assert.equal(fixture.calls.filter(call => call === "file").length, 3);
+});
+
+test("settlement reads enforce run, reason, session and owner identity", async () => {
+  await submit();
+  for (const change of [{ runId: "other" }, { reason: "Other reason" }, { id: crypto.randomUUID() }, { ownerHash: "other" }]) {
+    await assert.rejects(readReturnSettlementStep({ ...runContext(), ...change }));
+  }
 });
 
 test("storage failure before dispatch retries safely, lost confirmation response reuses the stored result", async () => {
@@ -571,7 +736,7 @@ for (const [effect, step] of [["notifying", notifyReturnStep], ["authorizing", a
     assert.equal(ledger().intent.effect, effect);
     const calls = [...fixture.calls];
     fixture.beforeWrite = undefined;
-    assert.equal((await step(run)).status, "outcome_unknown");
+    assert.equal((await step(run)).kind, "pending");
     assert.equal((await child()).status, "outcome_unknown");
     assert.equal((await (await get(actionId)).json()).status, "outcome_unknown");
     assert.deepEqual(fixture.calls, calls);

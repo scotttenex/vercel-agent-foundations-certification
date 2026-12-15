@@ -9,6 +9,20 @@ export function isReturnTerminal({ status }: ReturnTask) {
   return status === "filed" || status === "failed" || status === "outcome_unknown";
 }
 
+// Responses from separate receipts can arrive out of order. Definitive evidence
+// survives older progress, while an unknown outcome can still be confirmed.
+export function selectReturnView(view: ReturnView, saved?: ReturnTask): ReturnView {
+  const incoming = view.task;
+  const task = saved?.actionId === incoming.actionId && saved.orderId === incoming.orderId &&
+    (view.issue || saved.status === "filed" || saved.status === "failed") ? saved : incoming;
+  const { notice: _notice, admission: _admission, ...snapshot } = task;
+  const definitive = snapshot.status === "filed" || snapshot.status === "failed";
+  return {
+    task: snapshot,
+    ...(view.issue && (!definitive || view.issue === "unavailable") ? { issue: view.issue } : {}),
+  };
+}
+
 async function readStatus(task: ReturnTask, signal: AbortSignal): Promise<ReturnView> {
   const response = await fetch(`/api/chat/returns/${encodeURIComponent(task.actionId)}`, {
     method: "GET", cache: "no-store", signal,
@@ -20,7 +34,9 @@ async function readStatus(task: ReturnTask, signal: AbortSignal): Promise<Return
   if (!result.success || result.data.actionId !== task.actionId || result.data.orderId !== task.orderId) {
     return { task, issue: "refresh" };
   }
-  return { task: result.data };
+  // Multiple receipts can share an action, but only the conflicting receipt carries a notice.
+  const { notice: _notice, admission: _admission, ...status } = result.data;
+  return { task: task.notice ? { ...status, notice: task.notice } : status };
 }
 
 // A restored tool result is a receipt. Only this card's local view advances.
@@ -69,6 +85,7 @@ export function watchReturnStatus(card: HTMLElement, initial: ReturnTask, publis
     if (current.signal.aborted) view = { task, issue: "refresh" };
     task = view.task;
     publish(view);
+    if (stopped) return;
     if (view.issue === "unavailable" || task.status === "filed" || task.status === "failed") return stop();
     automatic = !isReturnTerminal(task);
     if (automatic) timer = setTimeout(() => void refresh(), view.issue ? 5000 : 2000);

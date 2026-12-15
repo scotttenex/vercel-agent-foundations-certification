@@ -130,8 +130,8 @@ async function returnOrder(context: ReturnOwner | undefined, input: z.infer<type
   const { task, token } = reservation;
   if (reservation.conflict) {
     const message = "A request already exists for this order with a different reason. Its original reason was kept.";
-    if (!reservation.attached) throw new Error(message);
-    return { ...task, message };
+    return { ...task, message, notice: "original_reason_retained",
+      ...(!reservation.attached ? { admission: "unconfirmed" as const } : {}) };
   }
   if (reservation.attached) return task;
 

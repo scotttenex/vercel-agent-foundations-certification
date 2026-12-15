@@ -21,6 +21,7 @@ export type ReturnAction = {
   intent?: { effect: Effect; token: string };
   authorizationId?: string;
   filingAttempts?: number;
+  retryableFilingAttempt?: number;
   writeId?: string;
   wake?: { id: string; at: number };
 };
@@ -125,6 +126,12 @@ export async function readReturnTask(owner: SessionOwner, actionId: string, refe
   const action = ownedAction(ref, raw);
   if (!action.runId && referenced) throw unavailable();
   return (await projectReturn(ref, action)).task;
+}
+
+export async function readReturnAction(run: ReturnRun): Promise<ReturnAction> {
+  const action = ownedAction(run, await exchange(run));
+  if (!run.runId || action.runId !== run.runId || action.reasonHash !== hash(run.reason)) throw notFound();
+  return action;
 }
 
 // Only synchronous ledger edits belong in this retry loop. A child may start

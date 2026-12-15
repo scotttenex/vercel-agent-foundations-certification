@@ -1,10 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ShoppingUIMessage } from "@/lib/agent";
 import { formatPrice } from "@/lib/format";
-import { isReturnTerminal, watchReturnStatus, type ReturnView } from "@/lib/return-client";
+import { isReturnTerminal, selectReturnView, watchReturnStatus, type ReturnView } from "@/lib/return-client";
 import { returnFailureMessages, returnTaskSchema, type ReturnTask } from "@/lib/return-contract";
 
 type ReturnPart = Extract<ShoppingUIMessage["parts"][number], { type: "tool-returnOrder" | "dynamic-tool" }>;
+
+// Scoped by the sidebar's owner key, so remounting a card during chat recovery
+// cannot replace a confirmed status with an older historical receipt.
+const ReturnSnapshots = createContext<Map<string, ReturnTask> | undefined>(undefined);
+
+export function ReturnStatusProvider({ children, hasReferences }: { children: ReactNode; hasReferences: boolean }) {
+  const [snapshots] = useState(() => new Map<string, ReturnTask>());
+  useEffect(() => {
+    if (!hasReferences) snapshots.clear();
+  }, [hasReferences, snapshots]);
+  return <ReturnSnapshots.Provider value={snapshots}>{children}</ReturnSnapshots.Provider>;
+}
 
 const progress = {
   queued: "Waiting to start.",
@@ -22,7 +34,7 @@ export function ShoppingReturnResult({ part, active }: { part: ReturnPart; activ
     const result = returnTaskSchema.safeParse(part.output);
     if (result.success) {
       const task = result.data;
-      return <ReturnCard key={`${task.actionId}-${task.orderId}`} initial={task} />;
+      return <ReturnCard key={`${task.actionId}-${task.orderId}`} initial={task} referenceOnly={task.admission === "unconfirmed"} />;
     }
   }
   const unconfirmed = part.state === "output-error" || part.state === "output-denied" || part.state === "output-available";
@@ -33,25 +45,45 @@ export function ShoppingReturnResult({ part, active }: { part: ReturnPart; activ
 }
 
 export function ReturnCard({ initial, referenceOnly = false }: { initial: ReturnTask; referenceOnly?: boolean }) {
+  const snapshots = useContext(ReturnSnapshots);
   const card = useRef<HTMLElement>(null);
   const watcher = useRef<ReturnType<typeof watchReturnStatus> | null>(null);
   // The keyed card owns a stable receipt even as streaming recreates part objects.
   const [receipt] = useState(initial);
-  const [{ task, issue }, setView] = useState<ReturnView>({ task: receipt });
-  const [confirmed, setConfirmed] = useState(!referenceOnly);
+  const [restored] = useState(() => {
+    const saved = snapshots?.get(receipt.actionId);
+    if (saved?.orderId !== receipt.orderId) return undefined;
+    return receipt.status === "filed" || receipt.status === "failed" ? selectReturnView({ task: receipt }, saved).task : saved;
+  });
+  const [startingTask] = useState(() => restored
+    ? { ...restored, ...(receipt.notice ? { notice: receipt.notice } : {}) } : receipt);
+  const [{ task, issue }, setView] = useState<ReturnView>({ task: startingTask });
+  const [confirmed, setConfirmed] = useState(!referenceOnly || !!restored);
 
   useEffect(() => {
     if (!card.current) return;
-    const current = watchReturnStatus(card.current, receipt, view => {
-      setView(view);
-      if (!view.issue) setConfirmed(true);
+    const withNotice = (snapshot: ReturnTask) => receipt.notice ? { ...snapshot, notice: receipt.notice } : snapshot;
+    const { task: seed } = selectReturnView({ task: startingTask }, snapshots?.get(receipt.actionId));
+    // Definitive receipts do not poll, so save their evidence before watching.
+    if (!referenceOnly || restored) snapshots?.set(seed.actionId, seed);
+    setView({ task: withNotice(seed) });
+    if (seed.status === "filed" || seed.status === "failed") setConfirmed(true);
+    const current = watchReturnStatus(card.current, withNotice(seed), view => {
+      const selected = selectReturnView(view, snapshots?.get(receipt.actionId));
+      const snapshot = selected.task;
+      setView({ ...selected, task: withNotice(snapshot) });
+      if (!selected.issue) {
+        snapshots?.set(snapshot.actionId, snapshot);
+        setConfirmed(true);
+      }
+      if (snapshot.status === "filed" || snapshot.status === "failed") watcher.current?.stop();
     });
     watcher.current = current;
     return () => {
       current.stop();
       watcher.current = null;
     };
-  }, [receipt]);
+  }, [startingTask, snapshots, receipt, referenceOnly, restored]);
 
   const { status, refund } = task;
   const pending = !isReturnTerminal(task);
@@ -75,6 +107,9 @@ export function ReturnCard({ initial, referenceOnly = false }: { initial: Return
           : "We couldn’t verify whether processing started. Check the status here without submitting another return."}</p>}
         {issue === "unavailable" && <p>This status is unavailable or has expired. Keep your order number and don’t submit another request.</p>}
       </div>
+      {task.notice === "original_reason_retained" && (
+        <p role="alert" className="mt-2 font-medium">The original reason was kept. Your new reason wasn’t applied.</p>
+      )}
       {issue !== "unavailable" && (issue === "refresh" || status === "outcome_unknown") && (
         <button type="button" className="min-h-11 text-left underline underline-offset-4" onClick={() => void watcher.current?.refresh()}>
           Check status again

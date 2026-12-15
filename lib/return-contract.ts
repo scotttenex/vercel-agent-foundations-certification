@@ -22,6 +22,8 @@ export const returnTaskSchema = z.object({
   orderId: returnOrderInputSchema.shape.orderId,
   status: z.enum(["queued", "looking_up", "notifying", "authorizing", "filing", "filed", "failed", "outcome_unknown"]),
   message: z.string().min(1),
+  notice: z.literal("original_reason_retained").optional(),
+  admission: z.literal("unconfirmed").optional(),
   returnId: z.string().min(1).optional(),
   refund: z.object({
     amount: z.number().int().nonnegative(),

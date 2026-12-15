@@ -11,7 +11,8 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { watchReturnStatus } = await import("../lib/return-client.ts");
+const { selectReturnView, watchReturnStatus } = await import("../lib/return-client.ts");
+const selectReturnSnapshot = (task, saved) => selectReturnView({ task }, saved).task;
 const receipt = Object.freeze({ actionId: crypto.randomUUID(), orderId: "10001", status: "queued", message: "Received" });
 const filing = { ...receipt, status: "filing", notification: "simulated", refund: { amount: 1250, currency: "USD" } };
 const filed = { ...filing, status: "filed", returnId: "ret-10001" };
@@ -47,10 +48,10 @@ function browser(t) {
   });
   return {
     requests,
-    mount(initial = receipt) {
+    mount(initial = receipt, selectView = view => view) {
       const card = {};
       const views = [];
-      const watch = watchReturnStatus(card, initial, view => views.push(view));
+      const watch = watchReturnStatus(card, initial, view => views.push(selectView(view)));
       watches.push(watch);
       return { ...watch, views, visible: (show = true) => intersections.get(card)?.([{ intersectionRatio: show ? 1 : 0 }]) };
     },
@@ -94,6 +95,91 @@ test("a restored receipt refreshes immediately, polls serially and leaves chat h
   await setImmediate();
   assert.deepEqual(restored.views, [{ task: filed }]);
   assert.equal(receipt.status, "queued");
+});
+
+for (const reverse of [false, true]) {
+  test(`shared receipts retain a filed reference after ${reverse ? "progress then confirmation" : "confirmation then delayed progress"} and restoration`, async t => {
+    const { requests, mount, advance } = browser(t);
+    const snapshots = new Map();
+    const remember = view => {
+      const task = selectReturnSnapshot(view.task, snapshots.get(view.task.actionId));
+      if (!view.issue) snapshots.set(task.actionId, task);
+      return { ...view, task };
+    };
+    const first = mount(receipt, remember);
+    const second = mount({ ...receipt, notice: "original_reason_retained" }, remember);
+    first.visible();
+    second.visible();
+    requests[0].resolve(Response.json(reverse ? filing : filed));
+    await setImmediate();
+    requests[1].resolve(Response.json(reverse ? filed : filing));
+    await setImmediate();
+    assert.equal(snapshots.get(receipt.actionId).returnId, "ret-10001");
+    assert.equal(snapshots.get(receipt.actionId).notice, undefined);
+    first.stop();
+    second.stop();
+
+    const restored = selectReturnSnapshot(receipt, snapshots.get(receipt.actionId));
+    assert.deepEqual(restored, filed);
+    // A definitive snapshot needs no request, so an outage cannot erase it.
+    mount(restored).visible();
+    await advance(10000);
+    assert.equal(requests.length, 2);
+  });
+}
+
+test("definitive historical receipts replace cached progress and survive another restoration", () => {
+  for (const definitive of [filed, { ...filing, status: "failed", failure: "filing_exhausted" }]) {
+    const snapshot = selectReturnSnapshot({ ...definitive, notice: "original_reason_retained", admission: "unconfirmed" }, filing);
+    assert.deepEqual(snapshot, definitive);
+    assert.deepEqual(selectReturnSnapshot(receipt, snapshot), definitive);
+    assert.deepEqual(selectReturnSnapshot({ ...filing, status: "outcome_unknown" }, snapshot), definitive);
+  }
+});
+
+test("unknown evidence can advance without importing another action or receipt's notice", () => {
+  const unknown = { ...filing, status: "outcome_unknown" };
+  assert.deepEqual(selectReturnSnapshot(filed, unknown), filed);
+  assert.deepEqual(selectReturnSnapshot(filing, { ...filed, actionId: crypto.randomUUID() }), filing);
+  assert.deepEqual(selectReturnSnapshot(filing, { ...filed, orderId: "20002" }), filing);
+  assert.deepEqual(selectReturnSnapshot({ ...filed, notice: "original_reason_retained", admission: "unconfirmed" }), filed);
+});
+
+test("a sibling's definitive confirmation clears stale refresh errors on an unconfirmed receipt", () => {
+  const unconfirmed = { ...receipt, notice: "original_reason_retained", admission: "unconfirmed" };
+  assert.deepEqual(selectReturnView({ task: unconfirmed, issue: "refresh" }, filed), { task: filed });
+  assert.deepEqual(selectReturnView({ task: unconfirmed, issue: "refresh" }, filing), { task: filing, issue: "refresh" });
+  assert.deepEqual(selectReturnView({ task: unconfirmed, issue: "unavailable" }, filed), { task: filed, issue: "unavailable" });
+  assert.equal(unconfirmed.admission, "unconfirmed");
+});
+
+test("a changed reason notice stays with its receipt through polling and restoration", async t => {
+  const { requests, mount, advance } = browser(t);
+  const notice = "original_reason_retained";
+  const conflict = Object.freeze({ ...receipt, notice, admission: "unconfirmed", message: "Original reason kept" });
+  const card = mount(conflict);
+  card.visible();
+  requests[0].resolve(Response.json(filing));
+  await setImmediate();
+  assert.deepEqual(card.views, [{ task: { ...filing, notice } }]);
+  await advance(2000);
+  requests[1].resolve(Response.json(filed));
+  await setImmediate();
+  assert.deepEqual(card.views.at(-1), { task: { ...filed, notice } });
+  card.stop();
+
+  const restored = mount(conflict);
+  restored.visible();
+  requests[2].resolve(Response.json(filed));
+  await setImmediate();
+  assert.deepEqual(restored.views, [{ task: { ...filed, notice } }]);
+  assert.equal(conflict.status, "queued");
+
+  const original = mount(receipt);
+  original.visible();
+  requests[3].resolve(Response.json({ ...filed, notice }));
+  await setImmediate();
+  assert.deepEqual(original.views, [{ task: filed }]);
 });
 
 test("invalid, unrelated and failed reads keep confirmed progress until a successful status retry", async t => {

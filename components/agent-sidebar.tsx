@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { createShoppingClient, type ShoppingView } from "@/lib/shopping-client";
 import { AgentChat, ShoppingNotice } from "@/components/agent-chat";
-import { SavedReturnCards } from "@/components/shopping-return-result";
+import { ReturnStatusProvider, SavedReturnCards } from "@/components/shopping-return-result";
 import {
   Sidebar,
   SidebarContent,
@@ -40,6 +40,10 @@ export function AgentSidebar() {
         </button>
       </SidebarHeader>
       <SidebarContent className="overflow-hidden p-0">
+        <ReturnStatusProvider
+          key={`${view.chat?.id ?? view.returnSessionId ?? "none"}:${view.phase === "resetting" || view.phase === "reset-error"}`}
+          hasReferences={!!view.returnReferences?.length}
+        >
         {view.chat && view.phase !== "expired" && view.phase !== "resetting" && view.phase !== "reset-error" ? (
           <AgentChat
             key={view.chat.id}
@@ -55,9 +59,10 @@ export function AgentSidebar() {
         ) : (
           <div className="space-y-4 overflow-y-auto p-4">
             <ShoppingNotice phase={view.phase} onRetry={client.retry} />
-            {(view.phase === "expired" || view.phase === "disconnected") && <SavedReturnCards references={view.returnReferences ?? []} />}
+            {(view.phase === "expired" || view.phase === "disconnected" || view.phase === "restoring") && <SavedReturnCards references={view.returnReferences ?? []} />}
           </div>
         )}
+        </ReturnStatusProvider>
       </SidebarContent>
     </Sidebar>
   );
