@@ -33,6 +33,7 @@ The project already exists. Keep its provided `API_BASE_URL` and `BYPASS_SECRET`
 | --- | --- |
 | `API_BASE_URL` | Assigned store API base URL; preserve the existing project value. |
 | `BYPASS_SECRET` | Assigned server-side store API access value; preserve the existing project value. |
+| `ADMIN_PASSWORD` | Server-only employee password supplied in the assignment. Required; no source default. |
 | `VERCEL_OIDC_TOKEN` | Local authentication for AI Gateway and Sandbox, pulled by the CLI. Local tokens expire after approximately 12 hours. |
 | `AI_GATEWAY_API_KEY` | Optional alternative for Gateway. Not needed for the verified OIDC setup. If chosen, configure the intended Vercel environments too. |
 | `KV_REST_API_URL` | Managed Redis REST URL, injected by the connected `ship-shop-chat` Upstash Marketplace resource. |
@@ -40,6 +41,8 @@ The project already exists. Keep its provided `API_BASE_URL` and `BYPASS_SECRET`
 | `SHOPPING_REDIS_NAMESPACE` | Optional fixture isolation override. Normal keys separate Development, Production and Preview branches. |
 | `WORKFLOW_TEST_FAIL_ONCE` | Optional local retry demonstration; active only in development. Do not set it on Vercel. |
 | `NEXT_PUBLIC_SITE_URL` | Optional public metadata URL; not a secret. |
+
+If `ADMIN_PASSWORD` is stored as a Vercel Secret, environment pulls omit it. Set it privately in `.env.local` using the assignment value before running employee login. Never paste its value into source or shell arguments.
 
 Refresh authentication with `vercel env pull .env.local --environment development`, then restart the development server. Vercel deployments receive runtime OIDC authentication automatically.
 
@@ -52,7 +55,7 @@ npx --yes pnpm@12.18.0 install --frozen-lockfile
 npx --yes pnpm@12.18.0 dev
 ```
 
-Open `http://localhost:3000`. Verify products load from the real API. Visit `/admin` and use the password supplied in the assignment. Open the header robot icon to use the shopping chat. The admin chat remains a starter placeholder.
+Open `http://localhost:3000`. Verify products load from the real API. Visit `/admin` and use the assignment password configured in server-only `ADMIN_PASSWORD`. Open the header robot icon to use the shopping chat. The admin chat supports read-only operational questions, follow-ups and refresh recovery.
 
 ## Workflow development
 
@@ -77,6 +80,8 @@ git diff --check
 
 Stop the dev server before a production build so both processes do not write to `.next/` simultaneously. Restart it afterward. Tests use Node’s built-in runner. No lint script or external test framework is installed.
 
+With the server running, `SMOKE_BASE_URL=http://localhost:3000 pnpm smoke:admin` signs in privately and checks live inventory, product follow-ups, support tickets, returns history, sales and denied anonymous access. It uses the configured Gateway and Redis services and only reads store records.
+
 ## Verified setup on 2026-12-13
 
 - Cloned the owned repository and verified owner/admin access. Authenticated Git access and a push dry run passed; the dry run created no remote branch or deployment.
@@ -91,4 +96,4 @@ Stop the dev server before a production build so both processes do not write to 
 
 ## Remaining work
 
-See [the slice plan](plans/store-agents-slices.md) and [the assignment checklist](ASSIGNMENT.md). Durable shopping chat, rich catalog UI and [refresh/reconnect recovery](plans/slice-3-shopping-recovery.md) are implemented. Returns and admin tools/computation/memory remain to be built. Review starter authentication and secret handling during that implementation. Make the repository public before submitting it.
+See [the slice plan](plans/store-agents-slices.md) and [the assignment checklist](ASSIGNMENT.md). Durable shopping chat, rich catalog UI and [refresh/reconnect recovery](plans/slice-3-shopping-recovery.md) are implemented. Background returns and protected read-only admin conversations are implemented; Sandbox computation and persistent memory remain. See [Slice 5](plans/slice-5-admin-chat.md). Make the repository public before submitting it.
