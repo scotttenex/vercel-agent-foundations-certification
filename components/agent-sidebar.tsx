@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { createShoppingClient, type ShoppingView } from "@/lib/shopping-client";
 import { AgentChat, ShoppingNotice } from "@/components/agent-chat";
+import { SavedReturnCards } from "@/components/shopping-return-result";
 import {
   Sidebar,
   SidebarContent,
@@ -52,8 +53,9 @@ export function AgentSidebar() {
             onProductNavigate={() => { if (isMobile) setOpenMobile(false); }}
           />
         ) : (
-          <div className="p-4">
+          <div className="space-y-4 overflow-y-auto p-4">
             <ShoppingNotice phase={view.phase} onRetry={client.retry} />
+            {(view.phase === "expired" || view.phase === "disconnected") && <SavedReturnCards references={view.returnReferences ?? []} />}
           </div>
         )}
       </SidebarContent>

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import type { ShoppingView } from "@/lib/shopping-client";
 import { ShoppingToolResult } from "@/components/shopping-tool-result";
-import { ReturnCard } from "@/components/shopping-return-result";
+import { SavedReturnCards } from "@/components/shopping-return-result";
 import { returnTaskSchema } from "@/lib/return-contract";
 import {
   Conversation,
@@ -110,9 +110,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
               </MessageContent>
             </Message>
           ))}
-          {returnReferences.filter(reference => !receivedActions.has(reference.actionId)).map(reference => (
-            <ReturnCard key={reference.actionId} referenceOnly initial={{ ...reference, status: "queued", message: "Restoring return status." }} />
-          ))}
+          <SavedReturnCards references={returnReferences.filter(reference => !receivedActions.has(reference.actionId))} />
           {status === "streaming" ? (
             <p role="status" className="text-sm text-muted-foreground">Replying…</p>
           ) : (

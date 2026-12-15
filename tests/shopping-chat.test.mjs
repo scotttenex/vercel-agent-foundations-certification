@@ -221,6 +221,7 @@ test("a send persists one user message before POST, reconnects at SDK cursors an
     stream(answer.slice(0, 3)), stream(answer.slice(3, 5)), stream(answer.slice(5)),
     () => session([...history, fixture.requests[1].body.message, assistant], 6),
     new Response(null, { status: 404 }),
+    new Response(null, { status: 404 }),
   );
   const { client, requests } = fixture;
   await client.restore();
@@ -239,10 +240,10 @@ test("a send persists one user message before POST, reconnects at SDK cursors an
   assert.equal(fixture.view.chat, owner);
   assert.equal(fixture.view.phase, "ready");
   await client.send("Next");
-  assert.equal(requests.at(-1).body.expectedRevision, 6);
+  assert.equal(requests.at(-2).body.expectedRevision, 6);
   assert.equal(fixture.view.phase, "expired");
   await client.retry();
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 7);
 });
 
 test("restore reconciles a starting turn and resumes once from zero without a submission", async t => {
@@ -567,12 +568,12 @@ test("blocked storage prevents an untracked POST and retry checks the session be
 
 test("a stream conflict refreshes canonical history and an expired session requires a new chat", async t => {
   const conflict = () => new Response(null, { status: 409 });
-  const fixture = browser(t, session([user], 1, active), conflict, conflict, new Response(null, { status: 404 }));
+  const fixture = browser(t, session([user], 1, active), conflict, conflict, new Response(null, { status: 404 }), new Response(null, { status: 404 }));
   await fixture.client.restore();
   assert.equal(fixture.view.phase, "expired");
   await fixture.client.send("Not in this chat");
   await fixture.client.retry();
-  assert.deepEqual(fixture.paths, ["POST /api/chat/session", replay + 0, getSession, getSession]);
+  assert.deepEqual(fixture.paths, ["POST /api/chat/session", replay + 0, getSession, getSession, "GET /api/chat/returns?id=c1"]);
 });
 
 test("a failed workflow is acknowledged without resubmitting its task or exposing the error", async t => {
@@ -617,4 +618,87 @@ test("progress and recovery controls expose safe, actionable states", () => {
   assert.match(notice("disconnected"), /Retry/);
   assert.match(notice("expired"), /expired.*new chat/);
   assert.doesNotMatch(notice("expired"), /Retry/);
+});
+
+
+test("missing parent restoration discovers independent returns without recreating chat", async t => {
+  const references = [{ actionId: crypto.randomUUID(), orderId: "10001" }];
+  const fixture = browser(t,
+    new Response(null, { status: 404 }),
+    Response.json({ id: "c1", returnReferences: references }),
+    session([], 0, undefined, "new"),
+  );
+  await fixture.client.restore();
+  assert.equal(fixture.view.phase, "expired");
+  assert.equal(fixture.view.chat, undefined);
+  assert.deepEqual(fixture.view.returnReferences, references);
+  await fixture.client.send("Do not repeat this task");
+  assert.deepEqual(fixture.paths, ["POST /api/chat/session", "GET /api/chat/returns"]);
+  await fixture.client.reset();
+  assert.equal(fixture.view.phase, "ready");
+  assert.deepEqual(fixture.view.returnReferences, []);
+});
+
+test("return discovery failures can retry and never resubmit a saved message", async t => {
+  const references = [{ actionId: crypto.randomUUID(), orderId: "10001" }];
+  const fixture = browser(t,
+    new Response(null, { status: 404 }), new Response(null, { status: 503 }),
+    new Response(null, { status: 404 }), Response.json({ id: "c1", returnReferences: references }),
+  );
+  fixture.storage.set("shopping:pending:c1", JSON.stringify({ id: "pending", text: "Return my order" }));
+  await fixture.client.restore();
+  assert.equal(fixture.view.phase, "disconnected");
+  await fixture.client.retry();
+  assert.equal(fixture.view.phase, "expired");
+  assert.deepEqual(fixture.view.returnReferences, references);
+  assert.ok(fixture.paths.every(path => path !== "POST /api/chat"));
+});
+
+test("new chat aborts in-flight return discovery and discards late references", async t => {
+  const fetching = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const fixture = browser(t,
+    new Response(null, { status: 404 }),
+    async () => { fetching.resolve(); await release.promise; return Response.json({ id: "c1", returnReferences: [{ actionId: crypto.randomUUID(), orderId: "10001" }] }); },
+    session([], 0, undefined, "new"),
+  );
+  const restoring = fixture.client.restore();
+  await fetching.promise;
+  await fixture.client.reset();
+  release.resolve();
+  await restoring;
+  assert.equal(fixture.view.phase, "ready");
+  assert.deepEqual(fixture.view.returnReferences, []);
+  assert.equal(fixture.view.chat.id, "new");
+});
+
+
+test("return discovery cannot replace a known conversation with another cookie owner's references", async t => {
+  const fixture = browser(t,
+    session(), new Response(null, { status: 404 }),
+    Response.json({ id: "other", returnReferences: [{ actionId: crypto.randomUUID(), orderId: "10001" }] }),
+  );
+  await fixture.client.restore();
+  await fixture.client.send("Find mugs");
+  assert.equal(fixture.view.phase, "expired");
+  assert.deepEqual(fixture.view.returnReferences, []);
+  assert.equal(fixture.paths.at(-1), "GET /api/chat/returns?id=c1");
+});
+
+
+for (const status of [400, 413]) test("submission " + status + " retires its message and discovers returns after a secondary parent 404", async t => {
+  const references = [{ actionId: crypto.randomUUID(), orderId: "10001" }];
+  const fixture = browser(t,
+    session(), new Response(null, { status }), new Response(null, { status: 404 }),
+    Response.json({ id: "c1", returnReferences: references }),
+  );
+  await fixture.client.restore();
+  await fixture.client.send("Rejected message");
+  assert.equal(fixture.view.phase, "expired");
+  assert.deepEqual(fixture.view.returnReferences, references);
+  assert.equal(fixture.view.chat.messages.length, 0);
+  assert.deepEqual(JSON.parse(fixture.storage.get("shopping:pending:c1")), { terminal: status === 400 ? "invalid" : "full" });
+  assert.deepEqual(fixture.paths, ["POST /api/chat/session", "POST /api/chat", getSession, "GET /api/chat/returns?id=c1"]);
+  await fixture.client.send("Never resubmit");
+  assert.equal(fixture.requests.length, 4);
 });

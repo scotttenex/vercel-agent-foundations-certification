@@ -41,6 +41,7 @@ registerHooks({
   },
 });
 
+const { SavedReturnCards } = await import("../components/shopping-return-result.tsx");
 const { AgentChat } = await import("../components/agent-chat.tsx");
 const { ShoppingToolResult } = await import("../components/shopping-tool-result.tsx");
 const receipt = { actionId: crypto.randomUUID(), orderId: "10001", status: "queued", message: "private upstream message" };
@@ -144,4 +145,19 @@ test("in-flight, interrupted, unconfirmed and invalid tool calls use safe return
   const invalid = result({ actionId: "https://example.invalid" });
   assert.match(invalid, /Return request not confirmed/);
   assert.doesNotMatch(invalid, /example.invalid|received for processing/);
+});
+
+
+test("standalone recovery renders checking cards without chat controls or a claimed admission", () => {
+  const html = renderToStaticMarkup(createElement(SavedReturnCards, { references: [{ actionId: receipt.actionId, orderId: receipt.orderId }] }));
+  assert.match(html, /Checking saved return request/);
+  assert.match(html, /Order .*10001/);
+  assert.doesNotMatch(html, /textarea|Return request received for processing|private upstream/);
+});
+
+test("uncertain service errors show sanitized technical guidance without a refund decision", () => {
+  const html = result({ status: "outcome_unknown", failure: "service_error" });
+  assert.match(html, /store service could not confirm/i);
+  assert.match(html, /Check status again/);
+  assert.doesNotMatch(html, /declined|rejected|private upstream/);
 });

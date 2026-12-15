@@ -67,6 +67,7 @@ export function ReturnCard({ initial, referenceOnly = false }: { initial: Return
         {status === "filed" && task.returnId && <p>Return reference <bdi>{task.returnId}</bdi></p>}
         {status === "failed" && <p>{task.failure ? returnFailureMessages[task.failure] : "We couldn’t complete your return. Check the order details or contact store support."}</p>}
         {status === "outcome_unknown" && <p>We couldn’t confirm the outcome. Don’t submit this return again. Check its status here or contact store support.</p>}
+        {status === "outcome_unknown" && task.failure === "service_error" && <p>{returnFailureMessages.service_error}</p>}
         {refund && <p>Refund pre-authorized only · {formatPrice(refund.amount, refund.currency)}</p>}
         {task.notification === "simulated" && <p className="text-muted-foreground">Notification simulated. No real email was sent.</p>}
         {issue === "refresh" && <p>{confirmed
@@ -81,4 +82,10 @@ export function ReturnCard({ initial, referenceOnly = false }: { initial: Return
       )}
     </section>
   );
+}
+
+export function SavedReturnCards({ references }: { references: Pick<ReturnTask, "actionId" | "orderId">[] }) {
+  return references.map(reference => (
+    <ReturnCard key={reference.actionId} referenceOnly initial={{ ...reference, status: "queued", message: "Restoring return status." }} />
+  ));
 }

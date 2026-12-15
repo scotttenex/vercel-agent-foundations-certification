@@ -13,6 +13,7 @@ export const returnFailureMessages = {
   rejected: "The store rejected the return. Check the order's eligibility with support.",
   filing_exhausted: "The store could not file this return after repeated attempts. Contact support.",
   stopped: "Return processing stopped. Contact support about this request.",
+  service_error: "The store service could not confirm this step. Contact support before submitting another return.",
 } as const;
 export type ReturnFailure = keyof typeof returnFailureMessages;
 

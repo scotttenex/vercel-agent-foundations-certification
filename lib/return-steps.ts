@@ -9,7 +9,7 @@ import { updateReturn, type Effect, type ReturnAction, type ReturnRun } from "./
 const orderSchema = z.object({
   id: z.string(),
   status: z.string(),
-  items: z.array(z.object({ productId: z.string().trim().min(1), quantity: z.number().int().positive() })).min(1),
+  items: z.array(z.object({ productId: z.string().min(1).refine(value => value === value.trim()), quantity: z.number().int().positive() })).min(1),
 });
 const authorizationSchema = returnTaskSchema.shape.refund.unwrap().extend({
   id: z.string().trim().min(1), orderId: z.string(), status: z.literal("authorized"),
@@ -17,9 +17,33 @@ const authorizationSchema = returnTaskSchema.shape.refund.unwrap().extend({
 const filingSchema = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
   orderId: z.string(),
+  items: orderSchema.shape.items,
+  reason: z.string().trim(),
   status: z.enum(["pending", "processing", "completed"]),
   decision: z.enum(["approved", "rejected", "needs_info"]).nullish(),
 });
+
+// No business rejection codes have a verified contract yet. Keep this
+// operation-specific allowlist empty instead of inferring decisions from HTTP.
+const businessRejections: Record<Effect, Readonly<Record<string, ReturnFailure>>> = {
+  notifying: {}, authorizing: {}, filing: {},
+};
+
+function quantities(items: NonNullable<ReturnAction["items"]>) {
+  const totals = new Map<string, number>();
+  for (const { productId, quantity } of items) {
+    const total = (totals.get(productId) ?? 0) + quantity;
+    if (!Number.isSafeInteger(total)) throw new Error("Invalid return quantity.");
+    totals.set(productId, total);
+  }
+  return totals;
+}
+
+function sameItems(requested: NonNullable<ReturnAction["items"]>, confirmed: NonNullable<ReturnAction["items"]>) {
+  const expected = quantities(requested);
+  const actual = quantities(confirmed);
+  return expected.size === actual.size && [...expected].every(([id, count]) => actual.get(id) === count);
+}
 
 function terminal(task: ReturnTask) {
   return task.status === "filed" || task.status === "failed" || task.status === "outcome_unknown";
@@ -108,9 +132,14 @@ async function runEffect(run: ReturnRun, effect: Effect, dispatch: (action: Retu
         action.task.status = "filing";
         action.task.message = "The store temporarily rejected the filing. Retrying shortly.";
       };
-    } else if (error instanceof ApiRequestError && error.status >= 400 && error.status < 500 &&
-        typeof error.code === "string" && error.code.trim() && !isTransientCatalogStatus(error.status)) {
-      confirm = action => failed(action, effect === "authorizing" ? "authorization_declined" : "rejected");
+    } else if (error instanceof ApiRequestError) {
+      const failure = error.status >= 400 && error.status < 500 && typeof error.code === "string" &&
+        Object.hasOwn(businessRejections[effect], error.code) ? businessRejections[effect][error.code] : undefined;
+      confirm = failure ? action => failed(action, failure) : action => {
+        uncertain(action);
+        action.task.failure = "service_error";
+        action.task.message = returnFailureMessages.service_error;
+      };
     } else {
       confirm = uncertain;
     }
@@ -121,8 +150,12 @@ async function runEffect(run: ReturnRun, effect: Effect, dispatch: (action: Retu
   // or an unresolved intent and never blindly repeats the service request.
   const save = () => updateReturn(run, action => {
     if (action.intent?.token !== token) return;
-    if (confirm !== uncertain) delete action.intent;
     confirm(action);
+    if (action.task.status !== "outcome_unknown") {
+      delete action.intent;
+      // A late successful dispatcher replaces earlier uncertainty guidance.
+      if (action.task.status !== "failed") delete action.task.failure;
+    }
   });
   const result = await save().catch(save);
   if (retry && !result.intent && result.task.status === "filing") {
@@ -161,7 +194,9 @@ export async function fileReturnStep(run: ReturnRun): Promise<ReturnTask> {
   "use step";
   return runEffect(run, "filing", async ({ task, items }) => {
     const record = filingSchema.parse(await createReturn({ orderId: task.orderId, items: items!, reason: run.reason }));
-    if (record.orderId !== task.orderId) throw new Error("Mismatched return.");
+    if (record.orderId !== task.orderId || record.reason !== run.reason.trim() || !sameItems(items!, record.items)) {
+      throw new Error("Mismatched return confirmation.");
+    }
     return action => {
       action.task.status = "filed";
       action.task.returnId = record.id;

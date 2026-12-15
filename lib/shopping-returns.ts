@@ -106,7 +106,8 @@ async function projectReturn(ref: Reference, action: ReturnAction, confirmedRun?
   }
   return { task: returnTaskSchema.parse({
     ...latest.task,
-    status: status === "missing" || latest.intent ? "outcome_unknown" : "failed",
+    // Cancellation does not abort executing steps, even before their intent write.
+    status: "outcome_unknown",
     message: status === "missing"
       ? "Return tracking is unavailable. Do not submit this request again until its outcome is checked."
       : "Return processing stopped. Check this request's outcome before submitting another.",

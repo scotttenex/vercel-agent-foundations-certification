@@ -180,11 +180,16 @@ export function publicSession(session: ShoppingSession) {
   const assistants = new Set(session.messages.filter(message => message.role === "assistant").map(message => message.id));
   const interruptedAssistantIds = Object.values(session.turns)
     .filter(turn => turn.state === "failed" && assistants.has(turn.assistantId)).map(turn => turn.assistantId);
+  return { id: session.id, revision: session.revision, messages: session.messages, expiresAt: session.expiresAt, lastTurnState: session.lastTurnState,
+    interruptedAssistantIds, returnReferences: publicReturnReferences(session).returnReferences,
+    activeTurn: turn ? { messageId: turn.messageId, assistantId: turn.assistantId, runId: turn.runId, state: turn.state } : undefined };
+}
+
+// Discovery reads saved ownership-bound references without consulting Workflow.
+export function publicReturnReferences(session: ShoppingSession) {
   const references = new Map<string, ReturnReference>();
   for (const turn of Object.values(session.turns)) {
     for (const { actionId, orderId } of turn.returnReferences ?? []) references.set(actionId, { actionId, orderId });
   }
-  return { id: session.id, revision: session.revision, messages: session.messages, expiresAt: session.expiresAt, lastTurnState: session.lastTurnState,
-    interruptedAssistantIds, returnReferences: [...references.values()],
-    activeTurn: turn ? { messageId: turn.messageId, assistantId: turn.assistantId, runId: turn.runId, state: turn.state } : undefined };
+  return { id: session.id, returnReferences: [...references.values()] };
 }

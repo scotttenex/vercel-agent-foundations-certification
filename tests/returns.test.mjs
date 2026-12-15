@@ -19,9 +19,9 @@ registerHooks({
       const f = globalThis.returnsFixture;
       export const start = (...args) => f.start(...args);
       export const getHookByToken = async token => f.hooks.get(token);
-      export const getRun = id => ({runId: id, exists: Promise.resolve(id === f.run?.runId && !f.missingRun),
+      export const getRun = id => { if(f.noWorkflow) throw Error("Unexpected Workflow read"); return ({runId: id, exists: Promise.resolve(id === f.run?.runId && !f.missingRun),
         get createdAt() { return Promise.resolve(new Date(f.createdAt)); },
-        get status() { return (async () => { await f.beforeStatusRead?.(); return f.runStatus; })(); }});
+        get status() { return (async () => { await f.beforeStatusRead?.(); return f.runStatus; })(); }}); };
       export const resumeHook = async (hook, payload) => { f.wakes.push({ hook, payload }); };
     `);
     if (specifier === "workflow" && context.parentURL.startsWith(path("lib/"))) return source(`
@@ -54,7 +54,7 @@ const order = { id: input.orderId, status: "fulfilled", email: "private@example.
   items: items.map(item => ({ ...item, unitPrice: 800 })) };
 const refund = { amount: 2400, currency: "USD" };
 const authorization = { ...refund, id: "auth-private", orderId: input.orderId, status: "authorized", createdAt: new Date().toISOString() };
-const filed = { id: "ret-123", orderId: input.orderId, status: "pending", decision: null };
+const filed = { id: "ret-123", orderId: input.orderId, items, reason: input.reason, status: "pending", decision: null };
 const submit = (args = input) => createShoppingTools(owner).returnOrder.execute(args);
 const child = () => fixture.run.flow(...fixture.run.args);
 const runContext = () => ({ ...fixture.run.args[0], runId: fixture.runId });
@@ -66,7 +66,7 @@ const ledger = () => JSON.parse([...store.values()][0]);
 
 // Model the session script and the one-key byte comparison. The return ledger
 // transitions, projections, API parsing and route handling run the real code.
-function redis(body) {
+async function redis(body) {
   const [command, script, keys, key, previous, next, expires, data] = JSON.parse(body);
   assert.equal(command, "EVAL");
   assert.equal(keys, "1");
@@ -98,7 +98,9 @@ function redis(body) {
     const result = JSON.parse(next);
     assert.equal(Number(expires), result.expiresAt);
     if (previous) assert.equal(result.expiresAt, JSON.parse(previous).expiresAt);
-    fixture.beforeWrite?.(result);
+    if (fixture.beforeWrite) await fixture.beforeWrite(result);
+    current = store.get(key) ?? "";
+    if (current !== previous) return Response.json({ result: current });
     current = next;
     store.set(key, next);
     fixture.afterWrite?.(result);
@@ -110,7 +112,7 @@ beforeEach(t => {
   store.clear();
   Object.assign(fixture, {
     attempt: 1, run: undefined, runId: "child-run", runStatus: "running", beforeStatusRead: undefined, missingRun: false, lostStart: false, hooks: new Map(), starts: [],
-    wakes: [], createdAt: Date.now(), referenceOutage: false, referencesAtStart: undefined,
+    noWorkflow: false, wakes: [], createdAt: Date.now(), referenceOutage: false, referencesAtStart: undefined,
     sessions: new Map([[sessionKey(owner.id), {
       id: owner.id, ownerHash: owner.ownerHash, revision: 1, expiresAt: Date.now() + 86400000,
       activeMessageId: owner.messageId, messages: [{ id: owner.messageId, role: "user", parts: [{ type: "text", text: "Return my order" }] }],
@@ -253,8 +255,8 @@ test("a run disappearing between exists and status gives the same unknown projec
 });
 
 for (const [status, missing, intent, expected] of [
-  ["failed", false, false, "failed"],
-  ["cancelled", false, false, "failed"],
+  ["failed", false, false, "outcome_unknown"],
+  ["cancelled", false, false, "outcome_unknown"],
   ["running", true, false, "outcome_unknown"],
   ["failed", false, true, "outcome_unknown"],
 ]) {
@@ -399,7 +401,7 @@ test("concurrent identical edits each commit once without losing increments", as
 test("stopped or missing child runs cannot remain apparently queued forever", async () => {
   const task = await submit();
   fixture.runStatus = "failed";
-  assert.equal((await (await get(task.actionId)).json()).status, "failed");
+  assert.equal((await (await get(task.actionId)).json()).status, "outcome_unknown");
   fixture.missingRun = true;
   assert.equal((await (await get(task.actionId)).json()).status, "outcome_unknown");
   assert.equal(fixture.hooks.size, 1);
@@ -507,7 +509,7 @@ for (const [stage, response, status = "outcome_unknown"] of [
   ["file", () => new Response(new ReadableStream({ start(controller) { controller.error(new TypeError("private-fixture")); } }), { status: 201 })],
   ["file", () => new Response("not JSON", { status: 201 })],
   ["file", () => ok({ ...filed, orderId: "other" })],
-  ["file", () => reject(422, "INELIGIBLE"), "failed"],
+  ["file", () => reject(422, "INELIGIBLE")],
 ]) {
   test(stage + " " + response.toString() + " stops safely without redispatch", async () => {
     fixture[stage] = response;
@@ -603,3 +605,118 @@ test("GET checks origin, session, ledger owner and action ID and exposes only pu
   fixture.cookie = undefined;
   assert.equal((await get(actionId)).status, 404);
 });
+
+
+test("saved return discovery survives a missing parent and does not access Workflow", async () => {
+  const receipt = await submit();
+  await child();
+  const { GET: discover } = await import("../app/api/chat/returns/route.ts");
+  const read = (query = "", origin = "https://shop.invalid") => discover(new Request("https://shop.invalid/api/chat/returns" + query, { headers: { origin } }));
+  fixture.missingRun = true;
+  const before = structuredClone(session());
+  const starts = fixture.starts.length;
+  fixture.noWorkflow = true;
+  const response = await read("?id=" + owner.id);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { id: owner.id, returnReferences: [{ actionId: receipt.actionId, orderId: input.orderId }] });
+  assert.deepEqual(session(), before);
+  assert.equal((await (await get(receipt.actionId)).json()).status, "filed");
+  assert.equal((await read("?id=" + crypto.randomUUID())).status, 404);
+  assert.equal((await read("", "https://evil.invalid")).status, 403);
+  fixture.cookie = owner.id + "." + "b".repeat(64);
+  assert.equal((await read()).status, 404);
+  fixture.cookie = undefined;
+  assert.equal((await read()).status, 404);
+  fixture.cookie = owner.id + "." + "a".repeat(64);
+  session().expiresAt = Date.now() - 1;
+  assert.equal((await read()).status, 404);
+  assert.equal(fixture.starts.length, starts);
+  assert.deepEqual(fixture.wakes, []);
+});
+
+test("cancellation before intent persistence stays uncertain until the original filing confirms", async () => {
+  const receipt = await submit();
+  const run = runContext();
+  await lookupOrderStep(run);
+  await notifyReturnStep(run);
+  await authorizeRefundStep(run);
+  const paused = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  fixture.beforeWrite = async action => {
+    if (action.intent?.effect === "filing") {
+      fixture.beforeWrite = undefined;
+      paused.resolve();
+      await release.promise;
+    }
+  };
+  const filing = fileReturnStep(run);
+  await paused.promise;
+  fixture.runStatus = "cancelled";
+  try {
+    assert.equal((await (await get(receipt.actionId)).json()).status, "outcome_unknown");
+    assert.equal((await submit()).status, "outcome_unknown");
+    assert.equal(ledger().intent, undefined);
+  } finally { release.resolve(); }
+  assert.equal((await filing).status, "filed");
+  assert.equal((await (await get(receipt.actionId)).json()).status, "filed");
+  assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file"]);
+  assert.equal(fixture.starts.length, 1);
+});
+
+for (const [label, changes] of [
+  ["missing items", { items: undefined }],
+  ["partial items", { items: items.slice(0, 1) }],
+  ["different whitespace product ID", { items: [{ productId: "mug", quantity: 1 }, { productId: " mug", quantity: 1 }, items[1]] }],
+  ["wrong quantity", { items: [{ ...items[0], quantity: 1 }, items[1]] }],
+  ["additional product", { items: [...items, { productId: "extra", quantity: 1 }] }],
+  ["invalid quantity", { items: [{ productId: "mug", quantity: 0 }, items[1]] }],
+  ["overflow total", { items: [{ productId: "mug", quantity: Number.MAX_SAFE_INTEGER }, { productId: "mug", quantity: 1 }, items[1]] }],
+  ["missing reason", { reason: undefined }],
+  ["different reason", { reason: "Not the requested reason" }],
+]) test("contradictory filing confirmation: " + label, async () => {
+  fixture.file = () => ok({ ...filed, ...changes });
+  const receipt = await submit();
+  const final = await child();
+  assert.equal(final.status, "outcome_unknown");
+  assert.equal(final.returnId, undefined);
+  assert.equal(ledger().intent.effect, "filing");
+  assert.deepEqual(await child(), final);
+  assert.deepEqual(await submit(), final);
+  assert.equal((await (await get(receipt.actionId)).json()).status, "outcome_unknown");
+  assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file"]);
+});
+
+test("equivalent reordered and split product quantities confirm the full order", async () => {
+  fixture.file = () => ok({ ...filed, items: [items[1], { productId: "mug", quantity: 1 }, { productId: "mug", quantity: 1 }], reason: "  " + input.reason + "  " });
+  await submit();
+  assert.equal((await child()).status, "filed");
+});
+
+for (const stage of ["authorize", "file"]) for (const status of [401, 403, 422]) {
+  test(stage + " HTTP " + status + " is a service failure, not a business refusal", async () => {
+    fixture[stage] = () => reject(status, "UNVERIFIED_CODE");
+    await submit();
+    const final = await child();
+    assert.equal(final.status, "outcome_unknown");
+    assert.equal(final.failure, "service_error");
+    assert.doesNotMatch(final.message, /declined|rejected|private/);
+    assert.ok(ledger().intent);
+    assert.deepEqual(await child(), final);
+    assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", ...(stage === "file" ? ["file"] : [])]);
+  });
+}
+
+
+for (const code of [null, 7, ["INELIGIBLE"], { toString: 0 }, "__proto__"]) {
+  test("malformed or inherited-looking service code stays a sanitized uncertain failure: " + JSON.stringify(code), async () => {
+    fixture.file = () => reject(422, code);
+    await submit();
+    const final = await child();
+    assert.equal(final.status, "outcome_unknown");
+    assert.equal(final.failure, "service_error");
+    assert.deepEqual(await child(), final);
+    assert.deepEqual(fixture.calls, ["lookup", "notify", "authorize", "file"]);
+    assert.ok(ledger().intent);
+  });
+}
