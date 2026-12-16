@@ -2,6 +2,8 @@
 
 Implementation plan for the Vercel Agent Foundations certification. The [assignment checklist](../ASSIGNMENT.md) records the requirements. Estimates below are rough hands-on engineering estimates for one developer, exclude credentials/provisioning delays, and are not commitments. Re-inspect shared files before implementation because other work is concurrent.
 
+For the remaining Slices 6–8, start with the [comprehensive continuation plan](../2-planning/2026-12-16-certification-completion/PLAN-certification-completion.md). It records the PR #6 baseline, discovery gates, Sandbox calculation and memory contracts, and final submission proof. The original setup and first-slice sections below are historical planning context.
+
 ## Desired result and boundaries
 
 Complete the two existing assistants against `docs/ASSIGNMENT.md:31–77`: real store facts, AI SDK/AI Elements conversations through AI Gateway, durable model and tool execution for both agents, recoverable shopping streams, asynchronous retry-safe returns, protected read-only administration, isolated computation and persistent file memory. Preserve storefront/cart/product pages. Add no dependencies without an explicit request. Do not expose credentials or password values in source, model context, tool output, logs, or documentation.
