@@ -1,0 +1,401 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test from "node:test";
+
+registerHooks({ resolve(specifier, context, next) {
+  if (["./admin-contract", "./admin-analysis-contract", "./shopping-contract"].includes(specifier)) {
+    return { url: new URL(`../lib/${specifier.slice(2)}.ts`, import.meta.url).href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+
+const {
+  AdminAnalysisLimitError, computeAdminAnalysisReport, getAdminAnalysisHelperSource,
+  parseAdminAnalysisReport, prepareAdminAnalysisArtifact, previewAdminAnalysisReport,
+} = await import("../lib/admin-analysis.ts");
+const { ADMIN_ANALYSIS_LIMITS, adminAnalysisArtifactSchema } = await import("../lib/admin-analysis-contract.ts");
+const { analysisRuntimeLimits, runAdminAnalysisManifest } = await import("../lib/admin-analysis-helper.mjs");
+
+const range = { from: "2026-12-01", to: "2026-12-15" };
+const identity = {
+  conversationId: "conversation-fixture", runId: "run-fixture",
+  fetchedAt: "2026-12-16T00:00:00Z",
+};
+const rate = { kind: "return-rate" };
+const stockReport = { kind: "low-stock-top-sellers" };
+const failed = { data: [], meta: null, error: "fixture unavailable" };
+
+function asProduct(id, name) {
+  return { id, name, slug: `slug-${id}`, category: "test" };
+}
+
+function sale(id, name, unitsSold, currency = "USD") {
+  return {
+    productId: id, product: { ...asProduct(id, name), price: 1200 },
+    unitsSold, ordersCount: unitsSold > 0 ? 1 : 0, revenue: unitsSold * 1200, currency,
+  };
+}
+
+function sold(data, actual = range, metadata = {}) {
+  return {
+    data,
+    meta: {
+      ...actual, count: data.length, days: 15, currency: "USD",
+      totals: {
+        unitsSold: data.reduce((sum, row) => sum + row.unitsSold, 0),
+        ordersCount: data.reduce((sum, row) => sum + row.ordersCount, 0),
+        revenue: data.every(row => row.currency === "USD") ? data.reduce((sum, row) => sum + row.revenue, 0) : 0,
+      },
+      ...metadata,
+    },
+  };
+}
+
+function returned(id, products, status = "completed", decision = "approved") {
+  return {
+    id, items: products.map(([productId, quantity]) => ({ productId, quantity })), status, decision,
+    orderId: "irrelevant-order", callback: "https://secret.example/callback", reason: "private customer reason",
+    scheduledFireAt: "2026-12-04T10:00:00Z", refundAmount: null, notes: "private notes",
+    createdAt: "2026-12-03T00:00:00Z", updatedAt: "2026-12-04T10:00:00Z",
+    processedAt: status === "completed" ? "2026-12-04T10:00:00Z" : null,
+    order: { id: "irrelevant-order", total: 5000, status: "delivered", customerEmail: "secret@example.test" },
+  };
+}
+
+function returns(data, actual = range, count = data.length) {
+  return { data, meta: { ...actual, count, sourceSecret: "not a calculation field" } };
+}
+
+function stock(id, quantity, name = id) {
+  return {
+    productId: id, product: asProduct(id, name), stock: quantity,
+    inStock: quantity > 0, lowStock: quantity > 0 && quantity <= 5, updatedAt: "2026-12-15T17:00:00Z",
+  };
+}
+
+function stocked(data, page = 1, limit = 50, total = data.length, metadata = {}) {
+  const totalPages = Math.ceil(total / limit);
+  return { data, meta: { pagination: {
+    page, limit, total, totalPages, hasNextPage: page < totalPages, hasPreviousPage: page > 1, ...metadata,
+  } } };
+}
+
+function artifact(sourceKind, requestedFilters, result, overrides = {}) {
+  return prepareAdminAnalysisArtifact({ ...identity, toolCallId: `tool-${sourceKind}`, ...overrides }, {
+    sourceKind, requestedFilters, result,
+  });
+}
+
+function report(request, ...prepared) {
+  return computeAdminAnalysisReport(request, prepared.map(value => value.artifact));
+}
+
+function rowById(report, productId) {
+  return report.rows.find(row => row.productId === productId);
+}
+
+const bestsellerSales = [
+  sale("mug", "Mug A", 20), sale("shirt", "Shirt B", 10),
+  sale("hat", "Hat C", 5), sale("pin", "Pin D", 0),
+];
+
+test("prepares deterministic, server-bound staged bytes with only allowlisted fields", () => {
+  const historical = returns([returned("r1", [["mug", 2]])]);
+  const filters = { ...range, status: "completed", decision: "approved", analysis: true };
+  const prepared = artifact("returns", filters, historical);
+  assert.deepEqual(prepared, artifact("returns", filters, structuredClone(historical)));
+  assert.deepEqual(JSON.parse(prepared.json), adminAnalysisArtifactSchema.parse(prepared.artifact));
+  assert.equal(prepared.digest.length, 64);
+  assert.match(prepared.artifact.artifactId, /^analysis_[a-f0-9]{64}$/);
+  assert.notEqual(prepared.artifact.artifactId, artifact("returns", filters, historical, { runId: "other-run" }).artifact.artifactId);
+  assert.notEqual(prepared.digest, artifact("returns", filters, returns([returned("r1", [["mug", 3]])])).digest);
+  assert.equal(prepared.artifact.moneyUnit, "cents");
+  assert.equal(prepared.artifact.sourceCurrency, undefined);
+  assert.equal(prepared.artifact.rows[0].refundAmount, null);
+  assert.deepEqual(prepared.artifact.requestedFilters, { ...range, status: "completed", decision: "approved" });
+  assert.deepEqual(prepared.artifact.sourceMetadata, { count: 1, effectiveLimit: 25, timestamp: "createdAt" });
+  for (const unneeded of ["reason", "notes", "callback", "orderId", "scheduledFireAt", "customerEmail", "sourceSecret"]) {
+    assert.equal(prepared.json.includes(`"${unneeded}"`), false);
+  }
+  assert.equal(artifact("returns", range, failed), null);
+  assert.equal(artifact("sales", range, failed), null);
+  assert.equal(artifact("inventory", {}, failed), null);
+  assert.equal(artifact("returns", range, returns([])).artifact.rows.length, 0);
+  const invalid = returned("bad", [["mug", "2"]]);
+  assert.throws(() => artifact("returns", range, returns([invalid])), /Invalid input/);
+});
+
+test("computes the documented period proxy from eligible units and preserves denominator outcomes", () => {
+  const returnsData = [
+    returned("mug-1", [["mug", 1], ["mug", 1], ["pin", 1]]),
+    returned("mug-1", [["pin", 1], ["mug", 1], ["mug", 1]]),
+    returned("shirt-1", [["shirt", 3]]),
+    returned("missing-1", [["missing", 2]]),
+    returned("sticker-1", [["sticker", 3]]),
+    returned("rejected-1", [["mug", 100]], "completed", "rejected"),
+    returned("pending-1", [["shirt", 100]], "pending", null),
+  ];
+  const r = artifact("returns", range, returns(returnsData));
+  const s = artifact("sales", range, sold([...bestsellerSales, sale("sticker", "Sticker", 2)]));
+  const result = report(rate, s, r);
+  assert.equal(result.helperVersion, "return-rate@1");
+  assert.equal(result.measure, "Return units per unit sold in the reporting window");
+  assert.deepEqual(result.selection, { status: "completed", decision: "approved", timestamp: "createdAt" });
+  assert.deepEqual(result.rows.map(row => [row.productId, row.returnedUnits, row.soldUnits, row.percent, row.status]), [
+    ["sticker", 3, 2, 150, "ranked"],
+    ["shirt", 3, 10, 30, "ranked"],
+    ["mug", 2, 20, 10, "ranked"],
+    ["hat", 0, 5, 0, "ranked"],
+    ["missing", 2, null, null, "sales_unavailable"],
+    ["pin", 1, 0, null, "zero_sales"],
+  ]);
+  assert.equal(rowById(result, "missing").productName, null);
+  assert.equal(rowById(result, "mug").productName, "Mug A");
+  assert.equal(result.coverage.state, "partial");
+  assert.ok(result.coverage.reasons.includes("sales_missing_products"));
+});
+
+test("compares actual windows at equivalent offsets and rejects unequal sub-millisecond bounds", () => {
+  const r = artifact("returns", range, returns([returned("r1", [["mug", 2]])]));
+  const same = { from: "2026-11-30T19:00:00-05:00", to: "2026-12-16T00:59:59.999+01:00" };
+  const s = artifact("sales", range, sold(bestsellerSales, same));
+  assert.equal(report(rate, r, s).rows[0].percent, 10);
+  assert.equal(s.artifact.coverage.state, "complete");
+
+  const slightDifference = { ...same, to: "2026-12-16T00:59:59.9991+01:00" };
+  const mismatched = artifact("sales", range, sold(bestsellerSales, slightDifference));
+  const result = report(rate, r, mismatched);
+  assert.equal(result.outcome, "window_mismatch");
+  assert.deepEqual(result.sources.map(source => source.responseWindow), [range, slightDifference]);
+  assert.equal(rowById(result, "mug").returnedUnits, 2);
+  assert.equal(rowById(result, "mug").soldUnits, 20);
+  assert.ok(result.rows.every(row => row.percent === null));
+  assert.ok(result.coverage.reasons.includes("actual_windows_differ"));
+  assert.ok(result.coverage.reasons.includes("requested_window_differs"));
+});
+
+test("uses unrounded ratios and exact product IDs for deterministic ranking", () => {
+  const r = artifact("returns", range, returns([
+    returned("r1", [["a", 1], ["q", 1], ["z", 1], ["0", 2]]),
+  ]));
+  const s = artifact("sales", range, sold([
+    sale("a", "Same name", 10_000), sale("z", "Same name", 9_999),
+    sale("q", "Same name", 9_999), sale("0", "Same name", 19_998),
+  ]));
+  assert.deepEqual(report(rate, r, s).rows.map(({ productId, percent }) => [productId, percent]), [
+    ["0", 0.01], ["q", 0.01], ["z", 0.01], ["a", 0.01],
+  ]);
+});
+
+test("qualifies capped and count-mismatched returns regardless of an explicit limit", () => {
+  const s = artifact("sales", range, sold(bestsellerSales));
+  const defaultLimitRows = Array.from({ length: 25 }, (_, n) => returned(`r-${n}`, [["mug", 1]]));
+  const cases = [
+    [{}, returns(defaultLimitRows), "returns_limit_reached", 125],
+    [{ limit: 2 }, returns(defaultLimitRows.slice(0, 2)), "returns_limit_reached", 10],
+    [{ limit: 50 }, returns(defaultLimitRows.slice(0, 1), range, 30), "returns_count_mismatch", 5],
+  ];
+  for (const [filter, data, reason, percent] of cases) {
+    const r = artifact("returns", { ...range, ...filter }, data);
+    const out = report(rate, r, s);
+    assert.equal(out.coverage.state, "partial");
+    assert.ok(out.coverage.reasons.includes(reason));
+    assert.equal(rowById(out, "mug").percent, percent);
+    assert.equal(rowById(out, "hat").status, "none_observed");
+    assert.equal(rowById(out, "hat").returnedUnits, null);
+  }
+  const excluded = artifact("returns", { ...range, decision: "rejected" }, returns([]));
+  const out = report(rate, excluded, s);
+  assert.equal(out.outcome, "returns_unavailable");
+  assert.ok(out.rows.every(row => row.percent === null));
+});
+
+test("does not rank affected products when return IDs or sales rows conflict", () => {
+  const r = artifact("returns", range, returns([
+    returned("conflict", [["shirt", 20], ["hat", 5]]),
+    returned("conflict", [["shirt", 4]]),
+    returned("clear", [["mug", 2], ["pin", 1]]),
+  ]));
+  const s = artifact("sales", range, sold([...bestsellerSales, sale("mug", "Mug A", 21)]));
+  const out = report(rate, r, s);
+  assert.equal(rowById(out, "shirt").status, "conflicting_returns");
+  assert.equal(rowById(out, "hat").returnedUnits, null);
+  assert.equal(rowById(out, "mug").status, "conflicting_sales");
+  assert.equal(rowById(out, "mug").soldUnits, null);
+  assert.equal(rowById(out, "pin").status, "zero_sales");
+  assert.equal(out.counts.ranked, undefined);
+  assert.ok(out.coverage.reasons.includes("conflicting_sales"));
+  assert.ok(out.coverage.reasons.includes("conflicting_returns"));
+});
+
+test("preserves currencies and backend totals without combining revenue across currencies", () => {
+  const s = artifact("sales", range, sold([sale("mug", "Mug A", 20), sale("shirt", "Shirt B", 10, "EUR")],
+    range, { totals: { unitsSold: 32, ordersCount: 2, revenue: 23999 } }));
+  assert.equal(s.artifact.sourceCurrency, "USD");
+  assert.deepEqual(s.artifact.sourceMetadata.totals, { unitsSold: 32, ordersCount: 2, revenue: 23999 });
+  assert.deepEqual(s.artifact.sourceMetadata.rowTotals, {
+    unitsSold: 30, ordersCount: 2, revenueByCurrency: [{ currency: "EUR", revenue: 12000 }, { currency: "USD", revenue: 24000 }],
+  });
+  assert.ok(s.artifact.coverage.reasons.includes("sales_currency_mismatch"));
+  assert.ok(s.artifact.coverage.reasons.includes("sales_totals_mismatch"));
+  const r = artifact("returns", range, returns([returned("usd-unknown", [["shirt", 3]])]));
+  const out = report(rate, r, s);
+  assert.equal(rowById(out, "shirt").percent, 30);
+  assert.equal(rowById(out, "shirt").salesCurrency, "EUR");
+  assert.ok(out.coverage.reasons.includes("refund_currency_not_supplied"));
+  const invalid = sold([sale("mug", "Mug A", 20)]);
+  delete invalid.data[0].currency;
+  assert.throws(() => artifact("sales", range, invalid), /Invalid input/);
+});
+
+test("ranks top N by sold units before checking current inventory and keeps stock-outs separate", () => {
+  const s = artifact("sales", range, sold(bestsellerSales));
+  const i = artifact("inventory", {}, stocked([
+    stock("mug", 3), stock("shirt", 8), stock("hat", 1), stock("pin", 0),
+  ]));
+  const defaultReport = report(stockReport, s, i);
+  assert.equal(defaultReport.request.topN, 5);
+  assert.equal(defaultReport.helperVersion, "low-stock-top-sellers@1");
+  assert.deepEqual(defaultReport.rows.map(({ productId, rank, soldUnits, stock, status, lowStock }) =>
+    [productId, rank, soldUnits, stock, status, lowStock]), [
+    ["mug", 1, 20, 3, "low_stock", true],
+    ["hat", 3, 5, 1, "low_stock", true],
+    ["pin", 4, 0, 0, "out_of_stock", false],
+    ["shirt", 2, 10, 8, "in_stock", false],
+  ]);
+  assert.equal(rowById(defaultReport, "mug").updatedAt, "2026-12-15T17:00:00Z");
+  assert.equal(defaultReport.sources[1].responseWindow, null);
+  assert.deepEqual(report({ ...stockReport, topN: 2 }, i, s).rows.map(row => row.productId), ["mug", "shirt"]);
+});
+
+test("assembles multiple inventory pages with shared filters and distinct fetched and staged counts", () => {
+  const requestedFilters = { limit: 2, inStock: true, lowStock: false, analysis: true };
+  const page = (rows, page) => ({ requestedFilters: { ...requestedFilters, page }, result: stocked(rows, page, 2, 4) });
+  const pages = [
+    page([stock("mug", 13), stock("shirt", 8)], 1),
+    page([stock("mug", 13), stock("hat", 7)], 2),
+  ];
+  const prepared = prepareAdminAnalysisArtifact({ ...identity, toolCallId: "inv" }, { sourceKind: "inventory", requestedFilters, pages });
+  assert.equal(prepared.artifact.coverage.fetchedCount, 4);
+  assert.equal(prepared.artifact.rows.length, 3);
+  assert.equal(prepared.preview.omittedCount, 1);
+  assert.equal(prepared.artifact.requestedFilters.lowStock, false);
+  assert.equal(prepared.artifact.requestedFilters.analysis, undefined);
+  assert.deepEqual(prepared.artifact.sourceMetadata.pages.map(meta => meta.page), [1, 2]);
+  assert.ok(prepared.artifact.coverage.reasons.includes("inventory_not_atomic"));
+  assert.ok(prepared.artifact.coverage.reasons.includes("inventory_duplicate_products"));
+
+  const s = artifact("sales", range, sold(bestsellerSales));
+  const checked = report(stockReport, s, prepared);
+  const pin = rowById(checked, "pin");
+  assert.equal(pin.status, "outside_inventory_filter");
+  assert.equal(pin.stock, null);
+  assert.equal(pin.inStock, null);
+  assert.ok(checked.coverage.reasons.includes("inventory_filtered"));
+
+  assert.throws(() => prepareAdminAnalysisArtifact({ ...identity, toolCallId: "inv" }, {
+    sourceKind: "inventory", requestedFilters, pages: [pages[0], { ...pages[1], requestedFilters: { ...requestedFilters, page: 2, lowStock: true } }],
+  }), /original filters/);
+});
+
+test("reports conflicting or missing inventory and detects repeated and failed pages", () => {
+  const s = artifact("sales", range, sold(bestsellerSales));
+  const limit = 2;
+  const requestedFilters = { limit };
+  const first = { requestedFilters, result: stocked([stock("mug", 3), stock("shirt", 8)], 1, limit, 4) };
+  const prepare = result => prepareAdminAnalysisArtifact({ ...identity, toolCallId: "inv" }, {
+    sourceKind: "inventory", requestedFilters, pages: [first, { requestedFilters: { limit, page: 2 }, result }],
+  });
+  const repeated = prepare(first.result);
+  assert.ok(repeated.artifact.coverage.reasons.includes("inventory_pagination_inconsistent"));
+  const incomplete = prepare(failed);
+  assert.ok(incomplete.artifact.coverage.reasons.includes("inventory_page_failed"));
+  assert.ok(incomplete.artifact.coverage.reasons.includes("inventory_pages_incomplete"));
+
+  const second = stocked([stock("mug", 0), stock("hat", 1)], 2, limit, 4);
+  const changing = prepare(second);
+  const out = report(stockReport, changing, s);
+  assert.equal(rowById(out, "mug").status, "conflicting_inventory");
+  assert.equal(rowById(out, "mug").stock, null);
+  assert.equal(rowById(out, "pin").status, "inventory_unavailable");
+  assert.equal(rowById(out, "pin").stock, null);
+  assert.ok(out.coverage.reasons.includes("inventory_conflicting_products"));
+});
+
+test("marks an inventory traversal partial at the page cap and rejects over-limit sets", () => {
+  const limit = 1;
+  const requestedFilters = { limit };
+  const pages = Array.from({ length: 50 }, (_, index) => ({
+    requestedFilters: { limit, page: index + 1 },
+    result: stocked([stock(`item-${index}`, 3)], index + 1, limit, 51),
+  }));
+  const prepare = pages => prepareAdminAnalysisArtifact({ ...identity, toolCallId: "inv" }, {
+    sourceKind: "inventory", requestedFilters, pages,
+  });
+  const result = prepare(pages);
+  assert.equal(result.artifact.coverage.state, "partial");
+  assert.ok(result.artifact.coverage.reasons.includes("inventory_page_limit_reached"));
+  assert.equal(result.artifact.sourceMetadata.pages.at(-1).hasNextPage, true);
+  assert.throws(() => prepare([...pages, pages[0]]), { limit: "inventory_pages" });
+  const overLimit = Array.from({ length: 10_001 }, () => stock("oversized-page", 1));
+  assert.throws(() => artifact("inventory", {}, stocked(overLimit)), { limit: "inventory_rows" });
+});
+
+test("enforces UTF-8 byte budgets, whole-row previews, and the twenty displayed row limit", () => {
+  for (const key of ["artifactBytes", "reportBytes", "reportRows"]) {
+    assert.equal(analysisRuntimeLimits[key], ADMIN_ANALYSIS_LIMITS[key]);
+  }
+  const saleData = Array.from({ length: 25 }, (_, n) => sale(`product-${String(n).padStart(2, "0")}`, "🧢".repeat(100), 10));
+  const s = artifact("sales", range, sold(saleData));
+  assert.equal(s.preview.coverage.shownCount, 2);
+  assert.equal(s.preview.omittedCount, 23);
+  assert.ok(Buffer.byteLength(JSON.stringify(s.preview)) <= ADMIN_ANALYSIS_LIMITS.artifactPreviewBytes);
+  assert.equal(s.artifact.rows.length, 25);
+
+  const r = artifact("returns", range, returns([]));
+  const calculated = report(rate, r, s);
+  assert.equal(calculated.totalRowCount, 25);
+  assert.ok(calculated.rows.length < 20);
+  assert.ok(Buffer.byteLength(JSON.stringify(calculated)) <= ADMIN_ANALYSIS_LIMITS.reportBytes);
+  const preview = previewAdminAnalysisReport(calculated);
+  assert.ok(Buffer.byteLength(JSON.stringify(preview)) <= ADMIN_ANALYSIS_LIMITS.reportPreviewBytes);
+  assert.deepEqual(preview.rows, calculated.rows.slice(0, preview.shownRowCount));
+  assert.ok(preview.shownRowCount <= 3);
+  assert.equal(preview.availableRowCount, calculated.rows.length);
+  assert.throws(() => previewAdminAnalysisReport(calculated, 32), AdminAnalysisLimitError);
+
+  const compact = artifact("sales", range, sold(saleData.map(row => sale(row.productId, "🧢", 10))));
+  assert.equal(report(rate, r, compact).rows.length, 20);
+  const oversized = sold([sale("mug", "🧢".repeat(262144), 20)]);
+  assert.throws(() => artifact("sales", range, oversized), { limit: "artifact_bytes" });
+  assert.throws(() => report({ ...stockReport, topN: 21 }, s, r), /Too big/);
+});
+
+test("binds helper results to the selected request, exact digests, and one server run", () => {
+  const r = artifact("returns", range, returns([returned("r1", [["mug", 2]])]));
+  const s = artifact("sales", range, sold(bestsellerSales));
+  const completed = report(rate, r, s);
+  const manifest = {
+    schemaVersion: 1, request: rate,
+    artifacts: [r, s].map(({ artifact, digest }) => ({
+      artifactId: artifact.artifactId, sourceKind: artifact.sourceKind, digest, path: `/inputs/${artifact.artifactId}.json`,
+    })),
+  };
+  assert.deepEqual(parseAdminAnalysisReport(JSON.stringify(completed), manifest), completed);
+  const files = new Map(manifest.artifacts.map(({ path }, index) => [path, Buffer.from([r, s][index].json)]));
+  const remoteFixture = runAdminAnalysisManifest(manifest, path => files.get(path));
+  assert.equal(remoteFixture.rows.find(row => row.productId === "mug").percent, 10);
+  assert.deepEqual(parseAdminAnalysisReport(JSON.stringify(remoteFixture), manifest), completed);
+  files.set(manifest.artifacts[1].path, Buffer.from(s.json + " "));
+  assert.throws(() => runAdminAnalysisManifest(manifest, path => files.get(path)), /digest mismatch/);
+  assert.deepEqual(completed.sources.map(source => source.digest), [r.digest, s.digest]);
+  const altered = structuredClone(completed);
+  altered.sources[1].digest = "f".repeat(64);
+  assert.throws(() => parseAdminAnalysisReport(JSON.stringify(altered), manifest), /does not match/);
+  assert.throws(() => parseAdminAnalysisReport(JSON.stringify({ ...completed, helperVersion: "return-rate@2" }), manifest));
+  assert.throws(() => parseAdminAnalysisReport(" ".repeat(8193), manifest), /byte limit/);
+  assert.throws(() => report(rate, r, artifact("sales", range, sold(bestsellerSales), { runId: "another-run" })), /same conversation and run/);
+  assert.throws(() => report(rate, r, r), /required source kind/);
+  assert.match(getAdminAnalysisHelperSource(), /runAdminAnalysisManifest/);
+  assert.ok(!getAdminAnalysisHelperSource().includes('from "zod"'));
+});

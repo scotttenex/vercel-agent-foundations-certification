@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import { isToolUIPart } from "ai";
 import { ArrowUpRight, ChartColumn, Headset, LockKeyhole, Package, Plus } from "lucide-react";
@@ -65,13 +65,19 @@ function AdminNotice({ phase, retry }: { phase: AdminView["phase"]; retry: Admin
 type ConversationProps = AdminView & {
   chat: NonNullable<AdminView["chat"]>;
   client: Pick<AdminClient, "send" | "retry">;
+  onSessionEnded?: () => void;
 };
 
-export function AdminConversation({ chat, phase, interruptedAssistantIds = [], client }: ConversationProps) {
+export function AdminConversation({ chat, phase, interruptedAssistantIds = [], client, onSessionEnded }: ConversationProps) {
   const [input, setInput] = useState("");
+  const [operationAccess, setOperationAccess] = useState(true);
   const { messages, status } = useChat({ chat });
   const busy = status === "submitted" || status === "streaming";
   const disabled = busy || (phase !== "ready" && phase !== "failed");
+  const onAccessLost = useCallback(() => {
+    setOperationAccess(false);
+    onSessionEnded?.();
+  }, [onSessionEnded]);
 
   function submit(value: string) {
     const text = value.trim();
@@ -107,7 +113,7 @@ export function AdminConversation({ chat, phase, interruptedAssistantIds = [], c
             const active = busy && message.id === messages.at(-1)?.id && !interrupted;
             return (
               <Message key={message.id} from={message.role} className="min-w-0 [&.is-assistant]:max-w-full">
-                <MessageContent className="wrap-anywhere group-[.is-assistant]:w-full">
+                <MessageContent className="min-w-0 max-w-full wrap-anywhere group-[.is-assistant]:w-full">
                   <span className="sr-only">{message.role === "user" ? "You" : "Admin assistant"}</span>
                   {message.parts.map((part, index) => {
                     if (part.type === "text") {
@@ -116,7 +122,12 @@ export function AdminConversation({ chat, phase, interruptedAssistantIds = [], c
                         : <MessageResponse key={index} isAnimating={active} components={adminMarkdownComponents} className="min-w-0 overflow-x-auto">{part.text}</MessageResponse>;
                     }
                     if (message.role === "assistant" && isToolUIPart(part)) {
-                      return <AdminToolResult key={part.toolCallId} part={part} active={active} />;
+                      return <AdminToolResult key={part.toolCallId} part={part} active={active} scope={{
+                        conversationId: chat.id, assistantId: message.id, toolCallId: part.toolCallId,
+                        access: operationAccess && phase !== "expired" && phase !== "unauthorized",
+                        reconnecting: phase === "reconnecting" && message.id === messages.at(-1)?.id,
+                        onAccessLost,
+                      }} />;
                     }
                     return null;
                   })}
@@ -169,6 +180,7 @@ export function AdminConversation({ chat, phase, interruptedAssistantIds = [], c
 export function AdminAgentChat() {
   const [view, setView] = useState<AdminView>({ phase: "restoring" });
   const [client] = useState(() => createAdminClient(setView));
+  const signIn = useCallback(() => window.location.replace("/admin/login"), []);
 
   useEffect(() => {
     // Skip Strict Mode’s discarded mount before creating a session.
@@ -181,14 +193,14 @@ export function AdminAgentChat() {
   }, [client]);
 
   useEffect(() => {
-    if (view.phase === "unauthorized") window.location.replace("/admin/login");
-  }, [view.phase]);
+    if (view.phase === "unauthorized") signIn();
+  }, [view.phase, signIn]);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b px-3 py-1 sm:px-5">
         <span className="flex items-center gap-1.5 text-sm text-muted-foreground">
-          <LockKeyhole className="size-4" aria-hidden="true" /> Read-only
+          <LockKeyhole className="size-4" aria-hidden="true" /> Store data read-only
         </span>
         <Button
           type="button"
@@ -201,7 +213,7 @@ export function AdminAgentChat() {
         </Button>
       </div>
       {view.chat && view.phase !== "unauthorized" && view.phase !== "expired" ? (
-        <AdminConversation key={view.chat.id} {...view} chat={view.chat} client={client} />
+        <AdminConversation key={view.chat.id} {...view} chat={view.chat} client={client} onSessionEnded={signIn} />
       ) : (
         <div className="overflow-y-auto p-4">
           <AdminNotice phase={view.phase} retry={client.retry} />

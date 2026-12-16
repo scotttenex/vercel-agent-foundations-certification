@@ -1,0 +1,459 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { registerHooks } from "node:module";
+import test, { beforeEach } from "node:test";
+
+const lib = new URL("../lib/", import.meta.url).href;
+const authModule = "export async function readAdminIdentity(id){if(globalThis.revokedSandboxLogins.has(id)) throw new Error('sign-in');}";
+const oidcModule = "export function getContext(){return {}} export async function getVercelOidcToken(){throw new Error('offline fixture');}";
+const hook = registerHooks({ resolve(specifier, context, next) {
+  if (!context.parentURL?.startsWith(lib)) return next(specifier, context);
+  if (specifier === "./admin-auth") return { url: `data:text/javascript,${authModule}`, shortCircuit: true };
+  if (specifier === "@vercel/oidc") return { url: `data:text/javascript,${oidcModule}`, shortCircuit: true };
+  if (specifier.startsWith("./") && !/\.[a-z]+$/.test(specifier)) return next(`${specifier}.ts`, context);
+  return next(specifier, context);
+} });
+const { loadAdminMemory, saveAdminMemory, executeAdminBash, getAdminOperation, listAdminOperationReceipts } =
+  await import("../lib/admin-sandbox.ts");
+const { workspaceNamespace } = await import("../lib/admin-workspace-store.ts");
+hook.deregister();
+
+const records = new Map();
+const providerCounts = {};
+let provider;
+let fail;
+let hideNewest;
+let loseGrant;
+let refundGrantReadback;
+let pauseNamed;
+let pausePinned;
+let onMutation;
+let onRead;
+let failAfterCommand;
+const now = () => Date.now();
+const identity = (authId = randomUUID()) => ({
+  id: randomUUID(), authId, ownerHash: (authId[0] ?? "a").repeat(64), assistantId: randomUUID(),
+  messageId: randomUUID(), runId: randomUUID(),
+});
+const preference = (key, text) => ({ kind: "preference", key, text });
+const ns = () => workspaceNamespace(process.env.VERCEL_PROJECT_ID);
+const workspace = () => JSON.parse(records.get(ns().key));
+const current = () => provider.sessions.at(-1);
+
+beforeEach(() => {
+  records.clear();
+  for (const key of Object.keys(providerCounts)) delete providerCounts[key];
+  provider = undefined;
+  fail = {};
+  hideNewest = false;
+  loseGrant = false;
+  refundGrantReadback = false;
+  pauseNamed = undefined;
+  pausePinned = undefined;
+  onMutation = undefined;
+  onRead = undefined;
+  failAfterCommand = false;
+  // Both the implementation and the installed SDK use their public fetch hook.
+  globalThis.revokedSandboxLogins = new Set();
+  process.env.KV_REST_API_URL = "https://redis.invalid";
+  process.env.KV_REST_API_TOKEN = "redis-offline";
+  process.env.VERCEL_TOKEN = "provider-offline";
+  process.env.VERCEL_PROJECT_ID = "prj_offline";
+  process.env.VERCEL_TEAM_ID = "team_offline";
+  process.env.VERCEL_ENV = "development";
+  process.env.SHOPPING_REDIS_NAMESPACE = randomUUID();
+});
+
+function begin(parent) {
+  const previous = provider.snapshots.find(snapshot => snapshot.id === parent);
+  provider.file = previous?.file ?? null;
+  const session = {
+    id: `session-${provider.sessions.length + 1}`, status: "running", sourceSnapshotId: parent, region: "iad1",
+    memory: 2048, vcpus: 1, timeout: 300000, cwd: "/vercel/sandbox", requestedAt: now(), createdAt: now(),
+    startedAt: now(), updatedAt: now(), networkPolicy: { mode: "deny-all" },
+  };
+  provider.sessions.push(session);
+  return session;
+}
+
+function end() {
+  const session = current();
+  session.status = "stopped";
+  const snapshot = {
+    id: `snap-${session.id}`, sourceSessionId: session.id, region: "iad1", status: "created",
+    sizeBytes: 10, createdAt: now(), updatedAt: now(), file: provider.file,
+  };
+  provider.snapshots.push(snapshot);
+  if (provider.snapshots.length > 2) provider.snapshots.shift();
+  return snapshot;
+}
+
+function box() {
+  return {
+    name: provider.name, persistent: true, networkPolicy: { mode: "deny-all" }, timeout: 300000,
+    tags: provider.tags, createdAt: now(), updatedAt: now(), currentSessionId: current().id, status: current().status,
+    currentSnapshotId: provider.snapshots.at(-1)?.id, snapshotExpiration: 0, keepLastSnapshots: { count: 2, expiration: 0 },
+  };
+}
+
+function receiptBook() {
+  return [...records.values()].map(value => JSON.parse(value)).filter(value => Array.isArray(value.receipts)).flatMap(book => book.receipts);
+}
+
+function answer(effect, result) {
+  providerCounts[effect] = (providerCounts[effect] ?? 0) + 1;
+  if (fail[effect] === providerCounts[effect]) throw new Error("Accepted upstream, response lost");
+  return Response.json(result);
+}
+
+function items(name, rows) {
+  return Response.json({ [name]: rows, pagination: { count: rows.length, next: null } });
+}
+
+function commandState(session, body, id, exitCode) {
+  return { sessionId: session.id, id, exitCode, name: body.command, args: body.args, cwd: body.cwd, startedAt: now() };
+}
+
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input);
+  if (url.hostname === "redis.invalid") {
+    const [command, script, count, key, bookKey, previous, previousBook, next, nextBook] = JSON.parse(init.body);
+    assert.equal(command, "EVAL");
+    if (count === "1") {
+      if (refundGrantReadback && key === ns().key) {
+        refundGrantReadback = false;
+        throw new Error("Coordination temporarily offline");
+      }
+      await onRead?.(key);
+      return Response.json({ result: records.get(key) ?? "" });
+    }
+    assert.match(script, /redis.call\('SET', KEYS\[1\], ARGV\[3\]\)/);
+    if ((records.get(key) ?? "") !== previous || (records.get(bookKey) ?? "") !== previousBook) return Response.json({ result: 0 });
+    const effectsBefore = previous && JSON.parse(previous)?.active?.effects;
+    const effectsAfter = next && JSON.parse(next)?.active?.effects;
+    records.set(key, next);
+    if (nextBook) records.set(bookKey, nextBook);
+    onMutation?.(JSON.parse(next));
+    if (loseGrant && effectsAfter && Object.keys(effectsAfter).length > Object.keys(effectsBefore || {}).length) {
+      loseGrant = false;
+      refundGrantReadback = true;
+      throw new Error("Redis applied CAS but lost its reply");
+    }
+    return Response.json({ result: 1 });
+  }
+  assert.equal(url.hostname, "api.vercel.com");
+  const path = url.pathname;
+  if (path === "/v3/sandboxes") {
+    providerCounts.createWire = (providerCounts.createWire ?? 0) + 1;
+    const body = JSON.parse(init.body);
+    assert.equal(body.persistent, true);
+    assert.deepEqual(body.networkPolicy, { mode: "deny-all" });
+    assert.equal(body.env, undefined);
+    assert.deepEqual(body.ports, []);
+    if (pauseNamed) await pauseNamed();
+    assert.equal(provider, undefined, "A second create must not be sent");
+    provider = { name: body.name, tags: body.tags, sessions: [], snapshots: [], commands: new Map() };
+    begin();
+    return answer("create", { sandbox: box(), session: current(), routes: [] });
+  }
+  if (path === "/v2/sandboxes/sessions") return items("sessions", hideNewest ? provider.sessions.slice(0, -1) : provider.sessions);
+  if (path === "/v2/sandboxes/snapshots") return items("snapshots", provider.snapshots);
+  if (path.startsWith("/v2/sandboxes/snapshots/")) {
+    return Response.json({ snapshot: provider.snapshots.find(snapshot => snapshot.id === path.split("/").at(-1)) });
+  }
+  if (path === `/v2/sandboxes/${ns().name}`) {
+    if (!provider) return Response.json({ error: { message: "missing" } }, { status: 404 });
+    if (url.searchParams.get("resume") === "true") {
+      assert.equal(current().status, "stopped");
+      begin(provider.snapshots.at(-1).id);
+      return answer("resume", { sandbox: box(), session: current(), routes: [], resumed: true });
+    }
+    return Response.json({ sandbox: box(), session: current(), routes: [] });
+  }
+  const [, sessionId, action, cmdId, sub] = /^\/v2\/sandboxes\/sessions\/([^/]+)\/([^/]+)(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(path) ?? [];
+  assert.ok(sessionId, path);
+  if (action === "cmd" && init.method === "POST" && pausePinned) await pausePinned();
+  assert.equal(sessionId, current().id, "A provider effect must be pinned to the current bound session here");
+  if (action === "stop") {
+    providerCounts.stopWire = (providerCounts.stopWire ?? 0) + 1;
+    assert.equal(current().status, "running");
+    const snapshot = end();
+    return answer("stop", { sandbox: box(), session: current(), snapshot });
+  }
+  if (action === "cmd" && init.method === "POST") {
+    const body = JSON.parse(init.body);
+    assert.equal(current().status, "running");
+    if (!body.wait) {
+      const command = commandState(current(), body, "detached", 0);
+      provider.commands.set(command.id, command);
+      return answer("launch", { command: { ...command, exitCode: null } });
+    }
+    let stdout = "";
+    const script = body.args[3];
+    if (failAfterCommand && script.includes("printf 'present:") && workspace().active?.effects["command-cleanup"]) {
+      failAfterCommand = false;
+      throw new Error("Transient protected read failure");
+    }
+    if (script.includes("printf 'present:'")) stdout = provider.file === null ? "absent" : `present:${provider.file}`;
+    if (script.includes('temp=$(mktemp')) {
+      provider.file = body.args.at(-1);
+      providerCounts.write = (providerCounts.write ?? 0) + 1;
+    }
+    const command = commandState(current(), body, "trusted", 0);
+    return new Response([
+      JSON.stringify({ command: { ...command, exitCode: null } }), JSON.stringify({ stream: "stdout", data: stdout }),
+      JSON.stringify({ command }), "",
+    ].join("\n"), { headers: { "content-type": "application/x-ndjson" } });
+  }
+  if (sub === "logs") return new Response('{"stream":"stdout","data":"42\\n"}\n', { headers: { "content-type": "application/x-ndjson" } });
+  return Response.json({ command: provider.commands.get(cmdId) });
+};
+
+test("accepted create with a lost response and a timed-out initial VM is adopted only once through its exact tagged lineage", async () => {
+  const first = identity();
+  fail.create = 1;
+  assert.equal((await loadAdminMemory(first)).status, "unavailable");
+  assert.equal(workspace().initialized, false);
+  assert.equal(providerCounts.create, 1);
+  globalThis.revokedSandboxLogins.add(first.authId);
+  end();
+  const fresh = identity();
+  assert.equal((await loadAdminMemory(fresh)).status, "empty");
+  assert.equal(workspace().initialized, true);
+  assert.equal(providerCounts.create, 1);
+  assert.equal((await saveAdminMemory(fresh, "save", preference("Time", "ISO weeks"))).revision, 1);
+});
+
+test("lost resume does not retry across Workflow deliveries and fresh authorized recovery recalls the timed-out successor", async () => {
+  const first = identity();
+  assert.equal((await saveAdminMemory(first, "save", preference("Time", "ISO weeks"))).status, "saved");
+  const next = identity(first.authId);
+  fail.resume = providerCounts.resume + 1;
+  assert.equal((await loadAdminMemory(next)).status, "unavailable");
+  const sent = providerCounts.resume;
+  hideNewest = true;
+  assert.equal((await loadAdminMemory(next)).status, "unavailable");
+  assert.equal(providerCounts.resume, sent);
+  hideNewest = false;
+  // Earlier intent records omitted this denormalized ID. The application must
+  // verify the same predecessor through the retained parent snapshot.
+  const older = workspace();
+  delete older.active.checkpoint.intent.previousSessionId;
+  records.set(ns().key, JSON.stringify(older));
+  globalThis.revokedSandboxLogins.add(first.authId);
+  end();
+  const recalled = await loadAdminMemory(identity());
+  assert.equal(recalled.status, "loaded");
+  assert.match(recalled.context, /ISO weeks/);
+  assert.equal(recalled.revision, 1);
+  assert.equal(providerCounts.resume, sent + 2, "recovery verification and later preload each have their own intent");
+  await assert.rejects(loadAdminMemory(next), /sign-in/);
+});
+
+test("a lost verification stop commits the exact successor and the same durable save receipt", async () => {
+  const owner = identity();
+  await loadAdminMemory(owner);
+  fail.stop = providerCounts.stop + 2;
+  const result = await saveAdminMemory(owner, "save", preference("Time", "ISO weeks"));
+  assert.equal(result.status, "saved");
+  const expected = providerCounts.stop;
+  assert.deepEqual(await saveAdminMemory(owner, "save", preference("Time", "ISO weeks")), result);
+  assert.equal(providerCounts.stop, expected);
+  assert.equal(providerCounts.stopWire, expected);
+  assert.equal(providerCounts.write, 1);
+  const receipt = receiptBook().find(row => row.toolCallId === "save");
+  assert.notEqual(receipt.evidence.writeSessionId, receipt.evidence.sessionId);
+  assert.equal(receipt.evidence.writeSnapshotId, receipt.evidence.parentSnapshotId);
+  assert.equal(receipt.evidence.snapshotId, box().currentSnapshotId);
+  assert.deepEqual((await listAdminOperationReceipts(owner, owner.assistantId))[0].output, result);
+});
+
+test("a consumed dispatch grant that cannot be read back never sends or becomes retryable", async () => {
+  const first = identity();
+  loseGrant = true;
+  assert.equal((await loadAdminMemory(first)).status, "unavailable");
+  assert.equal(providerCounts.create, undefined);
+  assert.ok(workspace().active.effects["bootstrap-create"]);
+  assert.equal((await loadAdminMemory(first)).status, "unavailable");
+  assert.equal(providerCounts.create, undefined);
+  assert.equal(workspace().initialized, false);
+});
+
+test("detached launch loss is never replayed and status reads do not touch the provider", async () => {
+  const owner = identity();
+  await loadAdminMemory(owner);
+  fail.launch = 1;
+  const input = { mode: "script", description: "Isolated calculation", artifactIds: [], script: "echo 42" };
+  const first = await executeAdminBash(owner, "bash", input);
+  assert.equal(first.status, "uncertain");
+  const before = { ...providerCounts };
+  assert.equal((await getAdminOperation(owner, owner.assistantId, "bash")).status, "uncertain");
+  assert.deepEqual(providerCounts, before);
+  assert.equal((await executeAdminBash(owner, "bash", input)).status, "uncertain");
+  assert.equal(providerCounts.launch, 1);
+});
+
+test("parallel saves preserve two revisions and a missing known workspace is never replaced", async () => {
+  const results = await Promise.all([
+    saveAdminMemory(identity(), "save", preference("One", "first value")),
+    saveAdminMemory(identity(), "save", preference("Two", "second value")),
+  ]);
+  assert.deepEqual(results.map(result => result.revision).sort(), [1, 2]);
+  const remembered = await loadAdminMemory(identity());
+  assert.match(remembered.context, /first value/);
+  assert.match(remembered.context, /second value/);
+  assert.equal(providerCounts.create, 1);
+  provider = undefined;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.create, 1);
+  assert.equal(workspace().initialized, true);
+});
+
+function pausedAtWire(setPause) {
+  let signalReached;
+  let release;
+  const reached = new Promise(resolve => { signalReached = resolve; });
+  const released = new Promise(resolve => { release = resolve; });
+  setPause(async () => {
+    setPause(undefined);
+    signalReached();
+    await released;
+  });
+  return { reached, release };
+}
+
+function expireClaim() {
+  const stale = workspace();
+  stale.active.usableUntil = Date.now() - 1;
+  records.set(ns().key, JSON.stringify(stale));
+}
+
+test("a delayed create with consumed permission cannot be taken over after claim expiry", async () => {
+  const gate = pausedAtWire(value => { pauseNamed = value; });
+  const first = loadAdminMemory(identity());
+  await gate.reached;
+  expireClaim();
+  try {
+    assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+    assert.equal(providerCounts.createWire, 1);
+  } finally {
+    gate.release();
+  }
+  assert.equal((await first).status, "empty");
+  assert.equal(providerCounts.createWire, 1);
+});
+
+test("an expired worker in a pinned operation cannot affect the recovery session after provider timeout", async () => {
+  const original = identity();
+  await saveAdminMemory(original, "first-save", preference("Preference", "use month end"));
+  const gate = pausedAtWire(value => { pausePinned = value; });
+  const slow = loadAdminMemory(identity(original.authId));
+  await gate.reached;
+  assert.equal(workspace().active.checkpoint.stopEffect, undefined);
+  const stopped = current().id;
+  expireClaim();
+  end();
+  globalThis.revokedSandboxLogins.add(original.authId);
+  try {
+    const fresh = await loadAdminMemory(identity());
+    assert.equal(fresh.status, "loaded");
+    assert.match(fresh.context, /use month end/);
+    assert.notEqual(current().id, stopped);
+    assert.equal(current().status, "stopped");
+  } finally {
+    gate.release();
+  }
+  await assert.rejects(slow, /sign-in/);
+  assert.equal(workspace().committed.memory.revision, 1);
+});
+
+test("a missing committed memory file quarantines the lineage and repeated requests cannot evict its earlier checkpoints", async () => {
+  const owner = identity();
+  const result = await saveAdminMemory(owner, "record", preference("Week", "Use ISO weeks"));
+  assert.equal(result.status, "saved", result.message);
+  provider.snapshots.at(-1).file = null;
+  const load = await loadAdminMemory(identity());
+  assert.equal(load.status, "unavailable");
+  assert.match(load.notice, /differs from the committed/);
+  const before = { ...providerCounts };
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal((await saveAdminMemory(identity(), "new", preference("Week", "another value"))).status, "uncertain");
+  assert.deepEqual(providerCounts, before);
+  assert.equal(workspace().committed.memory.revision, 1);
+  assert.match(workspace().active.blocked, /differs from the committed/);
+});
+
+test("a named memory-refresh receipt sees the committed revision without replaying the original preload", async () => {
+  const owner = identity();
+  assert.equal((await loadAdminMemory(owner)).status, "empty");
+  const toolCallId = "c".repeat(256);
+  assert.equal((await saveAdminMemory(owner, toolCallId, preference("Week", "Use calendar weeks"))).status, "saved");
+  assert.equal((await loadAdminMemory(owner)).status, "empty");
+  const loaded = await loadAdminMemory(owner, `$memory-refresh:${toolCallId}`);
+  assert.equal(loaded.status, "loaded");
+  assert.match(loaded.context, /Use calendar weeks/);
+  const priorResumes = providerCounts.resume;
+  assert.deepEqual(await loadAdminMemory(owner, `$memory-refresh:${toolCallId}`), loaded);
+  assert.equal(providerCounts.resume, priorResumes);
+});
+
+
+test("revocation before verification dispatch preserves the exact pending write checkpoint",async()=>{
+  const owner=identity();
+  onMutation=record=>{
+    const active=record.active;
+    if(active?.checkpoint.phase==="verify" && active.checkpoint.intent && !active.effects[active.checkpoint.intent.effect]){
+      onMutation=undefined;
+      globalThis.revokedSandboxLogins.add(owner.authId);
+    }
+  };
+  await assert.rejects(saveAdminMemory(owner,"save",preference("Reporting","Use ISO weeks")),/sign-in/);
+  assert.equal(providerCounts.write,1);
+  assert.equal(workspace().committed.memory.revision,0);
+  const recovered=await loadAdminMemory(identity());
+  assert.equal(recovered.status,"loaded",recovered.notice);
+  assert.equal(recovered.revision,1);
+  assert.match(recovered.context,/Use ISO weeks/);
+  assert.equal(providerCounts.write,1);
+});
+
+test("a transient post-command memory read preserves the known exit and output through recovery",async()=>{
+  const owner=identity();
+  await loadAdminMemory(owner);
+  failAfterCommand=true;
+  const result=await executeAdminBash(owner,"command",{mode:"script",description:"Known calculation",artifactIds:[],script:"printf 42"});
+  assert.equal(result.status,"uncertain");
+  assert.equal(workspace().active.outcome.detail.exitCode,0);
+  await loadAdminMemory(identity());
+  const recovered=await getAdminOperation(owner,owner.assistantId,"command");
+  assert.equal(recovered.status,"completed");
+  assert.equal(recovered.exitCode,0);
+  assert.equal(recovered.stdout.trim(),"42");
+  assert.equal(providerCounts.launch,1);
+});
+
+
+test("a waiting duplicate reauthorizes after a racing terminal receipt and logout",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:Date.now()});
+  const owner=identity();
+  const gate=pausedAtWire(value=>{pauseNamed=value;});
+  const input={mode:"script",description:"Private calculation",artifactIds:[],script:"printf 42"};
+  const first=executeAdminBash(owner,"command",input);
+  await gate.reached;
+  let reads=0;
+  onRead=async key=>{
+    if(!key.includes(":turn:"))return;
+    reads++;
+    if(reads===1)t.mock.timers.tick(60001);
+    if(reads===2){
+      onRead=undefined;
+      gate.release();
+      assert.equal((await first).status,"completed");
+      globalThis.revokedSandboxLogins.add(owner.authId);
+    }
+  };
+  try{await assert.rejects(executeAdminBash(owner,"command",input),/sign-in/);}
+  finally{onRead=undefined;gate.release();}
+  assert.equal(reads,2);
+  assert.equal(providerCounts.launch,1);
+});

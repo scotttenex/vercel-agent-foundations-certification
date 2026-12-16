@@ -3,6 +3,10 @@ import { withWorkflow } from "workflow/next";
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   serverExternalPackages: ["@vercel/oidc"],
+  outputFileTracingIncludes: {
+    "/api/admin/**": ["./lib/admin-analysis-helper.mjs"],
+    "/.well-known/workflow/**": ["./lib/admin-analysis-helper.mjs"],
+  },
   images: {
     remotePatterns: [
       {

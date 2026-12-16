@@ -22,7 +22,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier === "workflow" && context.parentURL === lib + "admin-tools.ts") {
     return stub("export const { FatalError, RetryableError } = globalThis.adminReads; export const getStepMetadata = () => globalThis.adminReads");
   }
-  if (specifier.startsWith(".") && context.parentURL?.startsWith(lib)) {
+  if (specifier.startsWith(".") && !specifier.endsWith(".mjs") && context.parentURL?.startsWith(lib)) {
     return { url: new URL(`${specifier}.ts`, context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -223,9 +223,10 @@ const details = { productId: "p1" };
 const reads = [...Object.keys(cases), "searchProducts", "getAllCategories", "getProductDetails"];
 const inputs = { searchProducts: search, getProductDetails: details };
 
-test("admin tools expose exactly the seven read operations and authorize every catalog request", async () => {
-  assert.deepEqual(Object.keys(tools).sort(), [...reads].sort());
-  assert.deepEqual([...adminToolNames].sort(), [...reads].sort());
+test("admin tools preserve the seven store reads alongside isolated analysis and memory tools", async () => {
+  const names=[...reads,"bash","saveMemory","getAnalysisResult"].sort();
+  assert.deepEqual(Object.keys(tools).sort(), names);
+  assert.deepEqual([...adminToolNames].sort(), names);
   respond = path => success(catalog[path]);
   assert.deepEqual((await execute("getAllCategories")).categories, catalog["/api/categories"].data);
   const page = await execute("searchProducts", search);
@@ -352,7 +353,7 @@ test("admin history retains all seven completed reads for SDK validation and rej
 });
 
 test("history accepts only user text and allowlisted assistant parts", () => {
-  for (const type of ["tool-returnOrder", "tool-bash", "tool-updateStock", "dynamic-tool", "file", "data-unknown", "tool-__proto__"]) {
+  for (const type of ["tool-returnOrder", "tool-updateStock", "dynamic-tool", "file", "data-unknown", "tool-__proto__"]) {
     assert.equal(adminHistorySchema.safeParse(conversation([{ type, toolName: "getInventoryStock" }])).success, false);
   }
   for (const type of ["reasoning", "step-start", ...reads.map(name => `tool-${name}`)]) {

@@ -12,6 +12,8 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
 const {
   AdminSessionError, adminSessionKey, adminSessionScript, createAdminConversation, readAdminSession, publicAdminSession,
   reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake, releaseAdminWake,
+  readAdminConversationMemory, checkpointAdminConversationMemory, updateAdminConversationMemory,
+  ADMIN_ANALYSIS_MESSAGE_BYTES,
 } = await import(moduleURL);
 hooks.deregister();
 
@@ -149,6 +151,41 @@ test("oversized responses release the turn with a bounded interrupted assistant 
   assert.equal((await readAdminSession(session)).revision, 6);
 });
 
+test("admission reserves a complete analysis reply within the history limit", async () => {
+  const session = await createAdminConversation(owner);
+  const limit = 128 * 1024 - ADMIN_ANALYSIS_MESSAGE_BYTES - 1;
+  const exactly = user("maximum", "a".repeat(limit - Buffer.byteLength(JSON.stringify([user("maximum", "")]))));
+  await assert.rejects(reserveAdminTurn(session, 0, user("maximum", exactly.parts[0].text + "a")), status(413));
+  const pending = await reserveAdminTurn(session, 0, exactly);
+  assert.deepEqual(pending.pendingAdmissionHistory, [exactly]);
+  assert.ok(!Object.hasOwn(publicAdminSession(pending), "pendingAdmissionHistory"));
+
+  // Leave room for the follow-up when an analysis turn reaches its own limit.
+  const smaller = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(smaller, 0, user("analysis", "a".repeat(70 * 1024))));
+  const emptyReplyBytes = Buffer.byteLength(JSON.stringify(answer(turn.assistantId, "")));
+  const maximumReply = answer(turn.assistantId, "a".repeat(ADMIN_ANALYSIS_MESSAGE_BYTES - emptyReplyBytes));
+  assert.equal(Buffer.byteLength(JSON.stringify(maximumReply)), ADMIN_ANALYSIS_MESSAGE_BYTES);
+  await finishAdminTurn(turn, maximumReply, "completed");
+  assert.equal((await reserveAdminTurn(smaller, 2, user("follow"))).messages.length, 3);
+});
+
+test("memory initialization is private and first-write-wins, with monotonic correction refreshes", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  assert.equal(await readAdminConversationMemory(turn), undefined);
+  const empty = { status: "empty", context: "" };
+  const unavailable = { status: "unavailable", context: "", notice: "Memory could not be loaded." };
+  const writes = await Promise.all([checkpointAdminConversationMemory(turn, empty), checkpointAdminConversationMemory(turn, unavailable)]);
+  assert.deepEqual(writes[0], writes[1]);
+  const correction = { status: "loaded", context: "Calendar weeks", revision: 2 };
+  assert.deepEqual(await updateAdminConversationMemory(turn, correction), correction);
+  assert.deepEqual(await updateAdminConversationMemory(turn, { ...correction, revision: 1, context: "Old preference" }), correction);
+  assert.deepEqual(await checkpointAdminConversationMemory(turn, unavailable), correction);
+  await assert.rejects(readAdminConversationMemory({ ...turn, assistantId: "other" }), status(409));
+  assert.ok(!JSON.stringify(publicAdminSession(await readAdminSession(turn))).includes("Calendar weeks"));
+  assert.equal((await readAdminSession(turn)).revision, 1);
+});
 
 test("wake release requires the exact claim identity and cannot clear a later owner", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
@@ -168,4 +205,15 @@ test("wake release requires the exact claim identity and cannot clear a later ow
   assert.equal(await claimAdminWake(turn, turn.runId), false);
   await releaseAdminWake(turn, turn.runId, second);
   assert.equal(typeof await claimAdminWake(turn, turn.runId), "string");
+});
+
+
+test("a verified saved revision invalidates stale private context when reload is unavailable",async()=>{
+  const session=await createAdminConversation(owner);
+  const turn=context(await reserveAdminTurn(session,0,user()));
+  await attachAdminRun(turn,turn.runId);
+  await checkpointAdminConversationMemory(turn,{status:"loaded",context:"old preference",revision:1});
+  const unavailable={status:"unavailable",context:"",revision:2,notice:"Updated context unavailable."};
+  assert.deepEqual(await updateAdminConversationMemory(turn,unavailable),unavailable);
+  assert.deepEqual(await updateAdminConversationMemory(turn,{status:"loaded",context:"old preference",revision:1}),unavailable);
 });

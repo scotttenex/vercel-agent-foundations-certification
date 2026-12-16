@@ -59,7 +59,7 @@ function conversation(phase, messages = [], client = {}, options = {}) {
 
 test("admin shell starts read-only and offers a new conversation", () => {
   const html = render(AdminAgentChat);
-  assert.match(html, /Read-only/);
+  assert.match(html, /Store data read-only/);
   assert.match(html, /New conversation/);
   assert.match(html, /Restoring your conversation/);
 });
@@ -247,10 +247,37 @@ test("only validated catalog reads render, without leaking error details or expo
       assert.doesNotMatch(failure, /private|Desk lamp|Lighting/);
     }
   }
-  for (const name of ["returnOrder", "bash", "saveMemory", "unrecognized"]) {
+  for (const name of ["returnOrder", "unrecognized"]) {
     assert.equal(result(tool(name, products)), "");
     assert.equal(result({ type: "dynamic-tool", toolName: name, state: "output-error", errorText: "private" }), "");
   }
+});
+
+test("source previews use projected rows and distinguish omitted rows from coverage", () => {
+  const preview = {
+    analysis: {
+      artifactId: "analysis_" + "a".repeat(64), sourceKind: "sales", fetchedCount: 38, shownCount: 1, omittedCount: 37,
+      coverage: { state: "partial", reasons: ["sales_filtered"] }, responseWindow: { from: range.from, to: range.to }, sourceCurrency: "EUR",
+    },
+    data: [{ productId: "p1", productName: "<Desk lamp>", unitsSold: 11, unexpectedInternalField: "private" }],
+  };
+  const html = result(tool("getSalesAnalytics", preview, { analysis: true }));
+  assert.match(html, /Sales calculation input/);
+  assert.match(html, /38 fetched · 1 shown · 37 omitted/);
+  assert.match(html, /Coverage .*Partial/);
+  assert.match(html, /Source currency EUR/);
+  assert.match(html, /&lt;Desk lamp&gt;.*11 units sold/);
+  assert.doesNotMatch(html, /private|analysis_a|lookup failed|Reported count/);
+  assert.match(result(tool("getInventoryStock", preview)), /Inventory lookup failed/);
+  const missing = {
+    ...preview,
+    analysis: { sourceKind: "returns", fetchedCount: 0, shownCount: 0, omittedCount: 0,
+      coverage: { state: "unknown", reasons: ["artifact_unavailable"] }, artifactUnavailable: "Narrow the selection." },
+    data: [],
+  };
+  const unavailable = result(tool("getReturnsHistory", missing, { analysis: true }));
+  assert.match(unavailable, /Narrow the selection/);
+  assert.doesNotMatch(unavailable, /No records|0 fetched/);
 });
 
 test("the same chat renders user text, tool results and streamed Markdown in order, then permits follow-ups", () => {

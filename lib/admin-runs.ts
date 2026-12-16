@@ -1,7 +1,7 @@
 import { getHookByToken, getRun, resumeHook, start } from "workflow/api";
 import { HookConflictError, HookNotFoundError } from "workflow/errors";
 import { adminChatFlow } from "./workflows/admin-chat-flow";
-import { finalizeAdminTurn } from "./admin-completion";
+import { finalizeAdminTurn, reconcileAdminOperationParts } from "./admin-completion";
 import { prepareAdminHistory } from "./admin-history";
 import {
   adminSessionKey, AdminSessionError, attachAdminRun, failUnadmittedAdminTurn,
@@ -28,7 +28,9 @@ export async function ensureAdminRun(session: AdminSession, turn: AdminTurn) {
   if (session.activeMessageId !== turn.messageId || turn.state !== "starting") throw new AdminSessionError(409);
   const owner = { id: session.authId, ownerHash: session.ownerHash };
   let history;
-  try { history = await prepareAdminHistory(owner, session.messages.slice(0, turn.historyCount)); }
+  // Older pre-feature reservations may lack a snapshot. Only new reservations
+  // can contain recoverable operation parts and always carry the frozen input.
+  try { history = await prepareAdminHistory(owner, session.pendingAdmissionHistory ?? session.messages.slice(0, turn.historyCount)); }
   catch (error) {
     if (error instanceof AdminSessionError && error.status === 400) {
       // Release a corrupt reservation only if no admission owns the token.
@@ -69,14 +71,14 @@ export async function ensureAdminRun(session: AdminSession, turn: AdminTurn) {
 }
 
 export async function reconcileAdminSession(session: AdminSession) {
-  if (!session.activeMessageId) return session;
+  if (!session.activeMessageId) return reconcileAdminOperationParts(session);
   const turn = session.turns[session.activeMessageId];
   let run;
   try { run = await ensureAdminRun(session, turn); }
   catch (error) {
     if (error instanceof AdminSessionError && error.status === 400) {
       const repaired = await readAdminSession(session);
-      if (!repaired.activeMessageId) return repaired;
+      if (!repaired.activeMessageId) return reconcileAdminOperationParts(repaired);
     }
     throw error;
   }
@@ -84,5 +86,5 @@ export async function reconcileAdminSession(session: AdminSession) {
   if (["completed", "failed", "cancelled"].includes(status)) {
     await finalizeAdminTurn({ ...turnContext(session, turn), runId: run.runId }, status !== "completed");
   }
-  return readAdminSession(session);
+  return reconcileAdminOperationParts(await readAdminSession(session));
 }

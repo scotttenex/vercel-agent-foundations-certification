@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test, { beforeEach } from "node:test";
+import { WorkflowAgent } from "@ai-sdk/workflow";
+import { stepCountIs, tool } from "ai";
+import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
+import { z } from "zod";
+
+const lib = new URL("../lib/", import.meta.url);
+registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.startsWith(lib.href) && specifier.startsWith(".")) {
+    return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+
+const {
+  createAdminConversation, reserveAdminTurn, readAdminSession, finishAdminTurn, ADMIN_ANALYSIS_MESSAGE_BYTES,
+} = await import("../lib/admin-session.ts");
+const {
+  acceptAdminToolInput, reserveAdminToolOutput, recordAdminToolOutput, projectAdminToolTurn, AdminToolBudgetError,
+} = await import("../lib/admin-tool-budget.ts");
+
+const records = new Map();
+const memoryInput = { key: "period", kind: "preference", text: "Use calendar weeks." };
+const user = (id = "ask", text = "Use calendar weeks") => ({ id, role: "user", parts: [{ type: "text", text }] });
+const assistant = (context, parts) => ({ id: context.assistantId, role: "assistant", parts });
+const bytes = value => Buffer.byteLength(JSON.stringify(value));
+
+process.env.KV_REST_API_URL = "https://redis.invalid";
+process.env.KV_REST_API_TOKEN = "offline";
+beforeEach(() => { records.clear(); });
+globalThis.fetch = async (url, init) => {
+  assert.equal(url, process.env.KV_REST_API_URL);
+  const [command, , keyCount, key, previous, next] = JSON.parse(init.body);
+  assert.deepEqual([command, keyCount], ["EVAL", "1"]);
+  if (next && (records.get(key) ?? "") === previous) records.set(key, next);
+  return Response.json({ result: records.get(key) ?? "" });
+};
+
+async function turn(text) {
+  const session = await createAdminConversation({ id: crypto.randomUUID(), ownerHash: "a".repeat(64), expiresAt: Date.now() + 60000 });
+  const saved = await reserveAdminTurn(session, 0, user("ask", text));
+  const { id, authId, ownerHash } = session;
+  return { id, authId, ownerHash, messageId: "ask", assistantId: saved.turns.ask.assistantId, runId: "fixture-run" };
+}
+
+const reserve = (context, id, limit = 1024) => reserveAdminToolOutput(context, id, limit);
+const save = (context, id = "save") => acceptAdminToolInput(context, "saveMemory", id, memoryInput);
+const savedOutput = { status: "saved", revision: 1, key: "period" };
+
+async function finish(context, raw) {
+  return finishAdminTurn(context, raw, "completed", budget =>
+    projectAdminToolTurn(context.assistantId, budget, raw, "completed"));
+}
+
+function modelFromCalls(calls) {
+  return new MockLanguageModelV4({
+    doStream: {
+      stream: convertArrayToReadableStream([
+        { type: "stream-start", warnings: [] },
+        ...calls.flatMap(({ name, id, input }) => [
+          { type: "tool-input-start", id, toolName: name },
+          { type: "tool-input-delta", id, delta: JSON.stringify(input) },
+          { type: "tool-input-end", id },
+          { type: "tool-call", toolCallId: id, toolName: name, input: JSON.stringify(input) },
+        ]),
+        {
+          type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" },
+          usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+        },
+      ]),
+    },
+  });
+}
+
+for (const saveFirst of [true, false]) {
+  test(`the installed WorkflowAgent charges all accepted inputs before execution (saveFirst=${saveFirst})`, async () => {
+    const context = await turn();
+    const accepted = [];
+    const executions = [];
+    const dispatches = [];
+    const calls = [
+      { name: "saveMemory", id: "save", input: memoryInput },
+      { name: "getSupportTickets", id: "lookup", input: { assignee: "ü".repeat(12000) } },
+    ];
+    if (!saveFirst) calls.reverse();
+    calls.splice(1, 0, { name: "saveMemory", id: "invalid", input: { text: "invalid" } });
+    const build = (name, inputSchema, maximumBytes) => tool({
+      inputSchema,
+      onInputAvailable: async ({ input, toolCallId }) => {
+        await acceptAdminToolInput(context, name, toolCallId, input);
+        accepted.push(toolCallId);
+        // Replaying a completed input checkpoint must not charge it twice.
+        await acceptAdminToolInput(context, name, toolCallId, input);
+      },
+      execute: async (_input, { toolCallId }) => {
+        assert.deepEqual(accepted, calls.filter(call => call.id !== "invalid").map(call => call.id));
+        executions.push(toolCallId);
+        try {
+          await reserve(context, toolCallId, maximumBytes);
+          dispatches.push(toolCallId);
+          return {};
+        } catch (error) {
+          assert.ok(error instanceof AdminToolBudgetError);
+          return { error: error.message };
+        }
+      },
+    });
+    const agent = new WorkflowAgent({
+      model: modelFromCalls(calls), stopWhen: stepCountIs(1),
+      tools: {
+        getSupportTickets: build("getSupportTickets", z.strictObject({ assignee: z.string() }), 262144),
+        saveMemory: build("saveMemory", z.strictObject({ key: z.string(), kind: z.literal("preference"), text: z.string() }), 1024),
+      },
+    });
+    const result = await agent.stream({ messages: [{ role: "user", content: "Budget fixture" }] });
+    assert.ok(!("error" in result));
+    assert.deepEqual(executions.sort(), ["lookup", "save"]);
+    assert.deepEqual(dispatches, []);
+    assert.equal((await readAdminSession(context)).toolBudget.denied, true);
+  });
+}
+
+test("a large ordinary result is charged before an effect in a later batch", async () => {
+  const context = await turn();
+  const output = { text: "a".repeat(32 * 1024) };
+  const detail = { type: "tool-getSupportTickets", toolCallId: "lookup", input: {}, state: "output-available", output };
+  await acceptAdminToolInput(context, "getSupportTickets", "lookup", {});
+  await reserve(context, "lookup", 262144);
+  await recordAdminToolOutput(context, "lookup", output);
+  await save(context);
+  await assert.rejects(reserve(context, "save"), AdminToolBudgetError);
+  const final = await finish(context, assistant(context, [detail]));
+  assert.equal(final.lastTurnState, "failed");
+  assert.equal(final.messages.at(-1).parts.length, 1);
+  assert.ok(bytes(final.messages.at(-1)) <= ADMIN_ANALYSIS_MESSAGE_BYTES);
+});
+
+test("a large ordinary lookup executed first denies the later save in the same model batch", async () => {
+  const context = await turn();
+  await acceptAdminToolInput(context, "getSupportTickets", "lookup", {});
+  await save(context);
+  await reserve(context, "lookup", 262144);
+  await assert.rejects(recordAdminToolOutput(context, "lookup", { detail: "ü".repeat(12000) }), AdminToolBudgetError);
+  await assert.rejects(reserve(context, "save"), AdminToolBudgetError);
+  const final = await finish(context);
+  assert.equal(final.lastTurnState, "failed");
+  assert.ok(final.messages.at(-1).parts.every(part => part.type === "text"));
+});
+
+test("large analysis-mode lookups are refused before emission and a committed save survives oversized prose", async () => {
+  const context = await turn();
+  await save(context);
+  await acceptAdminToolInput(context, "getSupportTickets", "lookup", {});
+  await reserve(context, "save");
+  await reserve(context, "lookup", 262144);
+  await recordAdminToolOutput(context, "save", savedOutput);
+  await assert.rejects(recordAdminToolOutput(context, "lookup", { detail: "ü".repeat(12000) }), AdminToolBudgetError);
+  await assert.rejects(reserve(context, "missing"), AdminToolBudgetError);
+  const raw = assistant(context, [
+    { type: "text", text: "ü".repeat(13000) },
+    { type: "tool-saveMemory", toolCallId: "save", input: memoryInput, state: "output-available", output: { status: "failed" } },
+    { type: "tool-saveMemory", toolCallId: "save", input: memoryInput, state: "output-available", output: { status: "failed" } },
+  ]);
+  const final = await finish(context, raw);
+  const reply = final.messages.at(-1);
+  assert.equal(final.lastTurnState, "failed");
+  assert.deepEqual(reply.parts.filter(part => part.type === "tool-saveMemory").map(part => part.output), [savedOutput]);
+  assert.equal(reply.parts.filter(part => part.type === "text").length, 1);
+  assert.ok(bytes(reply) <= ADMIN_ANALYSIS_MESSAGE_BYTES);
+});
+
+test("two accepted operations compete for the last reservation and preserve the winner", async () => {
+  const context = await turn();
+  await acceptAdminToolInput(context, "getSupportTickets", "lookup", {});
+  await reserve(context, "lookup", 262144);
+  await recordAdminToolOutput(context, "lookup", { text: "a".repeat(20300) });
+  await save(context, "first");
+  await save(context, "second");
+  const reservations = await Promise.allSettled(["first", "second"].map(id => reserve(context, id)));
+  assert.equal(reservations.filter(result => result.status === "fulfilled").length, 1);
+  const winner = reservations[0].status === "fulfilled" ? "first" : "second";
+  await recordAdminToolOutput(context, winner, savedOutput);
+  const final = await finish(context);
+  assert.deepEqual(final.messages.at(-1).parts.filter(part => part.type === "tool-saveMemory").map(part => part.toolCallId), [winner]);
+});
+
+test("input replay is idempotent, altered digests are denied, and another run cannot reserve or record", async () => {
+  const context = await turn();
+  await save(context, "__proto__");
+  await acceptAdminToolInput(context, "saveMemory", "__proto__", { text: memoryInput.text, kind: memoryInput.kind, key: memoryInput.key });
+  assert.equal((await readAdminSession(context)).toolBudget.calls.length, 1);
+  await assert.rejects(reserve({ ...context, runId: "another-run" }, "__proto__"), { status: 409 });
+  await reserve(context, "__proto__");
+  await recordAdminToolOutput(context, "__proto__", savedOutput);
+  await recordAdminToolOutput(context, "__proto__", { key: "period", revision: 1, status: "saved" });
+  await assert.rejects(recordAdminToolOutput(context, "__proto__", { ...savedOutput, revision: 2 }), AdminToolBudgetError);
+  await acceptAdminToolInput(context, "saveMemory", "__proto__", { ...memoryInput, text: "A changed input" });
+  await assert.rejects(reserve(context, "__proto__"), AdminToolBudgetError);
+  const final = await finish(context);
+  assert.deepEqual(final.messages.at(-1).parts[0].input, memoryInput);
+});
+
+test("a new admission leaves room for historical placeholders to grow into terminal receipts", async () => {
+  const context = await turn("a".repeat(105800));
+  await save(context);
+  await reserve(context, "save");
+  const pending = await finish(context);
+  const follow = user("follow", "Continue");
+  assert.equal(pending.messages.at(-1).parts[0].state, "input-available");
+  assert.ok(bytes([...pending.messages, follow]) + 1 + ADMIN_ANALYSIS_MESSAGE_BYTES < 128 * 1024);
+  await assert.rejects(reserveAdminTurn(context, pending.revision, follow), { status: 413 });
+});
+
+test("script accounting uses aggregate UTF-8 bytes and accepted calls cannot exceed the part cap", async () => {
+  const scriptContext = await turn();
+  const script = { mode: "script", script: "ü".repeat(2049), description: "Bound text", artifactIds: [] };
+  await acceptAdminToolInput(scriptContext, "bash", "one", script);
+  await acceptAdminToolInput(scriptContext, "bash", "two", script);
+  await assert.rejects(reserve(scriptContext, "one", 3072), AdminToolBudgetError);
+
+  const partsContext = await turn();
+  for (let index = 0; index < 99; index++) await acceptAdminToolInput(partsContext, "getAllCategories", String(index), {});
+  await save(partsContext);
+  assert.equal((await readAdminSession(partsContext)).toolBudget.calls.length, 99);
+  await assert.rejects(reserve(partsContext, "save"), AdminToolBudgetError);
+});
+
+
+test("a rejected sensitive operation retains only its safe placeholder in canonical history",async()=>{
+  const context=await turn();
+  const input={key:"customer",kind:"context",text:"customer@example.invalid"};
+  const retainedInput={key:"rejected-memory",kind:"context",text:"Sensitive content was not saved."};
+  await acceptAdminToolInput(context,"saveMemory","save",input,{retainedInput});
+  await reserve(context,"save");
+  const output={status:"failed",message:"Sensitive content was not saved."};
+  await recordAdminToolOutput(context,"save",output);
+  const raw=assistant(context,[{type:"tool-saveMemory",toolCallId:"save",state:"output-available",input,output}]);
+  const result=await finish(context,raw);
+  assert.deepEqual(result.messages.at(-1).parts[0].input,retainedInput);
+  assert.ok(!JSON.stringify(result).includes(input.text));
+});

@@ -4,6 +4,7 @@ import { paginationSchema } from "./shopping-contract";
 export const adminToolNames = [
   "getSupportTickets", "getReturnsHistory", "getInventoryStock", "getSalesAnalytics",
   "searchProducts", "getAllCategories", "getProductDetails",
+  "bash", "saveMemory", "getAnalysisResult",
 ] as const;
 export type AdminToolName = typeof adminToolNames[number];
 
@@ -39,18 +40,20 @@ export const supportTicketsInputSchema = z.strictObject({
 
 export const returnsHistoryInputSchema = z.strictObject({
   ...dateRange, status: returnStatus.optional(), decision: decision.optional(), limit,
+  analysis: z.boolean().optional(),
 }).refine(ordered, rangeError);
 
 export const inventoryStockInputSchema = z.strictObject({
-  productIds: z.array(productId.regex(/^[^,]+$/)).min(1).optional(),
+  productIds: z.array(productId.regex(/^[^,]+$/)).min(1).max(200).optional(),
   lowStock: z.boolean().optional(),
   inStock: z.boolean().optional(),
   page: z.int().min(1).optional(),
   limit: z.int().min(1).max(200).optional(),
+  analysis: z.boolean().optional(),
 });
 
 export const salesAnalyticsInputSchema = z.strictObject({
-  ...dateRange, productId: productId.optional(),
+  ...dateRange, productId: productId.optional(), analysis: z.boolean().optional(),
 }).refine(ordered, rangeError);
 
 const count = z.int().nonnegative();
@@ -101,6 +104,20 @@ export type SupportTicketsOutput = z.infer<typeof supportTicketsOutputSchema>;
 export type ReturnsHistoryOutput = z.infer<typeof returnsHistoryOutputSchema>;
 export type InventoryStockOutput = z.infer<typeof inventoryStockOutputSchema>;
 export type SalesAnalyticsOutput = z.infer<typeof salesAnalyticsOutputSchema>;
+
+// Full calculation inputs stay in the workspace. This additive tool-result
+// variant keeps existing read results and saved conversations valid.
+export const adminAnalysisPreviewSchema = z.strictObject({
+  analysis: z.strictObject({
+    artifactId: z.string().min(1).optional(), sourceKind: z.enum(["returns", "sales", "inventory"]),
+    fetchedCount: count, shownCount: count.max(3), omittedCount: count,
+    coverage: z.strictObject({ state: z.enum(["complete", "partial", "unknown"]), reasons: z.array(z.string()) }),
+    responseWindow: z.strictObject({ from: date, to: date }).nullable().optional(),
+    sourceCurrency: currency.optional(), artifactUnavailable: z.string().optional(),
+  }),
+  data: z.array(z.record(z.string(), z.unknown())).max(3), notice: z.string(),
+}).refine(value => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 1536,
+  "The analysis preview is too large.");
 
 // Check the role-specific allowlist before safeValidateUIMessages checks
 // individual tool inputs and outputs against the authenticated registry.

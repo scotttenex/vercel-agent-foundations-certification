@@ -10,6 +10,24 @@ registerHooks({ resolve(specifier, context, next) {
   if (!context.parentURL?.startsWith(lib.href)) return next(specifier, context);
   if (specifier === "server-only") return source("");
   if (specifier === "next/headers") return source("export function cookies(){ throw Error('unexpected cookie read') }");
+  if ((context.parentURL === flowURL || context.parentURL === new URL("admin-agent.ts", lib).href) && specifier.endsWith("admin-session")) return source(`
+    export async function readAdminConversationMemory() { return globalThis.adminFlowFixture.memory; }
+    export async function checkpointAdminConversationMemory(_context,value) {
+      return globalThis.adminFlowFixture.memory ??= value;
+    }
+  `);
+  if (specifier.endsWith("admin-sandbox")) return source(`
+    export async function loadAdminMemory() {
+      const r=globalThis.adminFlowFixture; r.memoryLoads++;
+      return r.loadedMemory;
+    }
+    export const executeAdminBash=async()=>{throw Error("unexpected Sandbox execution")};
+    export const saveAdminMemory=executeAdminBash, getAnalysisResult=executeAdminBash, stageAdminArtifact=executeAdminBash;
+  `);
+  if (specifier === "./admin-tool-budget") return source(`
+    export class AdminToolBudgetError extends Error {}
+    export const acceptAdminToolInput=async()=>{}, reserveAdminToolOutput=async()=>{}, recordAdminToolOutput=async()=>{};
+  `);
   if (context.parentURL === flowURL) {
     if (specifier === "workflow") return source(`
       export const getWritable = () => globalThis.adminFlowFixture.writable;
@@ -30,7 +48,7 @@ registerHooks({ resolve(specifier, context, next) {
       async stream(input) { return globalThis.adminFlowFixture.stream(input); }
     }
   `);
-  if (specifier.startsWith(".")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (specifier.startsWith(".") && !specifier.endsWith(".mjs")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 
@@ -57,12 +75,16 @@ beforeEach(() => {
     writable: {}, outcome: "completed", writeError: false, writes: [], authReads: 0,
     result: { messages: [], finishReason: "stop" },
     models: 0, storeReads: 0, revoked: false, revokeAfter: Infinity, outage: false,
+    memory: undefined, memoryLoads: 0, loadedMemory: {status:"empty",context:""},
     async stream(input) {
       this.input = input;
       for (let step = 0; step < 2; step++) {
         await this.settings.prepareStep({ stepNumber: step });
         this.models++;
-        if (step === 0) await this.settings.tools.getAllCategories.execute({});
+        if (step === 0) {
+          await this.settings.tools.getAllCategories.onInputAvailable({input:{},toolCallId:"read"});
+          await this.settings.tools.getAllCategories.execute({}, {toolCallId:"read",messages:[]});
+        }
       }
       return this.result;
     },
@@ -81,22 +103,24 @@ globalThis.fetch = async (url, init) => {
   return Response.json({ success: true, data: completed.output.categories });
 };
 
-test("only the read-only registry reaches the eight-step model, authorization runs before each model and tool", async () => {
+test("the admin-only registry is serialized and bounded to twelve steps with memory before the model", async () => {
   await adminChatFlow([user], context);
   const { settings, input } = runtime;
   assert.equal(settings.model.modelId, "openai/gpt-5.4-mini");
   assert.deepEqual(Object.keys(settings.tools).sort(), [...adminToolNames].sort());
-  assert.equal(settings.stopWhen({ steps: Array(7) }), false);
-  assert.equal(settings.stopWhen({ steps: Array(8) }), true);
+  assert.equal(settings.stopWhen({ steps: Array(11) }), false);
+  assert.equal(settings.stopWhen({ steps: Array(12) }), true);
+  assert.equal(settings.toolCallConcurrency,1);
+  assert.equal(runtime.memoryLoads,1);
   assert.equal(input.writable, runtime.writable);
   assert.ok(!JSON.stringify([settings.instructions, input.messages]).includes(context.ownerHash));
   assert.ok(!JSON.stringify([settings.instructions, input.messages]).includes(context.authId));
-  assert.deepEqual([runtime.authReads, runtime.models, runtime.storeReads], [3, 2, 1]);
+  assert.deepEqual([runtime.authReads, runtime.models, runtime.storeReads], [8, 2, 1]);
   assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: false }]);
 });
 
 for (const [point, authReads, models, storeReads] of [
-  ["before the first model", 0, 0, 0], ["before a tool", 1, 1, 0], ["between model calls", 2, 1, 1],
+  ["before the first model", 0, 0, 0], ["before a tool", 3, 1, 0], ["between model calls", 6, 1, 1],
 ]) {
   test(`logout ${point} stops execution and finalizes once`, async () => {
     runtime.revokeAfter = authReads;
@@ -111,6 +135,25 @@ test("an auth service failure cannot send model input or expose Redis errors", a
   await assert.rejects(adminChatFlow([user], context), { message: "Admin response failed." });
   assert.equal(runtime.models, 0);
   assert.deepEqual(runtime.writes.map(write => write.failed), [true]);
+});
+
+test("saved file context reaches the first model and later turns reuse the private conversation preload",async()=>{
+  runtime.loadedMemory={status:"loaded",context:"Prefer concise inventory answers.",revision:2};
+  await adminChatFlow([user],context);
+  assert.ok(runtime.settings.instructions.includes("Prefer concise inventory answers."));
+  assert.equal(runtime.memoryLoads,1);
+  runtime.loadedMemory={status:"loaded",context:"A later file change",revision:3};
+  await adminChatFlow([user],{...context,messageId:"next",assistantId:"next-assistant"});
+  assert.equal(runtime.memoryLoads,1);
+  assert.ok(runtime.settings.instructions.includes("Prefer concise inventory answers."));
+  assert.ok(!runtime.settings.instructions.includes("A later file change"));
+});
+
+test("unavailable memory is distinct from empty and does not prevent fresh store reads",async()=>{
+  runtime.loadedMemory={status:"unavailable",context:"",notice:"Saved context could not be loaded."};
+  await adminChatFlow([user],context);
+  assert.ok(runtime.settings.instructions.includes('"status":"unavailable"'));
+  assert.equal(runtime.storeReads,1);
 });
 
 for (const finishReason of ["stop", "tool-calls"]) {

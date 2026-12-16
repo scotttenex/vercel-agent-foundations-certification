@@ -5,6 +5,8 @@ export const RESPONSE_ERROR = "I couldn't finish that response. Please try again
 const MAX_RAW_PARTS = 100_000;
 type ShoppingReadable = ReadableStream<ModelCallStreamPart> & { getTailIndex?: () => Promise<number> };
 
+export class ShoppingStreamMissingTailError extends Error {}
+
 export class ShoppingStreamOverflowError extends Error {}
 
 function checkedCount(count: number) {
@@ -35,7 +37,7 @@ export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
           reader.read(),
           new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Response stream timed out.")), 5000); }),
         ]);
-        if (result.done) throw new Error("Response stream ended before its persisted tail.");
+        if (result.done) throw new ShoppingStreamMissingTailError("Response stream ended before its persisted tail.");
         remaining--;
         controller.enqueue(result.value);
       } catch (error) {
@@ -112,7 +114,7 @@ function terminalAwareStream(readable: ShoppingReadable, completed: Promise<bool
           if (readable.getTailIndex) await boundary;
           if (stopped) return;
           if (consumed === MAX_RAW_PARTS && tail !== undefined && tail > MAX_RAW_PARTS) return endOverflow(controller);
-          if (tail !== undefined && consumed < tail) throw new Error("Response stream ended before its persisted tail.");
+          if (tail !== undefined && consumed < tail) throw new ShoppingStreamMissingTailError("Response stream ended before its persisted tail.");
           controller.close();
           void stop();
         } else {

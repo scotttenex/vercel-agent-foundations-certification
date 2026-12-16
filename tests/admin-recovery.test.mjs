@@ -21,8 +21,18 @@ registerHooks({ resolve(specifier, context, next) {
     export const getHookByToken = token => r.getHookByToken(token);
     export const resumeHook = (...args) => r.resumeHook(...args);
   `);
+  if (context.parentURL?.startsWith(new URL("lib/", root).href) && /(^|\/)admin-sandbox$/.test(specifier)) return source(`
+    const r = globalThis.adminRecoveryFixture;
+    function unexpected() { throw new Error("Recovery must not dispatch Sandbox work"); }
+    export const executeAdminBash = unexpected, saveAdminMemory = unexpected, loadAdminMemory = unexpected;
+    export const stageAdminArtifact = unexpected, getAnalysisResult = unexpected;
+    export function listAdminOperationReceipts(context, assistantId) {
+      r.receiptReads.push({ context, assistantId });
+      return r.receipts.get(assistantId) ?? [];
+    }
+  `);
   if (specifier.startsWith("@/lib/")) return { url: new URL(specifier.slice(2) + ".ts", root).href, shortCircuit: true };
-  if (context.parentURL?.startsWith(new URL("lib/", root).href) && specifier.startsWith(".")) {
+  if (context.parentURL?.startsWith(new URL("lib/", root).href) && specifier.startsWith(".") && !specifier.endsWith(".mjs")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -33,6 +43,10 @@ process.env.KV_REST_API_TOKEN = "offline";
 process.env.ADMIN_PASSWORD = "offline-admin-fixture";
 const auth = await import("../lib/admin-auth.ts");
 const sessions = await import("../lib/admin-session.ts");
+const { reserveAdminToolOutput, acceptAdminToolInput } = await import("../lib/admin-tool-budget.ts");
+const { ensureAdminRun } = await import("../lib/admin-runs.ts");
+const { reconcileAdminOperationParts } = await import("../lib/admin-completion.ts");
+const { operationIdFor } = await import("../lib/admin-workspace-store.ts");
 const sessionRoute = await import("../app/api/admin/chat/session/route.ts");
 const chatRoute = await import("../app/api/admin/chat/route.ts");
 const streamRoute = await import("../app/api/admin/chat/[id]/stream/route.ts");
@@ -88,6 +102,7 @@ let token;
 beforeEach(async () => {
   records.clear();
   Object.assign(runtime, {
+    receipts: new Map(), receiptReads: [],
     runs: new Map(), hooks: new Map(), starts: [], lookups: [], offsets: [], wakes: [], after: [],
     onWakeWrite: undefined, dropWakeReply: false, authReads: 0, conversationReads: 0, unavailable: false, dropAttach: false, lostReply: false,
     admissionWait: undefined, exchangeWait: undefined, controllers: [], onAuthReply: undefined, authReplyWait: undefined, authWait: undefined, authUnavailable: false, statusWait: undefined,
@@ -136,6 +151,91 @@ beforeEach(async () => {
     async resumeHook(hook) { this.wakes.push(hook); },
   });
   token = await auth.issueAdminToken();
+});
+
+async function startMemoryTurn(session, ref) {
+  runtime.parts = [];
+  runtime.state = "failed";
+  const reserved = await sessions.reserveAdminTurn(ref, session.revision, user("save-request", "Remember my reporting period."));
+  const run = await ensureAdminRun(reserved, reserved.turns["save-request"]);
+  const context = { ...runtime.starts.at(-1).context, runId: run.runId };
+  const input = { key: "period", kind: "preference", text: "Calendar weeks" };
+  await acceptAdminToolInput(context, "saveMemory", "save", input);
+  await reserveAdminToolOutput(context, "save", 1024);
+  const output = {
+    operationId: operationIdFor(context, "save"), assistantId: context.assistantId, toolCallId: "save",
+    status: "saved", revision: 1, key: "period",
+  };
+  return { context, receipt: { toolName: "saveMemory", toolCallId: "save", input, output } };
+}
+
+test("a committed ledger receipt survives a missing stream tail and reload is idempotent", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref);
+  runtime.receipts.set(context.assistantId, [receipt]);
+  runtime.tail = 0; // The known persisted tail is missing from the readable.
+  const saved = await restore(session);
+  assert.equal(saved.lastTurnState, "failed");
+  assert.deepEqual(saved.interruptedAssistantIds, [context.assistantId]);
+  const assistant = saved.messages.at(-1);
+  assert.equal(assistant.id, context.assistantId);
+  assert.deepEqual(assistant.parts.filter(part => part.type === "tool-saveMemory"), [{
+    type: "tool-saveMemory", toolCallId: "save", state: "output-available", input: receipt.input, output: receipt.output,
+  }]);
+  assert.deepEqual(await restore(session), saved);
+  assert.equal(runtime.starts.length, 1);
+});
+
+test("late terminal receipts repair the exact slot after a new turn has frozen admission", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref);
+  // A receipt for the wrong run cannot replace the assigned slot.
+  runtime.receipts.set(context.assistantId, [{
+    ...receipt, output: { ...receipt.output, operationId: operationIdFor({ ...context, runId: "different" }, "save") },
+  }]);
+  const pending = await restore(session);
+  assert.equal(pending.messages.at(-1).parts[0].state, "input-available");
+  assert.equal(pending.activeTurn, undefined);
+  const next = user("follow", "Use the current reporting period.");
+  const reserved = await sessions.reserveAdminTurn(ref, pending.revision, next);
+  runtime.receipts.set(context.assistantId, [receipt]);
+  const [a, b] = await Promise.all([reconcileAdminOperationParts(reserved), reconcileAdminOperationParts(reserved)]);
+  assert.equal(a.revision, reserved.revision + 1);
+  assert.equal(a.revision, b.revision);
+  assert.equal(a.messages[1].id, context.assistantId);
+  assert.deepEqual(a.messages[1].parts[0].output, receipt.output);
+  assert.deepEqual(a.messages[1].parts.slice(1), pending.messages[1].parts.slice(1));
+  assert.deepEqual(a.pendingAdmissionHistory, reserved.pendingAdmissionHistory);
+  assert.equal(a.pendingAdmissionHistory[1].parts[0].state, "input-available");
+  runtime.state = "running";
+  await ensureAdminRun(a, a.turns.follow);
+  assert.deepEqual(runtime.starts.at(-1).history, [pending.messages[0], next]);
+  assert.equal((await sessions.readAdminSession(ref)).pendingAdmissionHistory, undefined);
+  assert.equal(runtime.starts.length, 2);
+});
+
+test("an uncertain receipt upgrades in place and preserves the interrupted-turn outcome", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref);
+  runtime.receipts.set(context.assistantId, [{
+    ...receipt, output: { ...receipt.output, status: "uncertain", revision: undefined },
+  }]);
+  const uncertain = await restore(session);
+  assert.equal(uncertain.messages[1].parts[0].output.status, "uncertain");
+  runtime.receipts.set(context.assistantId, [receipt]);
+  const repaired = await restore(session);
+  assert.deepEqual(repaired.messages.map(message => message.id), uncertain.messages.map(message => message.id));
+  assert.deepEqual(repaired.messages[1].parts[0].output, receipt.output);
+  assert.deepEqual(repaired.messages[1].parts.slice(1), uncertain.messages[1].parts.slice(1));
+  assert.equal(repaired.lastTurnState, "failed");
+  assert.deepEqual(repaired.interruptedAssistantIds, uncertain.interruptedAssistantIds);
+  assert.equal(runtime.starts.length, 1);
 });
 
 const base = "https://shop.invalid/api/admin/chat";
@@ -1328,3 +1428,27 @@ for (const boundary of ["status", "first guard", "second guard", "identity reply
   assert.deepEqual([createdReads, runtime.authReads, runtime.lookups.length, runtime.wakes.length], counts);
  });
 }
+
+
+test("a transient replay read after a committed operation retries without discarding the completed answer",async()=>{
+  const session=await create();
+  const owner=await auth.requireAdminSession(new Request(base,{headers:{cookie:"admin_auth="+token}}));
+  const ref={id:session.id,authId:owner.id,ownerHash:owner.ownerHash};
+  const {context,receipt}=await startMemoryTurn(session,ref);
+  runtime.receipts.set(context.assistantId,[receipt]);
+  const call={toolName:"saveMemory",toolCallId:"save",input:receipt.input};
+  runtime.runs.get(context.runId).parts=[{type:"model-call-start"},{type:"tool-call",...call},
+    {type:"tool-result",...call,output:receipt.output,writeId:"saved"},{type:"model-call-end"},
+    {type:"text-start",id:"answer"},{type:"text-delta",id:"answer",text:"Preference saved."},
+    {type:"text-end",id:"answer"},{type:"finish"}];
+  runtime.state="completed";
+  runtime.runs.get(context.runId).state="completed";
+  runtime.tailFailure=true;
+  await denied(await request(sessionPath(session.id)),503);
+  assert.equal((await sessions.readAdminSession(ref)).turns[context.messageId].state,"running");
+  runtime.tailFailure=false;
+  const result=await restore(session);
+  assert.equal(result.lastTurnState,"completed",JSON.stringify(result.messages.at(-1)));
+  assert.equal(result.messages.at(-1).parts.find(part=>part.type==="text").text,"Preference saved.");
+  assert.equal(runtime.starts.length,1);
+});
