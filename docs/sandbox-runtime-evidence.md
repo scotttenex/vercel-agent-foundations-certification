@@ -51,6 +51,7 @@ The feature branch starts from merged PR #6 (`066c9fb`). Local execution uses No
 | --- | --- |
 | Automated suite | `pnpm test`: 525 passed, zero failed. `pnpm typecheck` and `pnpm build` passed. There is no configured lint command. |
 | Deployment packaging | Admin chat and Workflow flow/webhook function traces include `lib/admin-analysis-helper.mjs`. Known active credential values were absent from `.next/static` client output. |
+| Clean checkout | Detached checkout of `6e2f9d3` installed with the frozen lockfile, passed TypeScript and sixteen focused calculation/stream tests without a copied environment file. |
 | Real store reads | `smoke:admin`: inventory, product follow-up, all back-office tools and anonymous denial passed. `smoke:catalog`: category discovery, two catalog pages and details/stock passed. |
 | Real calculation and recall | `SMOKE_BASE_URL=http://localhost:3105 pnpm smoke:admin-analysis`: both versioned reports completed in Sandbox, historical details were read without recalculation, a preference committed, and a new conversation recalled it without a save/tool lookup. The Development fixture namespace was `cert-admin-e2e-20261216`. |
 | Shopping recovery | `SHOPPING_SMOKE_URL=http://localhost:3105 pnpm smoke:recovery`: tool and text disconnections, same-run replay, duplicate/stale submissions and canonical reload passed. |
@@ -60,3 +61,5 @@ The feature branch starts from merged PR #6 (`066c9fb`). Local execution uses No
 The known-value credential scan found no active credential in current tracked/unignored source. The current `ADMIN_PASSWORD` does occur in older starter history; rotate it and redeploy before publishing this private repository. This scan checks the available active credential values, not every possible historical credential.
 
 The primary Production storefront returned anonymous HTTP 200; the alternate team deployment alias redirected to Vercel authentication. Those observations concern the existing Production revision and do not prove this feature's deployment or final reviewer route. The repository remains private. Publication, credential rotation, assigned return-backend scope, final reviewed Production deployment, Academy completions and certification portal submission remain release work. No new store mutation was needed for these Sandbox checks.
+
+Implementation review: [PR #7](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/7), targeting `main`. Its checks and PR verification notes own the exact Preview commit/deployment evidence. It has not been merged or promoted by this implementation task.
