@@ -3,7 +3,7 @@ import type { getRun } from "workflow/api";
 import { RunExpiredError, WorkflowRunNotFoundError } from "workflow/errors";
 import { readAdminIdentity } from "./admin-auth";
 import { createAdminReplayStream, RESPONSE_ERROR } from "./admin-http";
-import { ensureAdminRun } from "./admin-runs";
+import { wakeAdminRun } from "./admin-wake";
 import { AdminSessionError, type AdminSession, type AdminTurn } from "./admin-session";
 
 export function createAdminRunStream(session: AdminSession, turn: AdminTurn, run: ReturnType<typeof getRun>, startIndex = 0, signal?: AbortSignal) {
@@ -19,7 +19,7 @@ export function createAdminRunStream(session: AdminSession, turn: AdminTurn, run
   let stopped = false;
   let terminal = false;
   let waking = false;
-  let createdAt: number | undefined;
+  const wakeTasks = new Set<Promise<void>>();
   let authorizedUntil = 0;
   let authorization: Promise<boolean> | undefined;
   let nextWake = Date.now() + 5000;
@@ -47,10 +47,9 @@ export function createAdminRunStream(session: AdminSession, turn: AdminTurn, run
     authorization = (async () => {
       try {
         while (!stopped) {
-          const startedAt = Date.now();
           const identity = await readAdminIdentity(session.authId, session.ownerHash);
           if (stopped) return false;
-          authorizedUntil = Math.min(identity.expiresAt, session.expiresAt, startedAt + 5000);
+          authorizedUntil = Math.min(identity.expiresAt, session.expiresAt, identity.verifiedAt + 5000);
           if (Date.now() >= session.expiresAt) { abort(); return false; }
           // A delayed reply can contain a pre-logout snapshot. Refresh it while
           // delivery stays gated instead of granting it another five seconds.
@@ -93,15 +92,17 @@ export function createAdminRunStream(session: AdminSession, turn: AdminTurn, run
       const wake = async () => {
         waking = true;
         try {
-          createdAt ??= (await run.createdAt).getTime();
-          const canWake = async () => !terminal && await authorize() && !stopped && !terminal;
-          if (Date.now() - createdAt >= 60000 && await canWake()) {
-            await ensureAdminRun(session, { ...turn, runId: run.runId }, canWake);
-          }
+          const canWake = async () => !terminal && !stopped && await authorize() && !stopped && !terminal;
+          await wakeAdminRun(session, { ...turn, runId: run.runId }, canWake);
         } catch (error) {
           failMissingRun(error);
           // Transient wake failures retry without suspending status polling.
         } finally { waking = false; }
+      };
+      const launchWake = () => {
+        const task = wake();
+        wakeTasks.add(task);
+        void task.finally(() => wakeTasks.delete(task));
       };
       const checkStatus = async () => {
         try {
@@ -113,7 +114,7 @@ export function createAdminRunStream(session: AdminSession, turn: AdminTurn, run
             else completion.reject(new Error(RESPONSE_ERROR));
           } else if (status === "pending" && !waking && Date.now() >= nextWake) {
             nextWake = Date.now() + 5000;
-            void wake();
+            launchWake();
           }
         } catch (error) {
           failMissingRun(error);
@@ -122,6 +123,7 @@ export function createAdminRunStream(session: AdminSession, turn: AdminTurn, run
           if (!stopped && !terminal) statusTimer = setTimeout(() => { void checkStatus(); }, 1000);
         }
       };
+      launchWake();
       void checkStatus();
     },
     async pull(controller) {
@@ -143,6 +145,7 @@ export function createAdminRunStream(session: AdminSession, turn: AdminTurn, run
       void reader.cancel().catch(() => {});
     },
   });
-  // Connection cleanup must not wait forever for an uncancellable status read.
-  return { stream, settled: () => closed.promise };
+  // Keep bounded wake/claim cleanup alive after the reader closes. Status and
+  // authorization reads remain independent and cannot hold this lifetime open.
+  return { stream, settled: async () => { await closed.promise; await Promise.all(wakeTasks); } };
 }

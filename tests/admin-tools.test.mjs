@@ -286,6 +286,22 @@ for (const name of ["searchProducts", "getProductDetails"]) {
   });
 }
 
+test("a delayed pre-logout identity reply cannot authorize a support ticket read", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (...args) => {
+    const reply = await fetch(...args);
+    if (session) {
+      session = null;
+      t.mock.timers.tick(6001);
+    }
+    return reply;
+  });
+  await assert.rejects(execute("getSupportTickets"), sanitized(FatalError));
+  assert.deepEqual(events, ["identity", "identity"]);
+  assert.equal(requests.length, 0);
+});
+
 test("transient identity errors are bounded and revocation prevents the next store attempt", async () => {
   authStatus = 503;
   await assert.rejects(execute("getSupportTickets"), sanitized(RetryableError));

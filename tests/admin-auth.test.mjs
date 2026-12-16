@@ -24,6 +24,7 @@ registerHooks({
 
 const { loginAction, logoutAction } = await import("../lib/admin-actions.ts");
 const { AdminAuthError, requireAdminSession, readAdminIdentity } = await import("../lib/admin-auth.ts");
+const { authorizeAdminRequest, revalidateAdminIdentity } = await import("../lib/admin-request.ts");
 const { proxy, config } = await import("../proxy.ts");
 const day = 86400;
 const password = randomUUID();
@@ -31,6 +32,7 @@ const records = new Map();
 const commands = [];
 let response;
 let failure;
+let onAuthReply;
 
 beforeEach(() => {
   Object.assign(process.env, {
@@ -41,6 +43,7 @@ beforeEach(() => {
   records.clear();
   commands.length = 0;
   failure = undefined;
+  onAuthReply = undefined;
   response = new NextResponse();
   globalThis.adminTestCookies = response.cookies;
 });
@@ -62,7 +65,9 @@ globalThis.fetch = async (url, init) => {
   if (op === "EVAL") {
     assert.match(key, /redis\.call\(['"]GET['"], KEYS\[1\]\)/);
     assert.equal(value, "1");
-    return Response.json({ result: records.get(mode)?.value ?? null });
+    const result = records.get(mode)?.value ?? null;
+    await onAuthReply?.();
+    return Response.json({ result });
   }
   if (op === "DEL") return Response.json({ result: Number(records.delete(key)) });
   assert.fail("Unexpected Redis command");
@@ -113,14 +118,17 @@ test("login issues a fresh root cookie, stores only the token hash and never sli
   const expiresAt = now + day * 1000;
   assert.equal([...records.values()][0].expiresAt, expiresAt);
   const session = await requireAdminSession();
-  assert.deepEqual(Object.keys(session).sort(), ["expiresAt", "id", "ownerHash"]);
+  assert.deepEqual(Object.keys(session).sort(), ["expiresAt", "id", "ownerHash", "verifiedAt"]);
   assert.equal(session.expiresAt, expiresAt);
   assert.ok(session.ownerHash === createHash("sha256").update(token).digest("hex"));
   assert.ok(!JSON.stringify(commands).includes(token) && !JSON.stringify(commands).includes(password));
   t.mock.timers.tick(day * 1000 - 1);
   const apiRequest = new Request(request("/api/admin/chat", token));
-  assert.deepEqual(await requireAdminSession(apiRequest), session);
-  assert.deepEqual(await readAdminIdentity(session.id, session.ownerHash), session);
+  const cookieIdentity = await requireAdminSession(apiRequest);
+  const durableIdentity = await readAdminIdentity(session.id, session.ownerHash);
+  assert.deepEqual({ ...cookieIdentity, verifiedAt: session.verifiedAt }, session);
+  assert.deepEqual(durableIdentity, cookieIdentity);
+  assert.equal(cookieIdentity.verifiedAt, Date.now());
   assert.equal(commands.filter(([op]) => op === "SET").length, 1);
   t.mock.timers.tick(1);
   // Even a stale Redis record cannot extend the session.
@@ -216,6 +224,67 @@ test("logout revokes the session before clearing cookies, including for durable 
   assert.equal(records.size, 0);
   await assert.rejects(requireAdminSession(request("/api/admin/chat", token)), authError(401));
   await assert.rejects(readAdminIdentity(id, ownerHash), authError(401));
+});
+
+for (const boundary of ["server cookie", "initial HTTP request", "proxy"]) {
+  test(`a delayed positive Redis reply cannot authorize the ${boundary} after logout`, async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const token = await login();
+    const captured = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    onAuthReply = () => { captured.resolve(); return release.promise; };
+    const pending = boundary === "proxy" ? proxy(request("/admin", token))
+      : boundary === "initial HTTP request" ? authorizeAdminRequest(request("/api/admin/chat", token))
+      : requireAdminSession();
+    await captured.promise;
+    await assert.rejects(logoutAction(), redirected("/admin/login"));
+    t.mock.timers.tick(6001);
+    release.resolve();
+    if (boundary === "proxy") {
+      const denied = await pending;
+      assert.equal(denied.status, 307);
+      assert.equal(denied.headers.get("location"), "https://shop.invalid/admin/login");
+    } else {
+      await assert.rejects(pending, authError(401));
+    }
+    assert.deepEqual(commands.map(([op]) => op), ["SET", "EVAL", "DEL", "EVAL"]);
+  });
+}
+
+test("a 5000ms positive requires one new lookup and a 4999ms reply is fresh", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await login();
+  const owner = await requireAdminSession();
+  let reads = 0;
+  onAuthReply = () => t.mock.timers.tick(++reads === 1 ? 5000 : 4999);
+  const refreshed = await revalidateAdminIdentity(owner);
+  assert.deepEqual({ ...refreshed, verifiedAt: owner.verifiedAt }, owner);
+  assert.equal(refreshed.verifiedAt, Date.now() - 4999);
+  assert.equal(reads, 2);
+});
+
+test("two stale positive identity replies fail closed with a bounded 503", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await login();
+  const owner = await requireAdminSession();
+  let reads = 0;
+  onAuthReply = () => { reads++; t.mock.timers.tick(6001); };
+  await assert.rejects(readAdminIdentity(owner.id, owner.ownerHash), authError(503));
+  assert.equal(reads, 2);
+});
+
+test("delayed mismatches, expired sessions and revocations return 401 without retry", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await login();
+  const { id, ownerHash, expiresAt } = await requireAdminSession();
+  let reads = 0;
+  onAuthReply = () => { reads++; t.mock.timers.tick(6001); };
+  await assert.rejects(readAdminIdentity(randomUUID(), ownerHash), authError(401));
+  t.mock.timers.tick(expiresAt - Date.now() - 1);
+  await assert.rejects(readAdminIdentity(id, ownerHash), authError(401));
+  records.clear();
+  await assert.rejects(readAdminIdentity(id, ownerHash), authError(401));
+  assert.equal(reads, 3);
 });
 
 test("Redis errors fail closed without redirecting, setting cookies or exposing diagnostics", async () => {

@@ -1,9 +1,11 @@
 import { normalizeUIMessageStreamParts } from "@ai-sdk/workflow";
-import { readUIMessageStream, UIMessageStreamError, type UIMessageChunk } from "ai";
+import { isToolUIPart, safeValidateUIMessages, readUIMessageStream, UIMessageStreamError, type UIMessageChunk } from "ai";
 import { getRun } from "workflow/api";
 import { WorkflowWorldError } from "workflow/errors";
 import type { AdminUIMessage } from "./admin-agent";
 import { adminSnapshot, AdminStreamOverflowError, createAdminReplayStream, RESPONSE_ERROR } from "./admin-http";
+import { createAdminTools } from "./admin-tools";
+import { adminToolNames } from "./admin-contract";
 import { finishAdminTurn, type AdminTurnContext } from "./admin-session";
 
 export async function finalizeAdminTurn(context: AdminTurnContext & { runId: string }, failed: boolean): Promise<"completed" | "failed"> {
@@ -36,7 +38,9 @@ export async function finalizeAdminTurn(context: AdminTurnContext & { runId: str
       },
       async cancel() { await chunks.return(undefined); },
     });
-    for await (const snapshot of readUIMessageStream<AdminUIMessage>({ stream, terminateOnError: true })) message = snapshot;
+    for await (const snapshot of readUIMessageStream<AdminUIMessage>({ stream, terminateOnError: true })) {
+      message = structuredClone(snapshot);
+    }
     if (!failed && message?.parts.some(part => (part.type === "text" || part.type === "reasoning") && part.state === "streaming")) {
       throw new Error("Incomplete response history.");
     }
@@ -46,7 +50,19 @@ export async function finalizeAdminTurn(context: AdminTurnContext & { runId: str
       throw new Error("Response history could not be saved.");
     }
     state = "failed";
-    message = { id: context.assistantId, role: "assistant", parts: [{ type: "text", text: RESPONSE_ERROR }] };
+    const parts: AdminUIMessage["parts"] = [];
+    const tools = createAdminTools({ id: context.authId, ownerHash: context.ownerHash });
+    for (const part of message?.parts ?? []) {
+      if (!isToolUIPart(part) || part.state !== "output-available" || part.preliminary ||
+          !adminToolNames.some(name => part.type === `tool-${name}`)) continue;
+      const validated = await safeValidateUIMessages<AdminUIMessage>({
+        messages: [{ id: context.assistantId, role: "assistant", parts: [part] }], tools,
+      });
+      if (validated.success) parts.push(...validated.data[0].parts.filter(candidate =>
+        candidate.type === part.type && isToolUIPart(candidate) &&
+        candidate.state === "output-available" && !candidate.preliminary));
+    }
+    message = { id: context.assistantId, role: "assistant", parts: [...parts, { type: "text", text: RESPONSE_ERROR }] };
   }
   if (state === "failed" && message) {
     // A part can end before the turn fails. Keep it out of future model input.

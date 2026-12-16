@@ -21,15 +21,8 @@ export async function authorizeAdminRequest(request: Request) {
   return requireAdminSession(request);
 }
 
-// A successful but slow reply can contain an old identity snapshot. Retry once
-// before treating verification as unavailable; never mint freshness on arrival.
-export async function revalidateAdminIdentity(owner: AdminOwner) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const startedAt = Date.now();
-    const identity = await readAdminIdentity(owner.id, owner.ownerHash);
-    if (Date.now() - startedAt < 5000) return identity;
-  }
-  throw new AdminAuthError(503);
+export function revalidateAdminIdentity(owner: AdminOwner) {
+  return readAdminIdentity(owner.id, owner.ownerHash);
 }
 
 export function ownedAdminSession(owner: AdminOwner, id: string | null) {

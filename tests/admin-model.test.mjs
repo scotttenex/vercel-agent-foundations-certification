@@ -63,6 +63,36 @@ globalThis.fetch = async (url, init) => {
   return Response.json({ result: runtime.revoked ? null : JSON.stringify({ id: owner.id, expiresAt: Date.now() + 60000 }) });
 };
 
+function revokeDuringLookup(t, targetRead) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (...args) => {
+    const reply = await fetch(...args);
+    if (runtime.authReads === targetRead) {
+      runtime.revoked = true;
+      t.mock.timers.tick(6001);
+    }
+    return reply;
+  });
+}
+
+for (const method of ["doStream", "doGenerate"]) {
+  test(`${method} rejects a pre-logout reply held for 6001ms before provider dispatch`, async t => {
+    runtime.fail = false;
+    revokeDuringLookup(t, 1);
+    await assert.rejects(new AdminModel(owner)[method]({ prompt: [] }), { message: "Admin access expired." });
+    assert.equal(runtime.calls, 0);
+    assert.equal(runtime.authReads, 2);
+  });
+}
+
+test("a delayed positive on the real SDK retry cannot authorize another provider dispatch", async t => {
+  revokeDuringLookup(t, 3); // prepareStep, first provider attempt, retry
+  await assert.rejects(createAdminAgent(owner).stream({ messages }), /Admin access expired/);
+  assert.equal(runtime.calls, 1);
+  assert.equal(runtime.authReads, 4);
+});
+
 test("the real SDK retries transient model failures with a fresh authorization check", async () => {
   const result = await createAdminAgent(owner).stream({ messages });
   assert.ok(!("error" in result));

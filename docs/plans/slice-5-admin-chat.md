@@ -45,3 +45,14 @@ Regression coverage includes delayed request bodies, admission, reconciliation a
 ## Limits
 
 This remains assignment-grade shared-password employee access, not individual staff accounts. Already dispatched work cannot be undone by logout, but subsequent reads/model steps and HTTP access require current authorization. Sandbox arithmetic, cross-tool joins/rates/rankings, bash execution and persistent memory remain Slices 6–7. Store read-only access does not imply changing inventory, tickets or refunds. New code does not rewrite existing repository history.
+
+
+## Second follow-up review fixes
+
+The shared identity lookup returns a server-only `verifiedAt` timestamp for the successful lookup start; streams use it directly so a fresh retry opens delivery without an extra lookup. It applies the same bounded freshness policy to page/HTTP authentication and each durable model/tool dispatch: a positive Redis reply must be less than five seconds old from lookup start, one stale reply is retried, and two stale replies fail closed with 503.
+
+Attached-run verification no longer awaits a recovery wake. Restore, replay and duplicate submissions can inspect terminal status and return independently. Recovery wakes use a ten-second deadline; an undispatched claim has a separate ten-second cleanup budget tracked through request completion. The caller retains its exact claim ID across lost acknowledgements. Initial reader wakes share the same error handling and bounded lifetime as polling wakes, including permanent ownership failures. Dispatched or ambiguous SDK resumes keep their 60-second throttle; deadlines cannot cancel an already dispatched SDK operation. If cleanup itself fails, the throttle remains the bounded fallback.
+
+Deterministic framing failures retain validated completed tools from an immutable last-good snapshot with an explicit failure notice. Interrupted prose and incomplete or preliminary tools stay out of subsequent model input. Existing storage bounds and finalization identity remain unchanged.
+
+Regression tests cover delayed pre-logout identity replies at initial authentication, proxy, provider retry and store-read boundaries; stalled initial restore/replay/duplicate wake delivery; lost claim acknowledgements and exact-ID cleanup lifetime/deadlines; and completed tool preservation across malformed later framing. All 443 repository tests passed. TypeScript, JavaScript parser checks, `git diff --check`, and an isolated production build passed (52 steps, three workflows). The build used a local store fixture without live store, Gateway or Redis access; live smoke was not repeated. Independent follow-up code review returned `APPROVE` and architecture returned `CLEAR` after the deadline regressions were verified. No lint script or configuration is installed. No new dependency, environment variable, HTTP schema or Redis migration is required.

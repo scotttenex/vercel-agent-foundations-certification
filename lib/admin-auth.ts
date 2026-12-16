@@ -6,7 +6,7 @@ import { hash, sessionKey } from "./shopping-session";
 
 export const ADMIN_COOKIE_NAME = "admin_auth";
 export const ADMIN_SESSION_SECONDS = 24 * 60 * 60;
-export type AdminIdentity = { id: string; ownerHash: string; expiresAt: number };
+export type AdminIdentity = { id: string; ownerHash: string; expiresAt: number; verifiedAt: number };
 
 export class AdminAuthError extends Error {
   readonly status: 401 | 503;
@@ -21,7 +21,7 @@ export class AdminAuthError extends Error {
 const digestPattern = /^[a-f0-9]{64}$/;
 const identityKey = (ownerHash: string) => `shipshop:admin:auth:${hash(sessionKey(ownerHash))}`;
 
-async function redis(command: string[]): Promise<unknown> {
+async function redis(command: string[], signal?: AbortSignal): Promise<unknown> {
   const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !token) throw new AdminAuthError(503);
@@ -32,7 +32,7 @@ async function redis(command: string[]): Promise<unknown> {
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify(command),
       cache: "no-store",
-      signal: AbortSignal.timeout(10000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
     });
     if (!response.ok) throw new AdminAuthError(503);
     const payload = await response.json();
@@ -52,10 +52,10 @@ export async function issueAdminToken(): Promise<string> {
   return token;
 }
 
-async function readByHash(ownerHash: string): Promise<AdminIdentity> {
+async function lookupIdentity(ownerHash: string, signal?: AbortSignal): Promise<Omit<AdminIdentity, "verifiedAt">> {
   if (!process.env.ADMIN_PASSWORD) throw new AdminAuthError(503);
   // As in shopping-session, route reads to the primary so logout is immediately visible.
-  const raw = await redis(["EVAL", "return redis.call('GET', KEYS[1])", "1", identityKey(ownerHash)]);
+  const raw = await redis(["EVAL", "return redis.call('GET', KEYS[1])", "1", identityKey(ownerHash)], signal);
   if (raw === null) throw new AdminAuthError(401);
   if (typeof raw !== "string") throw new AdminAuthError(503);
 
@@ -68,16 +68,30 @@ async function readByHash(ownerHash: string): Promise<AdminIdentity> {
   if (typeof record?.id !== "string" || !record.id || !Number.isSafeInteger(record.expiresAt)) {
     throw new AdminAuthError(503);
   }
-  if (record.expiresAt <= Date.now()) throw new AdminAuthError(401);
   return { id: record.id, ownerHash, expiresAt: record.expiresAt };
 }
 
+async function readByHash(ownerHash: string, expectedId?: string, signal?: AbortSignal): Promise<AdminIdentity> {
+  // A slow positive reply can predate logout. Measure from lookup start and
+  // retry only a stale, otherwise valid identity.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    signal?.throwIfAborted();
+    const startedAt = Date.now();
+    const identity = await lookupIdentity(ownerHash, signal);
+    signal?.throwIfAborted();
+    const now = Date.now();
+    if (identity.expiresAt <= now || (expectedId !== undefined && identity.id !== expectedId)) {
+      throw new AdminAuthError(401);
+    }
+    if (now - startedAt < 5000) return { ...identity, verifiedAt: startedAt };
+  }
+  throw new AdminAuthError(503);
+}
+
 // Durable steps recheck the saved identity without receiving the bearer cookie.
-export async function readAdminIdentity(id: string, ownerHash: string): Promise<AdminIdentity> {
+export async function readAdminIdentity(id: string, ownerHash: string, signal?: AbortSignal): Promise<AdminIdentity> {
   if (!id || typeof ownerHash !== "string" || !digestPattern.test(ownerHash)) throw new AdminAuthError(401);
-  const identity = await readByHash(ownerHash);
-  if (identity.id !== id) throw new AdminAuthError(401);
-  return identity;
+  return readByHash(ownerHash, id, signal);
 }
 
 export async function requireAdminSession(request?: Request): Promise<AdminIdentity> {

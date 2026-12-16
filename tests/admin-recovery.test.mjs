@@ -78,6 +78,8 @@ globalThis.fetch = async (url, init) => {
   if (next && (records.get(target) ?? "") === previous) {
     if (runtime.dropAttach && JSON.parse(next).turns.ask?.state === "running") throw Error("sensitive storage detail");
     records.set(target, next);
+    if (JSON.parse(next).turns.ask?.wake && runtime.onWakeWrite) await runtime.onWakeWrite();
+    if (runtime.dropWakeReply && JSON.parse(next).turns.ask?.wake) { runtime.dropWakeReply = false; throw Error("lost wake claim acknowledgement"); }
   }
   return Response.json({ result: records.get(target) ?? "" });
 };
@@ -87,7 +89,7 @@ beforeEach(async () => {
   records.clear();
   Object.assign(runtime, {
     runs: new Map(), hooks: new Map(), starts: [], lookups: [], offsets: [], wakes: [], after: [],
-    authReads: 0, conversationReads: 0, unavailable: false, dropAttach: false, lostReply: false,
+    onWakeWrite: undefined, dropWakeReply: false, authReads: 0, conversationReads: 0, unavailable: false, dropAttach: false, lostReply: false,
     admissionWait: undefined, exchangeWait: undefined, controllers: [], onAuthReply: undefined, authReplyWait: undefined, authWait: undefined, authUnavailable: false, statusWait: undefined,
     state: "completed", parts: raw, open: false, tail: undefined, tailFailure: false, tailWait: undefined, cancellations: 0,
     async start(flow, [history, context], { hook }) {
@@ -356,6 +358,7 @@ test("disconnect cancels the reader, while duplicate readers share the pending o
   run.createdAt = new Date(Date.now() - 61000);
   const readers = await Promise.all([request(streamPath(s.id)), request(streamPath(s.id)), request("", body(s))]);
   for (const reader of readers) assert.equal(reader.status, 200);
+  await setImmediate(); // Recovery is independent of response delivery.
   assert.equal(runtime.wakes.length, 1);
   assert.equal(runtime.wakes[0].runId, "run-1");
   const openReaders = runtime.cancellations;
@@ -685,6 +688,8 @@ test("a stalled wake cannot delay revocation or schedule further wake attempts",
   t.mock.timers.tick(5000);
   await setImmediate();
   assert.ok((await output).every(c => c.type === "start" || c.type === "start-step"));
+  t.mock.timers.tick(10000); // A dispatched, stalled wake reaches its bounded deadline.
+  await setImmediate();
   await Promise.all(runtime.after.map(cb => cb()));
   wait.resolve();
   await setImmediate();
@@ -762,6 +767,7 @@ for (const ending of ["logout", "disconnect"]) {
     const reconnect = new AbortController();
     const next = await request(streamPath(s.id), undefined, { signal: reconnect.signal });
     assert.equal(next.status, 200);
+    await setImmediate();
     assert.equal(runtime.wakes.length, 1, "an unused claim cannot throttle reconnect");
     reconnect.abort();
     await chunks(next);
@@ -946,6 +952,8 @@ test("a stalled wake does not delay terminal status or response completion", { t
   t.mock.timers.tick(1000);
   await setImmediate();
   assert.equal((await output).at(-1).type, "finish");
+  t.mock.timers.tick(10000); // A dispatched, stalled wake reaches its bounded deadline.
+  await setImmediate();
   await Promise.all(runtime.after.map(cb => cb()));
   wait.resolve();
   await setImmediate();
@@ -976,6 +984,347 @@ test("a permanent wake ownership failure ends the stream instead of retrying", {
   t.mock.timers.tick(15000);
   await setImmediate();
   assert.equal(lookups, 1);
-  await denied(await request(streamPath(s.id)), 404);
+  const replay = await request(streamPath(s.id));
+  const replayOutput = chunks(replay);
+  await setImmediate();
+  t.mock.timers.tick(5000); await setImmediate();
+  assert.equal((await replayOutput).filter(c => c.type === "error").length, 1);
   await Promise.all(runtime.after.map(cb => cb()));
 });
+
+
+for (const boundary of ["restore", "replay", "duplicate"]) {
+ test(`initial ${boundary} proceeds while an attached wake is stalled`, { timeout: 3000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "pending";
+  runtime.open = true;
+  const first = new AbortController();
+  const initial = await request("", body(s), { signal: first.signal });
+  first.abort();
+  await chunks(initial);
+  const run = runtime.runs.get("run-1");
+  run.createdAt = new Date(Date.now() - 61000);
+  const wait = Promise.withResolvers();
+  runtime.resumeHook = async hook => { runtime.wakes.push(hook); await wait.promise; };
+  const controller = new AbortController();
+  t.after(() => { controller.abort(); wait.resolve(); });
+  const pending = boundary === "restore" ? request(sessionPath(s.id))
+    : boundary === "replay" ? request(streamPath(s.id), undefined, { signal: controller.signal })
+    : request("", body(s), { signal: controller.signal });
+  await setImmediate();
+  run.state = "completed";
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  const response = await pending;
+  assert.equal(response.status, 200);
+  if (boundary !== "restore") await chunks(response);
+  assert.equal((await restore(s)).lastTurnState, "completed");
+  assert.equal(runtime.starts.length, 1);
+  wait.resolve();
+  await Promise.all(runtime.after.map(cb => cb()));
+ });
+}
+
+test("a committed wake claim with a lost acknowledgement is released before immediate reconnect", async t => {
+  const s = await create();
+  runtime.state = "pending";
+  runtime.open = true;
+  const first = new AbortController();
+  const initial = await request("", body(s), { signal: first.signal });
+  first.abort(); await chunks(initial);
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  runtime.dropWakeReply = true;
+  await restore(s);
+  await Promise.all(runtime.after.map(cb => cb()));
+  assert.equal(runtime.wakes.length, 0);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const replay = await request(streamPath(s.id), undefined, { signal: controller.signal });
+  await setImmediate();
+  assert.equal(runtime.wakes.length, 1);
+  controller.abort(); await chunks(replay);
+  await Promise.all(runtime.after.map(cb => cb()));
+});
+
+test("completed tools survive a later malformed tool frame and remain available to follow-ups", async () => {
+  const s = await create();
+  runtime.parts = [...raw.slice(0, 8), { type: "tool-input-delta", id: "missing-start", delta: "{}" }];
+  await chunks(await request("", body(s)));
+  const saved = await restore(s);
+  assert.equal(saved.lastTurnState, "failed");
+  const assistant = saved.messages.at(-1);
+  assert.equal(assistant.parts.filter(p => p.type === "tool-getAllCategories").length, 1);
+  assert.ok(assistant.parts.some(p => p.type === "text" && p.state === "streaming" && /try again/i.test(p.text)));
+  assert.deepEqual(await restore(s), saved);
+  runtime.parts = raw;
+  await chunks(await request("", body(saved, user("follow"))));
+  const prior = runtime.starts[1].history.find(m => m.id === assistant.id);
+  assert.ok(prior.parts.some(p => p.type === "tool-getAllCategories"));
+  assert.ok(!prior.parts.some(p => p.type === "text" || p.type === "reasoning"));
+});
+
+
+for (const boundary of ["hook", "dispatch"]) {
+ test(`a stalled ${boundary} has a bounded recovery lifetime and late replies cannot start another wake`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { wakeAdminRun } = await import("../lib/admin-wake.ts");
+  const s = await create();
+  runtime.state = "pending"; runtime.open = true;
+  const controller = new AbortController();
+  const initial = await request("", body(s), { signal: controller.signal });
+  controller.abort(); await chunks(initial);
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const saved = await sessions.readAdminSession({ id: s.id, authId: owner.id, ownerHash: owner.ownerHash });
+  const wait = Promise.withResolvers();
+  const lookup = runtime.getHookByToken.bind(runtime);
+  if (boundary === "hook") runtime.getHookByToken = async token => { await wait.promise; return lookup(token); };
+  else runtime.resumeHook = async hook => { runtime.wakes.push(hook); await wait.promise; };
+  const recovery = wakeAdminRun(saved, saved.turns.ask);
+  const rejected = assert.rejects(recovery, /deadline/i);
+  await setImmediate();
+  t.mock.timers.tick(10000); await setImmediate();
+  await rejected;
+  const expected = boundary === "hook" ? 0 : 1;
+  assert.equal(runtime.wakes.length, expected);
+  wait.resolve(); await setImmediate();
+  assert.equal(runtime.wakes.length, expected);
+  const current = await sessions.readAdminSession(saved);
+  assert.equal(Boolean(current.turns.ask.wake), boundary === "dispatch", "only dispatched/ambiguous work remains throttled");
+ });
+}
+
+test("disconnect lifetime includes cleanup of a delayed committed claim", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create();
+  runtime.state = "pending"; runtime.open = true; runtime.parts = [];
+  const controller = new AbortController();
+  const output = chunks(await request("", body(s), { signal: controller.signal }));
+  await setImmediate();
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  const wait = Promise.withResolvers();
+  let written = false;
+  runtime.onWakeWrite = async () => { written = true; await wait.promise; };
+  t.mock.timers.tick(5000); await setImmediate();
+  assert.equal(written, true);
+  controller.abort(); await output;
+  let finished = false;
+  const cleanup = Promise.all(runtime.after.map(cb => cb())).then(() => { finished = true; });
+  await setImmediate(); assert.equal(finished, false, "request lifetime must retain pending claim cleanup");
+  runtime.onWakeWrite = undefined;
+  wait.resolve(); await cleanup;
+  assert.equal(runtime.wakes.length, 0);
+  const saved = await restore(s);
+  await setImmediate();
+  assert.equal(saved.activeTurn.runId, "run-1");
+  assert.equal(runtime.wakes.length, 1, "the released claim permits immediate recovery");
+});
+
+test("cleanup has its own total deadline when the claim acknowledgement never arrives", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { wakeAdminRun } = await import("../lib/admin-wake.ts");
+  const s = await create(); runtime.state = "pending"; runtime.open = true;
+  const controller = new AbortController();
+  const initial = await request("", body(s), { signal: controller.signal });
+  controller.abort(); await chunks(initial);
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const saved = await sessions.readAdminSession({ id: s.id, authId: owner.id, ownerHash: owner.ownerHash });
+  const wait = Promise.withResolvers();
+  runtime.onWakeWrite = () => wait.promise;
+  let done = false;
+  const recovery = wakeAdminRun(saved, saved.turns.ask).catch(() => { done = true; });
+  await setImmediate();
+  t.mock.timers.tick(10000); await setImmediate();
+  assert.equal(done, false);
+  t.mock.timers.tick(10000); await setImmediate();
+  await recovery;
+  assert.equal(done, true);
+  assert.equal(runtime.wakes.length, 0);
+  runtime.onWakeWrite = undefined; wait.resolve(); await setImmediate();
+  assert.equal(runtime.wakes.length, 0, "late acknowledgement cannot initiate a wake");
+});
+
+
+for (const boundary of ["restore", "replay", "duplicate"]) {
+ test(`initial ${boundary} also stays responsive during a stalled hook lookup`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create(); runtime.state = "pending"; runtime.open = true;
+  const controller = new AbortController();
+  const initial = await request("", body(s), { signal: controller.signal });
+  controller.abort(); await chunks(initial);
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  const wait = Promise.withResolvers();
+  const lookup = runtime.getHookByToken.bind(runtime);
+  runtime.getHookByToken = async token => { await wait.promise; return lookup(token); };
+  const current = new AbortController();
+  const response = boundary === "restore" ? await request(sessionPath(s.id))
+    : boundary === "replay" ? await request(streamPath(s.id), undefined, { signal: current.signal })
+    : await request("", body(s), { signal: current.signal });
+  assert.equal(response.status, 200);
+  current.abort(); if (boundary !== "restore") await chunks(response);
+  t.mock.timers.tick(20000); await setImmediate();
+  await Promise.all(runtime.after.map(cb => cb()));
+  wait.resolve(); await setImmediate();
+  assert.equal(runtime.wakes.length, 0);
+ });
+}
+
+test("a failed initial wake is handled while its response stream stays open", async t => {
+  const s = await create(); runtime.state = "pending"; runtime.open = true;
+  const first = new AbortController();
+  const initial = await request("", body(s), { signal: first.signal });
+  first.abort(); await chunks(initial);
+  runtime.runs.get("run-1").createdAt = new Date(Date.now() - 61000);
+  runtime.resumeHook = async () => { throw Error("sensitive wake transport error"); };
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const response = await request(streamPath(s.id), undefined, { signal: controller.signal });
+  await setImmediate(); await setImmediate();
+  assert.equal(response.status, 200);
+  // node:test treats any unhandled rejection as a failure before after() runs.
+  controller.abort(); await chunks(response);
+  await Promise.all(runtime.after.map(cb => cb()));
+});
+
+
+test("framing recovery keeps valid tools while rejecting invalid completed output and incomplete calls", async () => {
+  const s = await create();
+  const invalid = { toolName: "getAllCategories", toolCallId: "invalid", input: {} };
+  runtime.parts = [
+    ...raw.slice(0, 8),
+    { type: "tool-call", ...invalid },
+    { type: "tool-result", ...invalid, output: { categories: "invalid output" }, writeId: "invalid-result" },
+    { type: "tool-call", toolName: "getAllCategories", toolCallId: "unfinished", input: {} },
+    { type: "tool-input-delta", id: "missing-start", delta: "{}" },
+  ];
+  await chunks(await request("", body(s)));
+  const saved = await restore(s);
+  assert.equal(saved.lastTurnState, "failed");
+  const tools = saved.messages.at(-1).parts.filter(p => p.type === "tool-getAllCategories");
+  assert.deepEqual(tools.map(p => p.toolCallId), ["categories"]);
+  assert.equal(tools[0].state, "output-available");
+  runtime.parts = raw;
+  await chunks(await request("", body(saved, user("follow"))));
+  assert.ok(runtime.starts[1].history.some(m => m.parts.some(p => p.toolCallId === "categories")));
+});
+
+
+test("schema validation cannot retain a malformed static tool as a dynamic tool", async () => {
+  const s = await create();
+  const bad = { toolName: "getProductDetails", toolCallId: "bad", input: {} };
+  runtime.parts = [...raw.slice(0, 7), { type: "tool-call", ...bad },
+    { type: "tool-result", ...bad, output: { product: null, stock: null, notice: "missing" } },
+    { type: "model-call-end" }, { type: "tool-input-delta", id: "missing-start", delta: "{}" }];
+  await chunks(await request("", body(s)));
+  const saved = await restore(s);
+  assert.equal(saved.lastTurnState, "failed");
+  assert.ok(!saved.messages.at(-1).parts.some(p => p.type === "dynamic-tool"));
+  runtime.parts = raw;
+  await chunks(await request("", body(saved, user("follow"))));
+  assert.ok(runtime.starts[1].history.some(m => m.parts.some(p => p.toolCallId === "categories")));
+});
+
+for (const boundary of ["createdAt", "authorization"]) {
+ test(`a reader wake deadline includes its ${boundary} preflight`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create(); runtime.state = "pending"; runtime.open = true; runtime.parts = [];
+  const controller = new AbortController();
+  const output = chunks(await request("", body(s), { signal: controller.signal }));
+  await setImmediate();
+  const wait = Promise.withResolvers();
+  const run = runtime.runs.get("run-1");
+  if (boundary === "createdAt") Object.defineProperty(run, "createdAt", { get: () => wait.promise });
+  else { run.createdAt = new Date(Date.now() - 61000); runtime.authWait = wait; }
+  t.mock.timers.tick(5000); await setImmediate();
+  controller.abort(); await output;
+  let done = false;
+  const lifetime = Promise.all(runtime.after.map(cb => cb())).then(() => { done = true; });
+  t.mock.timers.tick(20000); await setImmediate();
+  assert.equal(done, true);
+  await lifetime;
+  wait.resolve(new Date(Date.now() - 61000)); await setImmediate();
+  assert.equal(runtime.wakes.length, 0);
+ });
+}
+
+
+test("a fresh authorization retry releases data using the successful lookup start", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create(); runtime.state = "running"; runtime.open = true; runtime.parts = [];
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const response = await request("", body(s), { signal: controller.signal });
+  const seen = [];
+  const output = (async () => { for await (const item of parseJsonEventStream({ stream: response.body, schema: uiMessageChunkSchema })) seen.push(item.value); })();
+  await setImmediate();
+  const wait = Promise.withResolvers();
+  let reads = 0;
+  runtime.onAuthReply = async () => {
+    if (++reads > 2) await wait.promise;
+    else if (reads === 1) t.mock.timers.setTime(Date.now() + 5001);
+  };
+  t.mock.timers.setTime(Date.now() + 5000);
+  for (const part of raw) runtime.controllers.at(-1).enqueue(part);
+  await setImmediate(); await setImmediate();
+  assert.ok(seen.some(part => part.type === "tool-output-available"), "the fresh second lookup must open delivery");
+  assert.equal(reads, 2);
+  runtime.onAuthReply = undefined; wait.resolve(); controller.abort(); await output;
+});
+
+
+for (const boundary of ["replay", "duplicate"]) {
+ test(`an initial ${boundary} ownership mismatch remains an error when the run completes before the next wake poll`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const s = await create(); runtime.state = "pending"; runtime.open = true;
+  const first = new AbortController();
+  const initial = await request("", body(s), { signal: first.signal });
+  first.abort(); await chunks(initial);
+  const run = runtime.runs.get("run-1"); run.createdAt = new Date(Date.now() - 61000);
+  runtime.getHookByToken = async token => ({ token, runId: "foreign-run" });
+  const controller = new AbortController(); t.after(() => controller.abort());
+  const response = boundary === "replay" ? await request(streamPath(s.id), undefined, { signal: controller.signal })
+    : await request("", body(s), { signal: controller.signal });
+  const output = chunks(response);
+  await setImmediate();
+  run.state = "completed";
+  t.mock.timers.tick(1000); await setImmediate();
+  const received = await output;
+  assert.equal(received.filter(p => p.type === "error").length, 1);
+  assert.equal(runtime.wakes.length, 0);
+  await Promise.all(runtime.after.map(cb => cb()));
+ });
+}
+
+
+for (const boundary of ["status", "first guard", "second guard", "identity reply"]) {
+ test(`late ${boundary} replies cannot start I/O after the recovery deadline`, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const { wakeAdminRun } = await import("../lib/admin-wake.ts");
+  const s = await create(); runtime.state = "pending"; runtime.open = true;
+  const controller = new AbortController();
+  const initial = await request("", body(s), { signal: controller.signal });
+  controller.abort(); await chunks(initial);
+  const run = runtime.runs.get("run-1");
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const saved = await sessions.readAdminSession({ id: s.id, authId: owner.id, ownerHash: owner.ownerHash });
+  const wait = Promise.withResolvers();
+  let createdReads = 0; let guardReads = 0;
+  Object.defineProperty(run, "createdAt", { get() { createdReads++; return new Date(Date.now() - 61000); } });
+  if (boundary === "status") Object.defineProperty(run, "status", { get: () => wait.promise });
+  if (boundary === "identity reply") runtime.onAuthReply = () => wait.promise;
+  const canWake = async () => {
+    guardReads++;
+    if ((boundary === "first guard" && guardReads === 1) || (boundary === "second guard" && guardReads === 2)) return wait.promise;
+    return true;
+  };
+  const wake = wakeAdminRun(saved, saved.turns.ask, canWake);
+  const rejected = assert.rejects(wake, /deadline/i);
+  await setImmediate();
+  t.mock.timers.tick(10000); await setImmediate(); await rejected;
+  const counts = [createdReads, runtime.authReads, runtime.lookups.length, runtime.wakes.length];
+  wait.resolve(boundary === "status" ? "pending" : true); await setImmediate(); await setImmediate();
+  assert.deepEqual([createdReads, runtime.authReads, runtime.lookups.length, runtime.wakes.length], counts);
+ });
+}

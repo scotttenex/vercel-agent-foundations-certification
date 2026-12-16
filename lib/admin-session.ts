@@ -52,7 +52,7 @@ end
 return current
 `;
 
-async function exchange(ref: AdminConversation, previous = "", next = "", expiresAt = 0): Promise<string> {
+async function exchange(ref: AdminConversation, previous = "", next = "", expiresAt = 0, signal?: AbortSignal): Promise<string> {
   const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
   const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
   if (!url || !token) throw new AdminSessionError(503);
@@ -60,7 +60,7 @@ async function exchange(ref: AdminConversation, previous = "", next = "", expire
     const response = await fetch(url, {
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify(["EVAL", adminSessionScript, "1", adminSessionKey(ref), previous, next, String(expiresAt)]),
-      cache: "no-store", signal: AbortSignal.timeout(10000),
+      cache: "no-store", signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
     });
     if (!response.ok) throw new AdminSessionError(503);
     const payload = await response.json();
@@ -95,15 +95,17 @@ export async function readAdminSession(ref: AdminConversation) {
   return owned(ref, await exchange(ref));
 }
 
-async function update(ref: AdminConversation, apply: (session: AdminSession) => void) {
-  let raw = await exchange(ref);
+async function update(ref: AdminConversation, apply: (session: AdminSession) => void, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  let raw = await exchange(ref, "", "", 0, signal);
   for (let attempt = 0; attempt < 8; attempt++) {
+    signal?.throwIfAborted();
     const session = owned(ref, raw);
     apply(session);
     const next = JSON.stringify(session);
     if (next === raw) return session;
     if (Buffer.byteLength(next) > 1048576) throw new AdminSessionError(413);
-    raw = await exchange(ref, raw, next, session.expiresAt);
+    raw = await exchange(ref, raw, next, session.expiresAt, signal);
     if (raw === next) return session;
   }
   throw new AdminSessionError(503);
@@ -153,22 +155,21 @@ export function attachAdminRun(context: AdminTurnContext, runId: string) {
   return update(context, session => { bindRun(session, context, runId); });
 }
 
-export async function claimAdminWake(context: AdminTurnContext, runId: string) {
-  const id = randomUUID();
+export async function claimAdminWake(context: AdminTurnContext, runId: string, id = randomUUID(), signal?: AbortSignal) {
   const saved = await update(context, session => {
     const turn = matchingTurn(session, context);
     if (turn.runId !== runId || session.activeMessageId !== turn.messageId || turn.state !== "running") return;
     const at = Date.now();
     if (!turn.wake || at - turn.wake.at >= 60000) turn.wake = { id, at };
-  });
+  }, signal);
   return saved.turns[context.messageId].wake?.id === id ? id : false;
 }
 
-export function releaseAdminWake(context: AdminTurnContext, runId: string, claimId: string) {
+export function releaseAdminWake(context: AdminTurnContext, runId: string, claimId: string, signal?: AbortSignal) {
   return update(context, session => {
     const turn = matchingTurn(session, context);
     if (turn.runId === runId && turn.state === "running" && turn.wake?.id === claimId) delete turn.wake;
-  });
+  }, signal);
 }
 
 export function failUnadmittedAdminTurn(context: AdminTurnContext) {
