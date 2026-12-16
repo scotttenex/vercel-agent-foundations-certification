@@ -1,23 +1,30 @@
-import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
-import { ADMIN_COOKIE_NAME, ADMIN_PASSWORD } from "@/lib/admin-auth";
+import { NextResponse, type NextRequest } from "next/server";
+import { ADMIN_COOKIE_NAME, AdminAuthError, requireAdminSession } from "@/lib/admin-auth";
 
-export function proxy(request: NextRequest) {
+export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
-
-  if (pathname.startsWith("/admin/login")) {
-    return NextResponse.next();
+  if (pathname !== "/admin/login" && pathname !== "/admin/login/") {
+    try {
+      await requireAdminSession(request);
+    } catch (error) {
+      if (error instanceof AdminAuthError && error.status === 401) {
+        return NextResponse.redirect(new URL("/admin/login", request.url), request.method === "POST" ? 303 : 307);
+      }
+      return new NextResponse("Admin authentication is temporarily unavailable.", {
+        status: 503,
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
   }
 
-  const cookie = request.cookies.get(ADMIN_COOKIE_NAME)?.value;
-  if (cookie === ADMIN_PASSWORD) {
-    return NextResponse.next();
+  const response = NextResponse.next();
+  if (request.method === "POST") {
+    // Next's action cookie store deduplicates by name, even for different paths.
+    // Expire the legacy path separately without masking the token needed by logout.
+    const secure = process.env.NODE_ENV === "production" ? "; Secure" : "";
+    response.headers.append("Set-Cookie", `${ADMIN_COOKIE_NAME}=; Path=/admin; Max-Age=0; HttpOnly; SameSite=Lax${secure}`);
   }
-
-  const url = request.nextUrl.clone();
-  url.pathname = "/admin/login";
-  url.search = "";
-  return NextResponse.redirect(url);
+  return response;
 }
 
 export const config = {

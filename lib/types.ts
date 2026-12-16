@@ -239,7 +239,7 @@ export interface Return {
     id: string;
     total: number;
     status: string;
-  };
+  } | null;
 }
 
 export interface RefundPreauthorization {

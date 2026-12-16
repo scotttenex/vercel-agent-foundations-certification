@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test, { beforeEach } from "node:test";
+
+const moduleURL = new URL("../lib/admin-session.ts", import.meta.url);
+const hooks = registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL === moduleURL.href && specifier === "./shopping-session") {
+    return { url: new URL("./shopping-session.ts", moduleURL).href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+const {
+  AdminSessionError, adminSessionKey, adminSessionScript, createAdminConversation, readAdminSession, publicAdminSession,
+  reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake, releaseAdminWake,
+} = await import(moduleURL);
+hooks.deregister();
+
+const records = new Map();
+const unavailable = "internal storage failure";
+let lostWrite;
+let owner;
+beforeEach(() => {
+  records.clear();
+  lostWrite = false;
+  owner = { id: crypto.randomUUID(), ownerHash: "d".repeat(64), expiresAt: Date.now() + 60000 };
+  process.env.KV_REST_API_URL = "https://redis.invalid";
+  process.env.KV_REST_API_TOKEN = "offline";
+});
+
+// Only stub Redis' atomic compare-and-set. Run all state transitions and
+// serialization against the actual adapter, including conflicting snapshots.
+globalThis.fetch = async (url, init) => {
+  const [command, script, count, key, previous, next, expiresAt] = JSON.parse(init.body);
+  assert.deepEqual([url, init.method, init.cache, command, script, count],
+    [process.env.KV_REST_API_URL, "POST", "no-store", "EVAL", adminSessionScript, "1"]);
+  assert.match(key, /^shipshop:admin:chat:[a-f0-9]{64}$/);
+  if (next && (records.get(key) ?? "") === previous) {
+    assert.equal(Number(expiresAt), JSON.parse(next).expiresAt);
+    records.set(key, next);
+    if (lostWrite) { lostWrite = false; throw new Error(unavailable); }
+  }
+  return Response.json({ result: records.get(key) ?? "" });
+};
+
+const status = code => error => error instanceof AdminSessionError && error.status === code && !error.message.includes(unavailable);
+const user = (id = "request", text = "Show sales") => ({ role: "user", id, parts: [{ type: "text", text }] });
+const answer = (id, text = "Sales data") => ({ role: "assistant", id, parts: [{ type: "text", text }] });
+function context(session) {
+  const { id, authId, ownerHash, activeMessageId: messageId } = session;
+  return { id, authId, ownerHash, messageId, assistantId: session.turns[messageId].assistantId, runId: "run-" + session.revision };
+}
+
+test("each conversation is bound to the login and secret hash with a fixed expiry and a minimal projection", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const a = await createAdminConversation(owner);
+  const b = await createAdminConversation(owner);
+  assert.notEqual(a.id, b.id);
+  assert.deepEqual(publicAdminSession(a), {
+    id: a.id, revision: 0, messages: [], expiresAt: owner.expiresAt,
+    interruptedAssistantIds: [], activeTurn: undefined, lastTurnState: undefined,
+  });
+  for (const forged of [{ ...a, authId: b.id }, { ...a, ownerHash: "b".repeat(64) }]) {
+    await assert.rejects(readAdminSession(forged), status(404));
+    records.set(adminSessionKey(forged), records.get(adminSessionKey(a)));
+    await assert.rejects(readAdminSession(forged), status(404));
+    await assert.rejects(reserveAdminTurn(forged, 0, user()), status(404));
+  }
+  t.mock.timers.tick(100);
+  const reserved = await reserveAdminTurn(a, 0, user());
+  assert.equal(reserved.expiresAt, owner.expiresAt);
+  assert.equal((await readAdminSession(b)).revision, 0);
+  t.mock.timers.tick(60000);
+  await assert.rejects(readAdminSession(a), status(404));
+  await assert.rejects(finishAdminTurn(context(reserved), undefined, "failed"), status(404));
+  await assert.rejects(createAdminConversation(owner), status(401));
+});
+
+test("competing tabs and duplicate retries reserve one message, run and assistant across lost write replies", async () => {
+  const conversation = await createAdminConversation(owner);
+  lostWrite = true;
+  await assert.rejects(reserveAdminTurn(conversation, 0, user()), status(503));
+  const retries = await Promise.all(Array.from({ length: 8 }, () => reserveAdminTurn(conversation, 0, user())));
+  assert.equal(new Set(retries.map(s => s.turns.request.assistantId)).size, 1);
+  assert.deepEqual(retries[0].messages, [user()]);
+  assert.equal(retries[0].revision, 1);
+  const turn = context(retries[0]);
+  await assert.rejects(reserveAdminTurn(conversation, 0, user("request", "changed")), status(409));
+  await assert.rejects(reserveAdminTurn(conversation, 1, user("busy")), status(409));
+  const bindings = await Promise.allSettled(["run-1", "run-2"].map(id => attachAdminRun(turn, id)));
+  assert.equal(bindings.filter(b => b.status === "fulfilled").length, 1);
+  turn.runId = (await readAdminSession(turn)).turns.request.runId;
+  await assert.rejects(failUnadmittedAdminTurn(turn), status(409));
+  await assert.rejects(finishAdminTurn({ ...turn, runId: "foreign" }, undefined, "completed"), status(409));
+  await assert.rejects(finishAdminTurn({ ...turn, assistantId: "foreign" }, undefined, "failed"), status(409));
+  await assert.rejects(finishAdminTurn(turn, answer("foreign"), "completed"), status(409));
+  const wakes = await Promise.all(Array.from({ length: 8 }, () => claimAdminWake(turn, turn.runId)));
+  assert.equal(wakes.filter(Boolean).length, 1);
+  const message = answer(turn.assistantId);
+  message.parts.push({ type: "tool-getAllCategories", state: "output-available", input: {}, output: { categories: [] } });
+  lostWrite = true;
+  await assert.rejects(finishAdminTurn(turn, message, "completed"), status(503));
+  const saved = await finishAdminTurn(turn, answer(turn.assistantId, "rewrite"), "failed");
+  assert.deepEqual(saved.messages, [user(), message]);
+  assert.equal(saved.lastTurnState, "completed");
+  assert.equal(saved.revision, 2);
+  assert.equal(saved.activeMessageId, undefined);
+  assert.equal(await claimAdminWake(turn, turn.runId), false);
+  assert.deepEqual(await reserveAdminTurn(conversation, 0, user()), saved);
+  await assert.rejects(attachAdminRun(turn, "new-run"), status(409));
+  await assert.rejects(reserveAdminTurn(saved, 0, user("stale")), status(409));
+  await assert.rejects(reserveAdminTurn(saved, 2, user(turn.assistantId)), status(409));
+  const tabs = await Promise.allSettled(["first", "second"].map(id => reserveAdminTurn(saved, 2, user(id))));
+  assert.equal(tabs.filter(t => t.status === "fulfilled").length, 1);
+  assert.equal(tabs.find(t => t.status === "rejected").reason.status, 409);
+});
+
+test("finalization before attachment is immutable, even with a prototype-shaped message ID", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user("__proto__")));
+  const results = await Promise.all(Array.from({ length: 6 }, (_, i) =>
+    finishAdminTurn(turn, answer(turn.assistantId, String(i)), "completed")));
+  assert.equal(new Set(results.map(r => r.messages[1].parts[0].text)).size, 1);
+  const attached = await attachAdminRun(turn, turn.runId);
+  assert.equal(attached.revision, 2);
+  assert.equal(attached.turns.__proto__.state, "completed");
+  await assert.rejects(attachAdminRun(turn, "replacement"), status(409));
+  const stranded = context(await reserveAdminTurn(session, 2, user("constructor")));
+  await assert.rejects(attachAdminRun(stranded, turn.runId), status(409));
+  await failUnadmittedAdminTurn(stranded);
+  await assert.rejects(attachAdminRun(stranded, "late"), status(409));
+  await assert.rejects(finishAdminTurn(stranded, undefined, "failed"), status(409));
+});
+
+test("oversized responses release the turn with a bounded interrupted assistant and preserve admission limits", async () => {
+  const session = await createAdminConversation(owner);
+  for (const parts of [[{ type: "text", text: "a".repeat(262145) }], Array(101).fill({ type: "text", text: "part" })]) {
+    const { revision } = await readAdminSession(session);
+    const turn = context(await reserveAdminTurn(session, revision, user("msg" + revision)));
+    const saved = await finishAdminTurn(turn, { ...answer(turn.assistantId), parts }, "completed");
+    assert.equal(saved.lastTurnState, "failed");
+    assert.equal(saved.activeMessageId, undefined);
+    assert.equal(saved.messages.at(-1).parts.length, 1);
+    assert.ok(saved.messages.at(-1).parts[0].text.length < 100);
+    assert.ok(publicAdminSession(saved).interruptedAssistantIds.includes(turn.assistantId));
+  }
+  const large = context(await reserveAdminTurn(session, 4, user("large")));
+  await finishAdminTurn(large, answer(large.assistantId, "a".repeat(131072)), "completed");
+  await assert.rejects(reserveAdminTurn(session, 6, user("extra")), status(413));
+  assert.equal((await readAdminSession(session)).revision, 6);
+});
+
+
+test("wake release requires the exact claim identity and cannot clear a later owner", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  owner.expiresAt = Date.now() + 120000;
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  await attachAdminRun(turn, turn.runId);
+  const first = await claimAdminWake(turn, turn.runId);
+  assert.equal(typeof first, "string");
+  await releaseAdminWake(turn, turn.runId, "wrong-claim");
+  assert.equal(await claimAdminWake(turn, turn.runId), false);
+  t.mock.timers.tick(60000);
+  const second = await claimAdminWake(turn, turn.runId);
+  assert.equal(typeof second, "string");
+  assert.notEqual(first, second);
+  await releaseAdminWake(turn, turn.runId, first);
+  assert.equal(await claimAdminWake(turn, turn.runId), false);
+  await releaseAdminWake(turn, turn.runId, second);
+  assert.equal(typeof await claimAdminWake(turn, turn.runId), "string");
+});

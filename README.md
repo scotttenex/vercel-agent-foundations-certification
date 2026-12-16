@@ -6,7 +6,7 @@ We are adding **two separate assistants to this existing shop**: a shopping assi
 
 - Start with [the assignment explained simply](docs/ASSIGNMENT.md): what we are building, the requirements to demonstrate, and a suggested build order.
 - Follow [local setup](docs/SETUP.md) for prerequisites, environment variables, and the first checks.
-- The storefront and chat shells come from Vercel's starter. Shopping chat streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Redis saves conversation history so refresh and reconnect can recover the same run. Full-order returns run in a separate background workflow with visible progress. Admin, sandbox computation, and memory follow later.
+- The storefront and chat shells come from Vercel's starter. Shopping chat streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Redis saves conversation history so refresh and reconnect can recover the same run. Full-order returns run in a separate background workflow with visible progress. The protected admin chat investigates support, returns, inventory and sales with read-only tools. Sandbox computation and memory follow later.
 - `origin` points to [our certification repository](https://github.com/scotttenex/vercel-agent-foundations-certification), connected to the existing `tenex/vercel-agent-foundations-certification` Vercel project. The source template is [Vercel's certification shop starter](https://github.com/vercel-partner-solutions/vercel-certification-shop).
 
 The checklist is derived from the assignment supplied in this conversation. It is not an official weighted scoring rubric. The starter notes below describe the upstream template.
@@ -16,7 +16,7 @@ A Next.js e-commerce app used as the hands-on project for the [Vercel Agent Foun
 The repo has two layers:
 
 1. **A working storefront** — products, search, product pages, cart, promotions, and categories, backed by the live Vercel Swag Store API. There is no local product or cart database; reads happen in Server Components and mutations go through Server Actions, so the deployment-protection secret never reaches the client.
-2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable catalog tools. Catalog results render as product cards and rich detail content. Cookie-owned Redis history and an authorized stream endpoint support recovery. The return tool admits an independent workflow and displays its current status without blocking the next chat turn. Admin chat remains a starter stub.
+2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable catalog tools. Catalog results render as product cards and rich detail content. Cookie-owned Redis history and an authorized stream endpoint support recovery. The return tool admits an independent workflow and displays its current status without blocking the next chat turn. Employee chat uses a separate durable workflow and opaque, revocable sessions. See [Slice 5](docs/plans/slice-5-admin-chat.md).
 
 ## Tech stack
 
@@ -50,6 +50,7 @@ Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking a
 | `AI_GATEWAY_API_KEY` | Optional (local) | Vercel AI Gateway API key. Not needed when linked to a Vercel project via `vercel link` / OIDC. |
 | `KV_REST_API_URL` | Yes | Managed Redis REST URL, injected by the connected Vercel Marketplace integration. |
 | `KV_REST_API_TOKEN` | Yes | Server-only Redis write token. The read-only token cannot update chat history. |
+| `ADMIN_PASSWORD` | Yes for employee login | Server-only assignment password. Configure privately; no source default. |
 | `SHOPPING_REDIS_NAMESPACE` | No | Isolate integration fixtures. Defaults to the Vercel environment and, for previews, a hash of the Git branch. |
 | `NEXT_PUBLIC_SITE_URL` | No | Public site URL used for metadata. Defaults to `http://localhost:3000`. |
 

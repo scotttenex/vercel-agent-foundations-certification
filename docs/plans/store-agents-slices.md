@@ -83,6 +83,8 @@ Implementation and verification: [Slice 4 notes](slice-4-background-returns.md).
 
 ## Slice 5 — protected durable admin conversation and complete read-only tools
 
+Implementation and current evidence: [Slice 5 notes](slice-5-admin-chat.md). Slice 4 landed in PR #5; this slice starts from merged `main` at `ae32ea8`.
+
 **Outcome:** Signed-in employees ask operational questions with fresh records, follow-ups and visible tool results; public users cannot access them.
 **Scope:** `app/api/admin/chat/route.ts`, `lib/workflows/admin-chat-flow.ts`, `components/admin-agent-chat.tsx`, separate admin agent/tool exports; existing auth/actions/proxy as needed. Reuse `lib/api.ts:410–534` and `lib/types.ts`.
 **Prerequisites:** Slice 1's verified workflow pattern. Audit/fix starter password/session handling before exposing admin tools; keep values server-side and validate authentication independently on API routes and run access. Do not trust a client role, prompt, or proxy alone.
