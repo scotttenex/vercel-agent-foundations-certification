@@ -1,0 +1,62 @@
+# Sandbox runtime evidence
+
+The admin workspace uses the linked project's immutable ID, deployment environment, actual Preview branch, and optional fixture override. It uses named persistent Vercel Sandbox 5.2.0 and a Redis REST compare-and-set claim. Workspace metadata has no chat-session expiry. Tool receipts use the conversation, login, message, assistant, run, and tool-call binding. Status and historical detail reads use Redis and the deployment's local identity information. Memory is shared across authorized logins in the same store environment. An open conversation uses its preloaded context and refreshes its own context after a confirmed save.
+
+## Lifecycle and file memory
+
+A provider effect consumes its durable dispatch permission before transport. The owning attempt verifies the claim again before it sends. The injected SDK transport caches the first bounded response or error for that effect, so SDK retries cannot resend it. A later attempt can reconcile the exact provider lineage without acquiring another dispatch permission for the consumed intent.
+
+First provisioning uses the recorded creation tag and initial session. Reopen uses `Sandbox.get({ name, resume: false })` for inspection and a separate recorded `Sandbox.get({ name, resume: true })` for the verified parent. Subsequent filesystem and command work stays on the bound session. The workspace keeps the two latest created snapshots with no expiry.
+
+The saved-memory file is root-owned with mode `0600` in a root-only directory. Saves atomically rename a sibling file that includes the revision and operation receipt. The writing session stops to create a snapshot. A separately bound verification session reloads that checkpoint and records the read witness before stopping. Redis adopts the verification session's current successor and stores the terminal tool receipt independently of chat streaming. Reads and calculations advance the current snapshot with the same protected memory digest and revision.
+
+Generated commands use a new numeric Linux identity inside private mount and PID namespaces. The chroot exposes read-only runtime binaries, only the selected read-only artifacts, and private scratch. The application installs its report helper and manifest outside the generated script path. The session uses deny-all egress and receives no application credentials.
+
+## Live Development evidence
+
+Run the isolated smoke with Node 24 and the linked Development environment.
+
+```sh
+node --env-file=.env.local scripts/smoke-sandbox.mjs
+node --env-file=.env.local scripts/smoke-sandbox.mjs command-limits
+node --env-file=.env.local scripts/smoke-sandbox.mjs resume-timeout
+node --env-file=.env.local scripts/smoke-sandbox.mjs create-timeout
+node --env-file=.env.local scripts/smoke-sandbox.mjs parallel-processes
+```
+
+| Check | Observed result |
+| --- | --- |
+| Provision, save, replay, and process restart | Isolated workspace `shipshop-admin-4a71717aac51ffb103cc93b13f02296fe79d1989` initialized empty. Revision 1 committed, replay returned the same receipt, and a fresh Node process recalled the saved preference at revision 3 after two distinct parallel saves. |
+| Stop accepted, response dropped | The calculation completed after the app reconciled the exact stopped session and its current snapshot. The probe injected one lost stop response. |
+| Retention and pinned defaults | The stopped workspace inspection returned persistent filesystem, deny-all network, a 300,000 ms session timeout, two created snapshots without expiry, and older entries marked deleted. |
+| Accepted create, lost response, provider timeout | A fresh process with a new login matched the creation tag and initial session in workspace `shipshop-admin-58485941ff567fbffeb65a973a5f95274e1a5e2d`. It verified empty memory and committed revision 1 on its first save. Across the two processes, one create reached the provider. |
+| Accepted resume, lost response, provider timeout | The original login was revoked and a retry with that login was denied. The provider showed one new stopped session sourced from the recorded parent. A fresh login verified that session's successor and recalled revision 1 in workspace `shipshop-admin-769613c718d5a233a048d470c3db04aa7fd4a4fa`. Its in-flight record predated the added prior-session field. Recovery resolved that ID from the retained parent snapshot. |
+| First operation from two Node processes | The processes converged on workspace `shipshop-admin-fe834a908a35ebf0bfaac19cc5073088a268ff96`. One create reached the provider. Both preferences were present at revision 2. |
+| Command exit and output bounds | The command-limit probe captured exit 17 and its stderr, bounded a 150,000-byte write, and captured exit 124 from the in-sandbox deadline in 28,840 ms. A provider-only deadline initially returned an unconfirmed exit during the bounded lookup, so the implementation uses a 28-second in-sandbox timeout below the 30-second provider backstop. |
+| Linux isolation and report execution | The generated command computed 42 inside the jail and could not see the protected memory path or host process tree. The selected-input check saw only its nominated artifact, with a read-only input directory. A different run's handle was refused. The installed helpers returned the fixture's 10% return ratio and 3 units in stock. The historical read returned the stored ratio. A repeat smoke also verified that the server-side artifact registry returns the selected handle for its owning run and rejects that handle from another run. |
+
+Two provider details affected the implementation. The live sessions endpoint accepts page limits up to 50, so pagination uses pages of 50 under a 1,000-session inspection ceiling. The Node 24 image resolved `chroot` outside the initially selected fixed system path, so the trusted wrapper resolves it using a fixed system search path. [Vercel Sandbox JavaScript SDK](https://vercel.com/docs/sandbox/sdk/javascript)
+
+## Fault tests and boundaries
+
+The lifecycle tests use the installed Sandbox SDK with a synthetic provider and Redis CAS. They cover lost first-create and resume responses, a revoked login followed by recovery of a timed-out session, accepted verification-stop loss, a dispatch CAS whose reply and first read-back are lost, accepted detached launch with a missing command ID, read-only status, parallel saves, a missing known environment, an expired name-based claim, and a stale pinned worker. Transport tests count actual outbound calls through the SDK for network loss, HTTP 429, and several 5xx responses. They also exercise an oversized unterminated NDJSON record before parsing. Memory tests cover normalization, prior receipt replay, file corruption, and both entry and receipt limits. The workspace quarantines a confirmed file mismatch so repeated attempts cannot advance the snapshot pointer and evict earlier checkpoints.
+
+If the provider cannot establish a unique current checkpoint or reconcile a consumed name-based intent, the workspace remains unavailable. The protocol depends on operator lifecycle changes coordinating with the same claim and on Sandbox returning the exact committed filesystem snapshots. A catastrophic loss of those checkpoints requires separate operator recovery. Missing snapshots, corrupted files, and the stale-worker race were exercised with fault injection rather than forced in the live provider. The proof also leaves operator-driven older-checkpoint recovery and catastrophic VM/storage failures outside the live probe matrix. The isolated Development workspaces retain their final checkpoints for inspection.
+
+## Application qualification — 2026-12-16
+
+The feature branch starts from merged PR #6 (`066c9fb`). Local execution uses Node 24.15.0, pnpm 12.18.0 and the existing lockfile; no package was added or upgraded. The linked Vercel project's configured runtime was aligned to Node 24.
+
+| Check | Evidence |
+| --- | --- |
+| Automated suite | `pnpm test`: 525 passed, zero failed. `pnpm typecheck` and `pnpm build` passed. There is no configured lint command. |
+| Deployment packaging | Admin chat and Workflow flow/webhook function traces include `lib/admin-analysis-helper.mjs`. Known active credential values were absent from `.next/static` client output. |
+| Real store reads | `smoke:admin`: inventory, product follow-up, all back-office tools and anonymous denial passed. `smoke:catalog`: category discovery, two catalog pages and details/stock passed. |
+| Real calculation and recall | `SMOKE_BASE_URL=http://localhost:3105 pnpm smoke:admin-analysis`: both versioned reports completed in Sandbox, historical details were read without recalculation, a preference committed, and a new conversation recalled it without a save/tool lookup. The Development fixture namespace was `cert-admin-e2e-20261216`. |
+| Shopping recovery | `SHOPPING_SMOKE_URL=http://localhost:3105 pnpm smoke:recovery`: tool and text disconnections, same-run replay, duplicate/stale submissions and canonical reload passed. |
+| Responsive calculation cards | Chromium fixtures at 320 and 375 pixels verified contained code scrolling, 44-pixel controls, retry and cancellation. Component tests cover terminal states, escaped output, memory acknowledgments and report paging. This is bounded UI evidence, not a complete assistive-technology audit. |
+| Independent review | Integration and lifecycle reviews approved after regressions for failed-read history, transient replay reads, rejected memory input, status pagination, interrupted save verification, post-read authorization and retained command exits. Memory argument suppression is checked at every reconnect cursor, including a missing start frame. |
+
+The known-value credential scan found no active credential in current tracked/unignored source. The current `ADMIN_PASSWORD` does occur in older starter history; rotate it and redeploy before publishing this private repository. This scan checks the available active credential values, not every possible historical credential.
+
+The primary Production storefront returned anonymous HTTP 200; the alternate team deployment alias redirected to Vercel authentication. Those observations concern the existing Production revision and do not prove this feature's deployment or final reviewer route. The repository remains private. Publication, credential rotation, assigned return-backend scope, final reviewed Production deployment, Academy completions and certification portal submission remain release work. No new store mutation was needed for these Sandbox checks.

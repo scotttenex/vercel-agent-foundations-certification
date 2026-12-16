@@ -1,0 +1,96 @@
+---
+type: ARCH
+created: 2026-12-16
+updated: 2026-12-16
+---
+
+# Store agents
+
+This document describes the implementation in this branch. [Setup](SETUP.md) owns operational commands; [runtime evidence](sandbox-runtime-evidence.md) distinguishes tested behavior from remaining release checks. The [completion plan](2-planning/2026-12-16-certification-completion/PLAN-certification-completion.md) is historical strategy, not the runtime contract.
+
+## Boundaries and flow
+
+```mermaid
+flowchart LR
+  C[Customer chat] --> SW[Shopping WorkflowAgent]
+  SW --> CT[Catalog and return tools]
+  CT --> API[Assigned store API]
+  CT --> RW[Independent return workflow]
+  E[Protected employee chat] --> AW[Admin WorkflowAgent]
+  AW --> RO[Read-only back-office and catalog tools]
+  RO --> API
+  RO --> F[Sanitized current-run artifacts]
+  AW --> VM[Named persistent Vercel Sandbox]
+  F --> VM
+  VM --> MEM[Protected memory file]
+  MEM --> PRE[Application preload]
+  PRE --> AW
+  AW --> GW[AI Gateway]
+  SW --> GW
+  R[Managed Redis] --> H[Owned chat history and operation ledger]
+  H --> C
+  H --> E
+  R --> L[Exclusive workspace coordination]
+  L --> VM
+```
+
+The existing storefront uses `lib/api.ts` and `lib/types.ts`. The customer agent has catalog reads and background returns. The employee agent has read-only support/returns/inventory/sales/catalog reads plus `bash`, `saveMemory` and `getAnalysisResult`. Neither registration is selected from browser-supplied role names. Application admin access is an opaque, revocable Redis-backed session, independently checked by pages, endpoints, model steps and protected tools.
+
+Both chats use AI SDK streaming and the provided AI Elements. `@ai-sdk/workflow` runs model calls and tool execution through compiled Workflow steps. Both models go through AI Gateway. Node-only file, credential, provider and coordination code stays behind step boundaries; generated code runs only in the VM.
+
+## Conversation ownership and recovery
+
+`lib/shopping-session.ts` and `lib/admin-session.ts` hold cookie-owned canonical UI messages and atomic turn reservations. Admin ownership includes the conversation, opaque login ID and owner hash. A turn associates stable user/assistant IDs with one Workflow run. A retry resolves that association; reconnect replays the existing stream. Browser refresh never resubmits the last request as a new task.
+
+Admin admission freezes its captured history, including tool receipts. Late reconciliation may repair the original assistant's exact tool-call slot without changing another run's admitted context. `lib/admin-completion.ts` validates outputs and repairs committed `bash`/`saveMemory` receipts from the ledger when a stream tail is absent. Unknown outcomes remain visible placeholders rather than fabricated success. Public session responses do not expose the private memory preload or credentials.
+
+The admin agent allows twelve model steps and serial tool execution. Its awaited input callback phase accounts for the entire accepted tool batch before execution. `lib/admin-tool-budget.ts` reserves space before effects and records bounded results before returning them. Analysis replies allow 24 KiB including retained trusted receipts, framing and failure notice; persisted history remains bounded to 128 KiB and 100 parts per message. Larger ordinary reads may require a separate lookup. Budget denial is serialized as a useful tool result rather than retried as a transient failure.
+
+## Source-backed calculation
+
+`lib/admin-artifacts.ts` turns successful checkpointed API results into immutable, sanitized artifacts through `lib/admin-analysis.ts`. Artifacts bind conversation/run/tool-call IDs, source kind, observation time, request filters, response window/currency and coverage. Full inputs are VM files; chat receives at most three whole rows and a 1.5 KiB preview. Customer identifiers and ticket text are not calculation inputs.
+
+Inventory traversal preserves product and explicit false filters, follows validated pages and detects repeated/mismatched pages. Bounds are 50 pages / 10,000 rows, ten artifacts / 4 MiB per run and 1 MiB per artifact. Capped returns, missing/conflicting rows and incomplete traversal produce honest coverage notices. Artifact IDs are server-derived; `bash` resolves only current conversation/run handles and checks their file digests.
+
+`lib/admin-analysis-helper.mjs` is copied into the Sandbox and executed against a versioned manifest. Production never invokes its calculation function on the application server. Report mode has two supported meanings:
+
+| Report | Calculation and limits |
+| --- | --- |
+| Return rate | Approved completed returned units divided by `unitsSold` for matching actual response windows. This is a period proxy, not a purchase-cohort probability; it may exceed 100%. Zero sales is undefined. Returns use their created-time window, so this does not follow purchase cohorts. |
+| Low-stock top sellers | Rank selected sales by units, take top N, then join current unfiltered inventory. Low stock is 1–5; zero is a stockout. Missing inventory is unknown, not ample stock. |
+
+Currency mismatches, zero/missing denominators, duplicate conflicts, filtered populations, result caps, time differences and coverage are preserved. Money stays integer cents with its currency. Deterministic full reports allow twenty rows / 8 KiB. A compact canonical result is at most 3 KiB; historical page reads contain at most three rows. Generic script mode is clearly exploratory and cannot claim the helper's verified report semantics.
+
+## Persistent workspace protocol
+
+`lib/admin-workspace-store.ts` derives one named workspace from the exact project/environment/actual Preview branch/fixture override tuple. Two Redis keys in the same hash slot atomically coordinate workspace metadata and the owning assistant's receipt book. Workspace lineage does not expire; receipt books have bounded retention, and the active claim retains unresolved evidence beyond chat expiry.
+
+`lib/admin-sandbox.ts` owns the lifecycle. An exclusive fenced claim records each create/resume/command/write/stop intent before provider dispatch. A one-shot grant is persisted before the send; `lib/admin-sandbox-transport.ts` caches that exact effect response/error so SDK retries cannot send it again. Read-only polling cannot obtain such a grant. Losing a reply is not permission to replay a write.
+
+Parent operations pin `currentSession()` and use that Session for commands, file checks and stop. Known workspaces are never replaced with a fresh empty environment. Recovery verifies exact source/current snapshot lineage and memory revision/digest witnesses. Save verification resumes the captured successor and checks the file's operation receipt; a stopped VM or remembered name alone is insufficient proof. Lost create/resume/stop, natural timeout and revoked owners settle through recorded evidence and authorized recovery, or remain explicitly uncertain.
+
+VM network access is deny-all, no service ports or application credentials are injected, and each command has a fresh restricted mount/process view, non-sudo UID, no capabilities and only its selected read-only inputs. Trusted parent operations alone touch `/var/lib/shipshop-admin/memory.json` and staged inputs. Per-command working state lives in `/dev/shm` and is removed only after the pinned command is terminal. Raw log traffic is limited before NDJSON parsing; decoded stdout/stderr are separately bounded. Commands have a 30-second deadline; sessions five minutes, operations three minutes and claims ten minutes. Serialization favors correctness over throughput; a busy workspace returns explicit guidance.
+
+## Shared memory
+
+`lib/admin-memory.ts` validates a versioned JSON file: twenty normalized keys, a 32 KiB file, an 8 KiB rendered context and sixty-four durable operation receipts. `saveMemory` upserts a key for an explicitly requested preference, correction or business context. Credential/customer-data guardrails supplement the model instructions. It does not save chat transcripts or operational totals. Capacity and schema failures are explicit; there is no automatic eviction or empty replacement.
+
+Application code loads the file before the first model call of each admin conversation and privately checkpoints the rendered context in that conversation. Later steps reuse that cache. Successful corrections refresh the private context; monotonic revision checks prevent older context replacing newer context. Memory is lower-priority business data, never authority over current tools or instructions. Fresh operational questions fetch current store records.
+
+Memory is shared across employees in one workspace. Logout expires chat access but does not erase store context. A saved acknowledgment follows the file write, completed snapshot, successor verification and durable operation receipt. Failure or uncertainty must not be presented as saved or empty.
+
+Memory tool arguments are suppressed from live and reconnect streams before cursor slicing. Cards display the confirmed key and revision. Valid arguments remain in the owned canonical operation record for recovery; rejected sensitive arguments are replaced before the budget retains them. The private conversation preload is never a session response.
+
+## Presentation and read-only status
+
+`components/admin-tool-result.tsx` preserves existing record cards and adds source previews. `components/admin-command-result.tsx` presents queued/running/failed/uncertain/completed execution, saved memory, compact report rows and a separate terminal calculation disclosure. Text/code uses escaped React content and internal scrolling. Pending reads stop on terminal results, unmount or authorization loss.
+
+`GET /api/admin/chat/operations` validates strict query fields and the owned canonical assistant/run, then reads only matching bounded receipts. It never creates, resumes, reconciles or kills provider work. Report details are explicitly requested pages through `getAnalysisResult`; provider IDs and full raw files are not browser responses. `getAnalysisResult` is historical and never refreshes facts or recalculates.
+
+## Deployment and failure limits
+
+Next.js 16 / React 19 / Node 24 run on the existing Vercel project with managed Redis, AI Gateway, Workflows and Sandbox. Environment values remain server-only. The report helper is included in function traces for admin and Workflow routes. There are no new service dependencies or packages for these slices.
+
+A transient store failure can retry inside its durable tool step. Confirmed return actions are reused; uncertain external effects do not repeat blindly. An ambiguous Sandbox dispatch remains uncertain until exact evidence resolves it. A missing/corrupt workspace blocks memory/calculation without preventing ordinary store reads. Generic command failure, output truncation, capacity limits and incomplete history remain visible.
+
+Code rollback does not reverse return effects or persistent memory. Preserve workspace coordination and files. Source publicity, anonymous reviewer access, assigned demo-return isolation, coursework and certification submission remain separate release gates recorded in the setup/evidence docs.

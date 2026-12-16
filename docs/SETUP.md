@@ -96,4 +96,32 @@ With the server running, `SMOKE_BASE_URL=http://localhost:3000 pnpm smoke:admin`
 
 ## Remaining work
 
-See [the slice plan](plans/store-agents-slices.md) and [the assignment checklist](ASSIGNMENT.md). Durable shopping chat, rich catalog UI and [refresh/reconnect recovery](plans/slice-3-shopping-recovery.md) are implemented. Background returns and protected read-only admin conversations are implemented; Sandbox computation and persistent memory remain. See [Slice 5](plans/slice-5-admin-chat.md). Make the repository public before submitting it.
+See [the slice plan](plans/store-agents-slices.md) and [the assignment checklist](ASSIGNMENT.md). Durable shopping chat, rich catalog UI and [refresh/reconnect recovery](plans/slice-3-shopping-recovery.md) are implemented. Background returns, protected admin conversations, Sandbox calculations and shared persistent memory are implemented. See [the architecture](ARCH-store-agents.md) and [runtime evidence](sandbox-runtime-evidence.md). Make the repository public only after the source review, and establish reviewer access before submitting.
+
+## Sandbox and memory
+
+Use the same Node 24 runtime locally and in Vercel project settings. The pinned Sandbox SDK uses a named persistent workspace. Sandbox needs Vercel project-scoped credentials; `AI_GATEWAY_API_KEY` only authenticates model calls. Standard local setup uses the privately pulled `VERCEL_OIDC_TOKEN`; deployments use runtime OIDC. CI may instead use server-only `VERCEL_TOKEN`, `VERCEL_PROJECT_ID` and `VERCEL_ORG_ID` (or `VERCEL_TEAM_ID`). Never pass these to the model or Sandbox command environment.
+
+Workspace identity includes project ID, Vercel environment, actual Preview Git branch, and any fixture override. Preview without `VERCEL_GIT_COMMIT_REF` fails closed. Use `SHOPPING_REDIS_NAMESPACE` only for isolated fixtures; changing it selects a different workspace rather than migrating saved context. All employees in the same workspace share memory. A new chat or logout does not erase it.
+
+Run a dev server with a unique `SHOPPING_REDIS_NAMESPACE` before `SMOKE_BASE_URL=http://localhost:3000 pnpm smoke:admin-analysis`: this app probe intentionally saves one test preference, verifies both reports and recalls the preference in a new conversation.
+
+`pnpm smoke:sandbox` creates an isolated Development workspace and calls the real paid Sandbox and Redis services. It checks calculations and memory checkpoint/recall; it does not mutate store records. The script prints only sanitized evidence and uses a fresh process for recall. Specialized failure modes are described in [runtime evidence](sandbox-runtime-evidence.md). Snapshot files persist after the VM stops; delete only the exact disposable fixture workspace when no longer needed. Never delete a known application workspace to resolve an unavailable-memory error.
+
+Calculation limits: 30-second commands, five-minute sessions, up to ten current-run artifacts / 4 MiB, 1 MiB per artifact, 50 inventory pages / 10,000 rows, 8 KiB generated script input, 64 KiB raw log traffic and 16 KiB decoded stdout/stderr. Canonical analysis replies are bounded to 24 KiB. Long results stay in the owned workspace ledger with small chat previews.
+
+Memory limits: 20 keys, 400 characters per value, 32 KiB file, 8 KiB rendered context and 64 committed save receipts. Correct a preference by updating its existing key. Capacity refusal, unknown write outcomes and unavailable/corrupt files are explicit; they are not reported as an empty store or successful save. Removing entries or rotating a full workspace is an operator migration, not a current chat capability.
+
+If the checkout has a `node_modules` symlink into another checkout, replace that symlink with a local frozen-lockfile install before building. Turbopack requires dependencies within its filesystem root.
+
+## Release checklist
+
+- Commit and review source; deploy the exact reviewed Git SHA through the existing Vercel connection.
+- Run tests, typecheck, build, focused live smokes and a clean-checkout install. There is no configured lint command.
+- Preserve `.env.local` and runtime artifacts outside Git. Review source/history and browser output for secret leakage before making the GitHub repository public.
+- The 2026-12-16 audit found the current `ADMIN_PASSWORD` in older starter history, although current source contains no active credential value. Rotate that server-only value and redeploy before repository publication; do not publish or rewrite history as part of opening this private PR.
+- Verify the supplied backend is an authorized demo target before widening return access. Preserve `/admin` authentication even when configuring reviewer access.
+- Prove the storefront is usable by an anonymous reviewer and the protected admin login is usable through the supported review route. Current SSO settings may prevent this.
+- Complete the AI SDK, Workflow Foundations and Sandbox Academy courses, then submit from the certification project page. These account steps are separate from engineering verification.
+
+Rolling back code does not roll back persistent memory or completed return effects. Preserve the named workspace and its lineage; do not combine a code rollback with deletion or replacement of its Redis coordination records.

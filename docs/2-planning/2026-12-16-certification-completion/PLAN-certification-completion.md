@@ -13,7 +13,7 @@ Finish the Store Agents assignment by extending the existing application with in
 
 In plain language: **the employee assistant must calculate from actual store records, remember useful business context next time, and show enough evidence that a reviewer can trust both behaviors.** The customer assistant is already implemented and needs regression verification rather than a replacement.
 
-This is the **intense** branch of `$create-plan`. It is a proposal, not a claim that the remaining features work. No feature implementation, project configuration change, merge, publication, or cloud resource creation is part of authoring this package.
+This package was authored using the **intense** branch of `$create-plan`. The proposal and discovery baseline below are historical. Implementation evidence and remaining release gates are recorded in the execution log and [runtime evidence](../../sandbox-runtime-evidence.md); the proposal itself is not proof that a feature works.
 
 ## Baseline and sources of authority
 
@@ -170,3 +170,9 @@ No Linear resources have been created or linked. After Scott accepts the proposa
 | 2026-12-16 | Existing repo uses managed Redis and has no `ARCH-*` or Terraform files | Reuse Redis coordination; no new storage service; architecture closeout at C6 |
 | 2026-12-16 | Independent hostile review approved the complete package against `67104c2`; no unresolved blocker or important planning findings | Planning review gate cleared; C1 live proof and account/release gates remain execution work, not claimed results |
 | 2026-12-16 | `tenex plan validate PLAN-certification-completion` passed with no diagnostics; 63 local file links resolve and document checks pass | Package validated locally; no app test, runtime proof or implementation completion is claimed by these documentation checks |
+| 2026-12-16 | User requested implementation on a new PR; PR #6 exact head passed checks and landed as `066c9fb` | C0 base established; feature branch `tenex/sandbox-analysis-memory` created from updated `main` |
+| 2026-12-16 | Local frozen-lockfile install and project Node 24 alignment; live lifecycle probes cover named persistence, process restart, two processes, lost create/resume/stop responses, deadlines and output bounds | C1 recipe proven within the recorded matrix; destructive/catastrophic provider failures remain fault-test evidence, not live claims |
+| 2026-12-16 | Source artifacts, two versioned Sandbox reports, command/status cards, durable operation repair, protected file memory and mandatory private preload implemented | C2–C4 code delivered together because calculation and memory share one lifecycle and canonical replay contract; no new package or storage service |
+| 2026-12-16 | 525 automated tests, typecheck and production build pass; real admin/catalog/recovery probes and both report/new-conversation-memory demos pass; independent integration and lifecycle reviews approve after fixes | C5 has local/runtime evidence; exact feature deployment qualification is recorded separately in the PR rather than inferred from these checks |
+| 2026-12-16 | README/setup/assignment maps updated and `docs/ARCH-store-agents.md` created; primary Production home returned anonymous 200 while alternate alias requires Vercel authentication | C6 documentation prepared; source publicity, demo-return scope, final Production SHA/demos, coursework and portal submission remain explicit release gates |
+| 2026-12-16 | Known-value source scan found no active credential in current source; the current admin password occurs in older starter history | Keep the repository private for this PR; rotate the server-side password and redeploy before publication. Do not expose the value or rewrite history as part of feature delivery |
