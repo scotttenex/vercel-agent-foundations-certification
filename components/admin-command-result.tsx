@@ -85,7 +85,7 @@ function ReportRows({ report }: { report: ReportPreview }) {
             <>
               <p>Sales rank {row.rank} · {row.soldUnits} units sold</p>
               <p>{row.stock !== null && `${row.stock} in stock · `}{rowStatuses[row.status]}</p>
-              {row.updatedAt && <p className="text-muted-foreground">Observed <time dateTime={row.updatedAt}>{row.updatedAt}</time></p>}
+              {row.updatedAt && <p className="text-muted-foreground">Record updated <time dateTime={row.updatedAt}>{row.updatedAt}</time></p>}
             </>
           )}
         </li>
@@ -100,15 +100,17 @@ function ReportSummary({ report }: { report: ReportPreview }) {
       <h4 className="font-medium">{reportLabels[report.request.kind]}</h4>
       {"outcome" in report ? (
         <p>Approved, completed returned units divided by units sold in the same reporting window. Returns can relate to earlier purchases.</p>
-      ) : <p>Current inventory for the top {report.request.topN} products by units sold.</p>}
+      ) : <p>Inventory observations for the top {report.request.topN} products by units sold.</p>}
       {"outcome" in report && report.outcome !== "calculated" && (
         <p>{report.outcome === "window_mismatch" ? "The source windows differ, so a rate is unavailable." : "A rate is unavailable for this returns selection."}</p>
       )}
       <ul className="space-y-1 text-muted-foreground">
         {report.sources.map(source => (
           <li key={source.sourceKind}>
-            {analysisSourceLabels[source.sourceKind]} · {source.coverage.fetchedCount} fetched · {source.responseWindow
-              ? <AnalysisWindow window={source.responseWindow} /> : "Inventory observations"}
+            {analysisSourceLabels[source.sourceKind]} · {source.coverage.fetchedCount} fetched
+            {source.responseWindow && <> · <AnalysisWindow window={source.responseWindow} /></>}
+            {" · "}{source.fetchedAt
+              ? <>Observed <time dateTime={source.fetchedAt}>{source.fetchedAt}</time></> : "Observation time unavailable"}
           </li>
         ))}
       </ul>
@@ -122,9 +124,10 @@ function ReportSummary({ report }: { report: ReportPreview }) {
 
 export function AdminHistoricalAnalysisResult({ output }: { output: unknown }) {
   const result = getAnalysisResultOutputSchema.safeParse(output);
-  if (!result.success || result.data.status === "unavailable") {
+  if (!result.success) {
     return <p role="status" className="text-sm">Historical calculation unavailable.</p>;
   }
+  if (result.data.status === "unavailable") return <p role="status" className="text-sm">{result.data.message}</p>;
   const { report } = result.data;
   return (
     <section aria-label="Historical calculation" className={cardClass}>
@@ -240,8 +243,9 @@ function RetryButton({ children, onClick }: { children: ReactNode; onClick: () =
 function CalculationDetails({ scope, showReportSummary }: { scope: AdminOperationScope; showReportSummary: boolean }) {
   const [page, setPage] = useState(1);
   const { data, error, loading, retry } = useOperationRead(scope.access ? `${operationUrl(scope)}&page=${page}` : undefined, false, scope.onAccessLost);
-  const report = data?.analysis?.status === "historical" ? data.analysis.report : undefined;
-  const expectedRows = report ? Math.min(3, report.availableRowCount - (page - 1) * 3) : 0;
+  const analysis = data?.analysis;
+  const report = analysis?.status === "historical" ? analysis.report : undefined;
+  const nextPage = analysis?.page === page ? analysis.nextPage : undefined;
   return (
     <div className="min-w-0 space-y-3 border-t pt-3" aria-busy={loading}>
       {loading && <p role="status">Loading calculation details…</p>}
@@ -253,18 +257,17 @@ function CalculationDetails({ scope, showReportSummary }: { scope: AdminOperatio
       {data && !data.operation && <p role="status">Calculation details are unavailable for this result.</p>}
       {data?.operation?.command && <CodeBlock label="Executed command" value={data.operation.command} />}
       {data?.operation && <CommandOutput output={data.operation} />}
-      {data?.analysis?.status === "unavailable" && <p role="status">Report rows are unavailable.</p>}
+      {analysis?.status === "unavailable" && <p role="status">{analysis.message}</p>}
       {report && <>
         {showReportSummary && <ReportSummary report={report} />}
         <ReportRows report={report} />
-        {report.shownRowCount < expectedRows && <p>The display limit omitted {expectedRows - report.shownRowCount} rows from this page.</p>}
       </>}
-      {(page > 1 || (data?.analysis?.status === "historical" && data.analysis.nextPage !== undefined)) && (
+      {(page > 1 || nextPage !== undefined) && (
         <nav aria-label="Report pages" className="flex flex-wrap items-center gap-2">
           {page > 1 && <RetryButton onClick={() => setPage(page - 1)}>Previous rows</RetryButton>}
           <span role="status">Page {page}</span>
-          {data?.analysis?.status === "historical" && data.analysis.nextPage === page + 1 && (
-            <RetryButton onClick={() => setPage(page + 1)}>Next rows</RetryButton>
+          {nextPage !== undefined && (
+            <RetryButton onClick={() => setPage(nextPage)}>Next rows</RetryButton>
           )}
         </nav>
       )}

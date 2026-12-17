@@ -241,3 +241,35 @@ test("a rejected sensitive operation retains only its safe placeholder in canoni
   assert.deepEqual(result.messages.at(-1).parts[0].input,retainedInput);
   assert.ok(!JSON.stringify(result).includes(input.text));
 });
+
+test("projection still fails for accepted tools without results and untrusted error frames", async () => {
+  const context = await turn();
+  await save(context);
+  await reserve(context, "save");
+  await recordAdminToolOutput(context, "save", savedOutput);
+  const budget = (await readAdminSession(context)).toolBudget;
+  const savePart = { type: "tool-saveMemory", toolCallId: "save", state: "output-available", input: memoryInput, output: savedOutput };
+  const errorPart = { type: "tool-getSupportTickets", toolCallId: "rejected", state: "output-error", input: null, errorText: "private tool error" };
+  const project = (parts, value = budget) => projectAdminToolTurn(context.assistantId, value, assistant(context, parts), "completed");
+  const corrected = project([savePart, errorPart]);
+  assert.equal(corrected.state, "completed");
+  assert.deepEqual(corrected.message.parts, [savePart]);
+  for (const part of [
+    { ...errorPart, type: "dynamic-tool", toolName: "unknown" },
+    { ...errorPart, providerExecuted: true },
+    { ...errorPart, toolCallId: "" },
+    { ...errorPart, errorText: undefined },
+    { ...errorPart, input: {} },
+    { ...errorPart, state: "input-available" },
+  ]) {
+    const final = project([savePart, part]);
+    assert.equal(final.state, "failed");
+    assert.doesNotMatch(JSON.stringify(final.message), /private tool error/);
+  }
+  await acceptAdminToolInput(context, "getSupportTickets", "lookup", {});
+  await reserve(context, "lookup");
+  const accepted = (await readAdminSession(context)).toolBudget;
+  assert.equal(project([savePart], accepted).state, "failed");
+  assert.equal(project([savePart, { ...errorPart, toolCallId: "lookup" }], accepted).state, "failed");
+  assert.equal(project([{ ...errorPart, type: "dynamic-tool", toolName: "unknown", toolCallId: "save" }]).state, "failed");
+});

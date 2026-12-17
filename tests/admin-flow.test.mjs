@@ -154,6 +154,10 @@ test("unavailable memory is distinct from empty and does not prevent fresh store
   await adminChatFlow([user],context);
   assert.ok(runtime.settings.instructions.includes('"status":"unavailable"'));
   assert.equal(runtime.storeReads,1);
+  runtime.loadedMemory={status:"loaded",context:"New context from the file.",revision:2};
+  await adminChatFlow([user],{...context,messageId:"next",assistantId:"next-assistant"});
+  assert.equal(runtime.memoryLoads,1);
+  assert.ok(runtime.settings.instructions.includes('"status":"unavailable"'));
 });
 
 for (const finishReason of ["stop", "tool-calls"]) {

@@ -112,7 +112,7 @@ test("status authorizes the request and uses the matching canonical historical t
 test("malformed, duplicate, oversize and provider-addressed queries fail before any status read", async () => {
   for (const fields of [
     { id: "not-a-uuid" }, { assistantId: "not-a-uuid" }, { toolCallId: "x".repeat(257) },
-    { toolCallId: "a\u0000b" }, { toolCallId: "" }, { page: "8" }, { page: "0" }, { page: "01" },
+    { toolCallId: "a\u0000b" }, { toolCallId: "" }, { page: "21" }, { page: "0" }, { page: "01" },
     { page: "1.0" }, { page: "" }, { commandId: "private" }, { runId: "forged" }, { sandboxId: "private" },
   ]) {
     const response = await route.GET(request(fields));
@@ -206,4 +206,24 @@ test("only a bounded selected report page is sent, and a logout during loading d
   assert.equal(revoked.status, 401);
   noStore(revoked);
   assert.doesNotMatch(await revoked.text(), /Product 3|safe log|private/);
+});
+
+test("the report query accepts page twenty and preserves valid continuation on unavailable pages", async () => {
+  const details = operation;
+  operation = (...args) => ({ ...details(...args), report });
+  readAnalysis = (_context, { page }) => ({ status: "unavailable", message: "Report row exceeds the size limit.",
+    page, ...(page < 20 ? { nextPage: page + 1 } : {}) });
+  const previous = await route.GET(request({ page: "19" }));
+  assert.equal(previous.status, 200);
+  noStore(previous);
+  assert.deepEqual((await previous.json()).analysis, {
+    status: "unavailable", message: "Report row exceeds the size limit.", page: 19, nextPage: 20,
+  });
+  const last = await route.GET(request({ page: "20" }));
+  assert.equal(last.status, 200);
+  noStore(last);
+  assert.equal((await last.json()).analysis.page, 20);
+  assert.deepEqual(calls.at(-2)[2], { assistantId: oldTurn.assistantId, toolCallId, page: 20 });
+  readAnalysis = () => ({ status: "unavailable", message: "Wrong page", page: 19, nextPage: 20 });
+  assert.equal((await route.GET(request({ page: "20" }))).status, 404);
 });

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { adminAnalysisReportSchema } from "./admin-analysis-contract";
+import { ADMIN_ANALYSIS_LIMITS, adminAnalysisReportSchema } from "./admin-analysis-contract";
 
 const id = z.string().min(1).max(256);
 const bytes = (value: string) => new TextEncoder().encode(value).byteLength;
@@ -28,7 +28,8 @@ const commandDetail = {
 };
 
 const reportPreviewFields = {
-  shownRowCount: z.int().min(0).max(3), availableRowCount: z.int().min(0).max(20),
+  shownRowCount: z.int().min(0).max(ADMIN_ANALYSIS_LIMITS.previewRows),
+  availableRowCount: z.int().min(0).max(ADMIN_ANALYSIS_LIMITS.reportRows),
 };
 const previewSchemas = adminAnalysisReportSchema.options.map(schema => schema.safeExtend(reportPreviewFields));
 const reportPreviewSchema = z.union(previewSchemas as [(typeof previewSchemas)[number], (typeof previewSchemas)[number]])
@@ -58,16 +59,17 @@ export const saveMemoryOutputSchema = z.strictObject({
 }).refine(value => bytes(JSON.stringify(value)) <= 1024 &&
   (value.status !== "saved" || (value.revision !== undefined && value.key !== undefined)));
 
+export const adminAnalysisPageSchema = z.int().min(1).max(ADMIN_ANALYSIS_LIMITS.reportRows);
+const analysisPagination = { page: adminAnalysisPageSchema.optional(), nextPage: adminAnalysisPageSchema.optional() };
+
 export const getAnalysisResultInputSchema = z.strictObject({
-  assistantId: id, toolCallId: id, page: z.int().min(1).max(7).optional(), productId: id.optional(),
+  assistantId: id, toolCallId: id, page: analysisPagination.page, productId: id.optional(),
 }).refine(input => input.page === undefined || input.productId === undefined);
 export const getAnalysisResultOutputSchema = z.union([
-  z.strictObject({ status: z.literal("unavailable"), message: z.string().max(240) }),
-  z.strictObject({
-    ...reference, status: z.literal("historical"), report: reportPreviewSchema,
-    page: z.int().positive().optional(), nextPage: z.int().positive().optional(),
-  }),
-]).refine(value => bytes(JSON.stringify(value)) <= 3072);
+  z.strictObject({ status: z.literal("unavailable"), message: z.string().max(240), ...analysisPagination }),
+  z.strictObject({ ...reference, status: z.literal("historical"), report: reportPreviewSchema, ...analysisPagination }),
+]).refine(value => bytes(JSON.stringify(value)) <= ADMIN_ANALYSIS_LIMITS.reportPreviewBytes &&
+  (value.nextPage === undefined || (value.page !== undefined && value.nextPage === value.page + 1)));
 
 export type BashInput = z.infer<typeof bashInputSchema>;
 export type BashOutput = z.infer<typeof bashOutputSchema>;

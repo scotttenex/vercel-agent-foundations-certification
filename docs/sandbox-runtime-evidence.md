@@ -1,10 +1,10 @@
 # Sandbox runtime evidence
 
-The admin workspace uses the linked project's immutable ID, deployment environment, actual Preview branch, and optional fixture override. It uses named persistent Vercel Sandbox 5.2.0 and a Redis REST compare-and-set claim. Workspace metadata has no chat-session expiry. Tool receipts use the conversation, login, message, assistant, run, and tool-call binding. Status and historical detail reads use Redis and the deployment's local identity information. Memory is shared across authorized logins in the same store environment. An open conversation uses its preloaded context and refreshes its own context after a confirmed save.
+The admin workspace uses the linked project's immutable ID, deployment environment, actual Preview branch, and optional fixture override. It uses named persistent Vercel Sandbox 5.2.0 and a Redis REST compare-and-set claim. Workspace metadata has no chat-session expiry. Tool receipts use the conversation, login, message, assistant, run, and tool-call binding. Status and historical detail reads use Redis and the deployment's local identity information. Memory is shared across authorized logins in the same store environment. An admitted turn freezes its required memory revision. A confirmed or reconciled save raises the conversation's floor for subsequent admissions, which reload if their cached context is older. Legacy conversations seed the floor from validated retained save receipts.
 
 ## Lifecycle and file memory
 
-A provider effect consumes its durable dispatch permission before transport. The owning attempt verifies the claim again before it sends. The injected SDK transport caches the first bounded response or error for that effect, so SDK retries cannot resend it. A later attempt can reconcile the exact provider lineage without acquiring another dispatch permission for the consumed intent.
+A provider effect consumes its durable dispatch permission before transport. The owning attempt verifies the claim again before it sends. The injected SDK transport caches the first bounded response or error for that effect, so SDK retries cannot resend it. A live transport that fails before invoking fetch records fenced proof that the effect was unsent; a later owner can release that intent without repeating the effect. Missing proof remains ambiguous, and recovery reconciles the exact provider lineage without another dispatch permission for the consumed intent.
 
 First provisioning uses the recorded creation tag and initial session. Reopen uses `Sandbox.get({ name, resume: false })` for inspection and a separate recorded `Sandbox.get({ name, resume: true })` for the verified parent. Subsequent filesystem and command work stays on the bound session. The workspace keeps the two latest created snapshots with no expiry.
 
@@ -35,7 +35,7 @@ node --env-file=.env.local scripts/smoke-sandbox.mjs parallel-processes
 | Command exit and output bounds | The command-limit probe captured exit 17 and its stderr, bounded a 150,000-byte write, and captured exit 124 from the in-sandbox deadline in 28,840 ms. A provider-only deadline initially returned an unconfirmed exit during the bounded lookup, so the implementation uses a 28-second in-sandbox timeout below the 30-second provider backstop. |
 | Linux isolation and report execution | The generated command computed 42 inside the jail and could not see the protected memory path or host process tree. The selected-input check saw only its nominated artifact, with a read-only input directory. A different run's handle was refused. The installed helpers returned the fixture's 10% return ratio and 3 units in stock. The historical read returned the stored ratio. A repeat smoke also verified that the server-side artifact registry returns the selected handle for its owning run and rejects that handle from another run. |
 
-Two provider details affected the implementation. The live sessions endpoint accepts page limits up to 50, so pagination uses pages of 50 under a 1,000-session inspection ceiling. The Node 24 image resolved `chroot` outside the initially selected fixed system path, so the trusted wrapper resolves it using a fixed system search path. [Vercel Sandbox JavaScript SDK](https://vercel.com/docs/sandbox/sdk/javascript)
+Two provider details affected the implementation. The live sessions endpoint accepts page limits up to 50. Healthy operations inspect the exact current snapshot directly. Ambiguous resume recovery walks newest-first pages of 50 only back to the recorded predecessor, with a 1,000-candidate ceiling; old sessions before that anchor do not count against recovery. Ambiguous first creation retains a bounded initial-history inspection. The Node 24 image resolved `chroot` outside the initially selected fixed system path, so the trusted wrapper resolves it using a fixed system search path. [Vercel Sandbox JavaScript SDK](https://vercel.com/docs/sandbox/sdk/javascript)
 
 ## Fault tests and boundaries
 
@@ -63,3 +63,23 @@ The known-value credential scan found no active credential in current tracked/un
 The primary Production storefront returned anonymous HTTP 200; the alternate team deployment alias redirected to Vercel authentication. Those observations concern the existing Production revision and do not prove this feature's deployment or final reviewer route. The repository remains private. Publication, credential rotation, assigned return-backend scope, final reviewed Production deployment, Academy completions and certification portal submission remain release work. No new store mutation was needed for these Sandbox checks.
 
 Implementation review: [PR #7](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/7), targeting `main`. Its checks and PR verification notes own the exact Preview commit/deployment evidence. It has not been merged or promoted by this implementation task.
+
+
+## PR #7 review fixes — 2026-12-17
+
+The review-fix suite passed all **549 tests**, with zero failures. `pnpm typecheck`, `pnpm build` and `git diff --check` passed. There is no configured lint command. The production build retains the existing intermediate Workflow bundle warning about the helper's `import.meta`; the build and traced helper packaging complete successfully.
+
+Regression coverage now includes:
+
+- Revocation after a durable effect grant but before fetch, persisted unsent evidence, failed evidence persistence, stale claim rejection, and an abandoned asynchronous guard overlapping a later effect. Missing proof remains uncertain rather than authorizing another send.
+- Healthy operations and ambiguous resume recovery with more than 1,100 older sessions/snapshots using SDK-style paginated history. Normal operations avoid history enumeration, and recovery stops at the predecessor. Legacy intents without a prior-session field remain covered.
+- Confirmed and reconciled memory saves invalidating an older cache for later admissions while preserving an in-flight turn's frozen revision. Admission takes the maximum of its existing floor and validated legacy canonical save receipts, including when an older repair already initialized the floor; malformed, preliminary and foreign receipts cannot. Explicit unavailable/stale refreshes can recover later, while unexpected loader exceptions fail without caching fabricated unavailability.
+- An actual SDK model turn correcting a rejected tool input and retaining a later valid save and completed answer. Accepted calls with missing results still fail.
+- Deterministic historical page traversal without skipped rows, a final response fitting exactly 3,072 bytes, explicit oversized-row pages with continuation, and page bounds through twenty.
+- Report source observation timestamps preserved by local and installed-helper fixtures, unknown observation times for legacy receipts, and separately labelled inventory record updates.
+
+A fresh isolated Development `smoke-sandbox.mjs` run used workspace `shipshop-admin-795e36ceeae53ff565825bd990614b36d02b781f`. It verified initialization, revision-1 replay, isolated computation, recovery after one accepted stop response was dropped, the 10% return-rate and 3-unit stock fixtures, historical lookup, selected-input scope and foreign-run denial. Parallel saves returned revisions 2 and 3, and a fresh Node process recalled revision 3. This provider check preceded the final byte-boundary and legacy-admission corrections; those application-only changes have fresh regression, full-suite, TypeScript and build evidence above. It did not mutate store records or the Production workspace.
+
+Independent code review approved the final diff with no remaining findings; the architecture review reported CLEAR. Focused re-review tests passed, and TypeScript language-server diagnostics reported no errors across all twenty-two changed code and test files.
+
+These checks update the open PR. They do not establish a new Production deployment or complete the separate certification release gates listed above.

@@ -3,6 +3,7 @@ import { registerHooks } from "node:module";
 import test, { beforeEach } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { parseJsonEventStream, uiMessageChunkSchema } from "ai";
+import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
 import { HookConflictError, HookNotFoundError } from "workflow/errors";
 
 // Real routes, cookie verification, session transitions, history validation,
@@ -14,6 +15,16 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier === "server-only") return source("");
   if (specifier === "next/headers") return source("export function cookies(){throw Error('missing request')}");
   if (specifier === "next/server") return source("export const after = cb => globalThis.adminRecoveryFixture.after.push(cb)");
+  if (specifier === "workflow" && context.parentURL === new URL("lib/workflows/admin-chat-flow.ts", root).href) return source(`
+    const r = globalThis.adminRecoveryFixture;
+    export const getWritable = () => r.modelWritable;
+    export const getWorkflowMetadata = () => ({ workflowRunId: r.modelRunId });
+  `);
+  if (specifier === "./admin-model" && context.parentURL === new URL("lib/admin-agent.ts", root).href) return source(`
+    export class AdminModel {
+      constructor() { return globalThis.adminRecoveryFixture.model; }
+    }
+  `);
   if (specifier === "workflow/api") return source(`
     const r = globalThis.adminRecoveryFixture;
     export const start = (...args) => r.start(...args);
@@ -24,7 +35,9 @@ registerHooks({ resolve(specifier, context, next) {
   if (context.parentURL?.startsWith(new URL("lib/", root).href) && /(^|\/)admin-sandbox$/.test(specifier)) return source(`
     const r = globalThis.adminRecoveryFixture;
     function unexpected() { throw new Error("Recovery must not dispatch Sandbox work"); }
-    export const executeAdminBash = unexpected, saveAdminMemory = unexpected, loadAdminMemory = unexpected;
+    export const executeAdminBash = unexpected;
+    export const saveAdminMemory = (...args) => (r.saveMemory ?? unexpected)(...args);
+    export const loadAdminMemory = (...args) => (r.loadMemory ?? unexpected)(...args);
     export const stageAdminArtifact = unexpected, getAnalysisResult = unexpected;
     export function listAdminOperationReceipts(context, assistantId) {
       r.receiptReads.push({ context, assistantId });
@@ -103,6 +116,7 @@ beforeEach(async () => {
   records.clear();
   Object.assign(runtime, {
     receipts: new Map(), receiptReads: [],
+    saveMemory: undefined, loadMemory: undefined,
     runs: new Map(), hooks: new Map(), starts: [], lookups: [], offsets: [], wakes: [], after: [],
     onWakeWrite: undefined, dropWakeReply: false, authReads: 0, conversationReads: 0, unavailable: false, dropAttach: false, lostReply: false,
     admissionWait: undefined, exchangeWait: undefined, controllers: [], onAuthReply: undefined, authReplyWait: undefined, authWait: undefined, authUnavailable: false, statusWait: undefined,
@@ -153,7 +167,7 @@ beforeEach(async () => {
   token = await auth.issueAdminToken();
 });
 
-async function startMemoryTurn(session, ref) {
+async function startMemoryTurn(session, ref, revision = 1) {
   runtime.parts = [];
   runtime.state = "failed";
   const reserved = await sessions.reserveAdminTurn(ref, session.revision, user("save-request", "Remember my reporting period."));
@@ -164,7 +178,7 @@ async function startMemoryTurn(session, ref) {
   await reserveAdminToolOutput(context, "save", 1024);
   const output = {
     operationId: operationIdFor(context, "save"), assistantId: context.assistantId, toolCallId: "save",
-    status: "saved", revision: 1, key: "period",
+    status: "saved", revision, key: "period",
   };
   return { context, receipt: { toolName: "saveMemory", toolCallId: "save", input, output } };
 }
@@ -185,6 +199,9 @@ test("a committed ledger receipt survives a missing stream tail and reload is id
     type: "tool-saveMemory", toolCallId: "save", state: "output-available", input: receipt.input, output: receipt.output,
   }]);
   assert.deepEqual(await restore(session), saved);
+  const privateSession = await sessions.readAdminSession(ref);
+  assert.equal(privateSession.memoryRequiredRevision, receipt.output.revision);
+  assert.equal(Object.hasOwn(saved, "memoryRequiredRevision"), false);
   assert.equal(runtime.starts.length, 1);
 });
 
@@ -192,7 +209,9 @@ test("late terminal receipts repair the exact slot after a new turn has frozen a
   const session = await create();
   const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
   const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
-  const { context, receipt } = await startMemoryTurn(session, ref);
+  const { context, receipt } = await startMemoryTurn(session, ref, 2);
+  const oldMemory = { status: "loaded", context: "Use fiscal weeks.", revision: 1 };
+  await sessions.checkpointAdminConversationMemory(context, oldMemory);
   // A receipt for the wrong run cannot replace the assigned slot.
   runtime.receipts.set(context.assistantId, [{
     ...receipt, output: { ...receipt.output, operationId: operationIdFor({ ...context, runId: "different" }, "save") },
@@ -211,11 +230,170 @@ test("late terminal receipts repair the exact slot after a new turn has frozen a
   assert.deepEqual(a.messages[1].parts.slice(1), pending.messages[1].parts.slice(1));
   assert.deepEqual(a.pendingAdmissionHistory, reserved.pendingAdmissionHistory);
   assert.equal(a.pendingAdmissionHistory[1].parts[0].state, "input-available");
-  runtime.state = "running";
-  await ensureAdminRun(a, a.turns.follow);
+  assert.equal(a.memoryRequiredRevision, 2);
+  assert.equal(a.turns.follow.memoryRequiredRevision, reserved.turns.follow.memoryRequiredRevision);
+  assert.deepEqual(await reconcileAdminOperationParts(a), a);
+  const freshMemory = { status: "loaded", context: "Use calendar weeks.", revision: 2 };
+  let loads = 0;
+  runtime.loadMemory = async () => { loads++; return freshMemory; };
+  const admittedPrompts = await runModelTurn(a, "follow", [modelReply("Done.")]);
   assert.deepEqual(runtime.starts.at(-1).history, [pending.messages[0], next]);
-  assert.equal((await sessions.readAdminSession(ref)).pendingAdmissionHistory, undefined);
-  assert.equal(runtime.starts.length, 2);
+  assert.deepEqual(promptMemory(admittedPrompts[0]), oldMemory);
+  assert.equal(loads, 0);
+  const privateSession = await sessions.readAdminSession(ref);
+  assert.equal(privateSession.pendingAdmissionHistory, undefined);
+  const third = await sessions.reserveAdminTurn(ref, privateSession.revision, user("later"));
+  assert.equal(third.turns.later.memoryRequiredRevision, 2);
+  assert.equal(Object.hasOwn(sessions.publicAdminSession(third).activeTurn, "memoryRequiredRevision"), false);
+  const refreshedPrompts = await runModelTurn(third, "later", [modelReply("Done.")]);
+  assert.deepEqual(promptMemory(refreshedPrompts[0]), freshMemory);
+  assert.equal(loads, 1);
+  const publicSession = await restore(session);
+  assert.equal(Object.hasOwn(publicSession, "memory"), false);
+  assert.equal(Object.hasOwn(publicSession, "memoryRequiredRevision"), false);
+  assert.equal(runtime.starts.length, 3);
+});
+
+for (const [failure, result] of [
+  ["unavailable", { status: "unavailable", context: "", notice: "Shared context unavailable." }],
+  ["stale", { status: "loaded", context: "Use fiscal weeks.", revision: 1 }],
+]) {
+  test(`a ${failure} required refresh uses unavailable context and the next turn can recover`, async () => {
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const { context, receipt } = await startMemoryTurn(session, ref, 2);
+    await sessions.checkpointAdminConversationMemory(context, { status: "loaded", context: "Use fiscal weeks.", revision: 1 });
+    runtime.receipts.set(context.assistantId, [receipt]);
+    const saved = await restore(session);
+    const follow = await sessions.reserveAdminTurn(ref, saved.revision, user("follow"));
+    let loads = 0;
+    runtime.loadMemory = async () => {
+      loads++;
+      return loads === 1 ? result : { status: "loaded", context: "Use calendar weeks.", revision: 2 };
+    };
+    const failedPrompts = await runModelTurn(follow, "follow", [modelReply("Done.")]);
+    assert.equal(promptMemory(failedPrompts[0]).status, "unavailable");
+    assert.equal(promptMemory(failedPrompts[0]).context, "");
+    const privateSession = await sessions.readAdminSession(ref);
+    assert.equal(privateSession.memory.status, "unavailable");
+    assert.equal(privateSession.memory.revision, 2);
+    const later = await sessions.reserveAdminTurn(ref, privateSession.revision, user("later"));
+    const recoveredPrompts = await runModelTurn(later, "later", [modelReply("Done.")]);
+    assert.deepEqual(promptMemory(recoveredPrompts[0]), { status: "loaded", context: "Use calendar weeks.", revision: 2 });
+    assert.equal(loads, 2);
+  });
+}
+
+test("an unexpected required-memory loader exception fails without caching unavailability", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref, 2);
+  const old = { status: "loaded", context: "Use fiscal weeks.", revision: 1 };
+  await sessions.checkpointAdminConversationMemory(context, old);
+  runtime.receipts.set(context.assistantId, [receipt]);
+  const repaired = await restore(session);
+  const follow = await sessions.reserveAdminTurn(ref, repaired.revision, user("follow"));
+  runtime.loadMemory = async () => { throw new Error("Invalid receipt binding"); };
+  await assert.rejects(runModelTurn(follow, "follow", [modelReply("Must not run")]), /Admin response failed/);
+  const failed = await sessions.readAdminSession(ref);
+  assert.equal(failed.turns.follow.state, "failed");
+  assert.deepEqual(failed.memory, old);
+  const later = await sessions.reserveAdminTurn(ref, failed.revision, user("later"));
+  const fresh = { status: "loaded", context: "Use calendar weeks.", revision: 2 };
+  runtime.loadMemory = async () => fresh;
+  const prompts = await runModelTurn(later, "later", [modelReply("Done")]);
+  assert.deepEqual(promptMemory(prompts[0]), fresh);
+});
+
+function modelReply(text) {
+  return [
+    { type: "text-start", id: "answer" },
+    { type: "text-delta", id: "answer", delta: text },
+    { type: "text-end", id: "answer" },
+  ];
+}
+
+function promptMemory(prompt) {
+  const instructions = prompt.find(message => message.role === "system").content;
+  return JSON.parse(instructions.split("\n").find(line => line.startsWith('{"status":')));
+}
+
+async function runModelTurn(session, messageId, replies) {
+  runtime.state = "running";
+  runtime.parts = [];
+  const run = await ensureAdminRun(session, session.turns[messageId]);
+  const { flow, history, context } = runtime.starts.at(-1);
+  runtime.modelRunId = run.runId;
+  runtime.modelWritable = new WritableStream({ write(part) { run.parts.push(part); } });
+  const prompts = [];
+  runtime.model = new MockLanguageModelV4({
+    async doStream({ prompt }) {
+      const reply = replies[prompts.length];
+      assert.ok(reply, "Unexpected model call");
+      prompts.push(prompt);
+      const reason = reply.some(part => part.type === "tool-call") ? "tool-calls" : "stop";
+      return { stream: convertArrayToReadableStream([
+        { type: "stream-start", warnings: [] }, ...reply,
+        { type: "finish", finishReason: { unified: reason, raw: reason }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } },
+      ]) };
+    },
+  });
+  assert.deepEqual(await flow(history, context), { state: "completed" });
+  assert.equal(prompts.length, replies.length);
+  return prompts;
+}
+
+test("WorkflowAgent can correct a rejected save and preserve its completed acknowledgment for follow-ups", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const reserved = await sessions.reserveAdminTurn(ref, session.revision, user("save-request", "Remember my reporting period."));
+  const attempts = [];
+  const input = { key: "period", kind: "preference", text: "Use calendar weeks." };
+  const loads = [];
+  const freshMemory = { status: "loaded", context: "Use calendar weeks.", revision: 2 };
+  runtime.loadMemory = async (_context, refreshId) => {
+    loads.push(refreshId);
+    return refreshId ? freshMemory : { status: "loaded", context: "Use fiscal weeks.", revision: 1 };
+  };
+  runtime.saveMemory = async (context, toolCallId, value) => {
+    attempts.push({ toolCallId, value });
+    return { status: "saved", key: value.key, revision: 2, toolCallId,
+      assistantId: context.assistantId, operationId: operationIdFor(context, toolCallId) };
+  };
+  const saveCall = (id, value) => [
+    { type: "tool-input-start", id, toolName: "saveMemory" },
+    { type: "tool-input-delta", id, delta: JSON.stringify(value) },
+    { type: "tool-input-end", id },
+    { type: "tool-call", toolCallId: id, toolName: "saveMemory", input: JSON.stringify(value) },
+  ];
+  const acknowledgment = "I saved your preference.";
+  const prompts = await runModelTurn(reserved, "save-request", [
+    saveCall("rejected", { text: "private rejected arguments" }),
+    saveCall("saved", input),
+    modelReply(acknowledgment),
+  ]);
+  assert.deepEqual(attempts, [{ toolCallId: "saved", value: input }]);
+  assert.deepEqual(promptMemory(prompts.at(-1)), freshMemory);
+  const run = runtime.runs.get(runtime.modelRunId);
+  assert.ok(run.parts.some(part => part.type === "tool-error" && part.toolCallId === "rejected"));
+  const saved = await restore(session);
+  assert.equal(saved.lastTurnState, "completed");
+  assert.deepEqual(saved.interruptedAssistantIds, []);
+  const parts = saved.messages.at(-1).parts;
+  assert.deepEqual(parts.filter(part => part.type === "tool-saveMemory").map(part => part.toolCallId), ["saved"]);
+  assert.ok(parts.some(part => part.type === "text" && part.state === "done" && part.text === acknowledgment));
+  assert.doesNotMatch(JSON.stringify(parts), /rejected|Invalid input|response is incomplete/);
+  const follow = await sessions.reserveAdminTurn(ref, saved.revision, user("follow"));
+  assert.equal(follow.turns.follow.memoryRequiredRevision, 2);
+  const followPrompts = await runModelTurn(follow, "follow", [modelReply("Done.")]);
+  assert.deepEqual(promptMemory(followPrompts[0]), freshMemory);
+  assert.match(JSON.stringify(followPrompts), /I saved your preference/);
+  assert.doesNotMatch(JSON.stringify(followPrompts), /rejected|Invalid input/);
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(loads, [undefined, "$memory-refresh:saved"]);
 });
 
 test("an uncertain receipt upgrades in place and preserves the interrupted-turn outcome", async () => {

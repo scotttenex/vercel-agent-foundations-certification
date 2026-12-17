@@ -10,7 +10,7 @@ import type { AdminWorkspaceContext } from "../admin-sandbox";
 async function preloadMemoryStep(context: AdminWorkspaceContext) {
   "use step";
   await readAdminIdentity(context.authId, context.ownerHash);
-  const saved = await readAdminConversationMemory(context);
+  const saved = await readAdminConversationMemory(context, { forPreload: true });
   if (saved) return saved;
   const { loadAdminMemory } = await import("../admin-sandbox");
   const loaded = await loadAdminMemory(context);

@@ -194,6 +194,11 @@ class Attempt {
       const { active } = await this.claim();
       if (active.effects[label] !== this.token) throw new WorkspaceError("Sandbox effect ownership changed.");
       if (!cleanup) await this.authorize();
+    }, async () => {
+      await this.update((_workspace, active) => {
+        if (active.effects[label] !== this.token) throw new WorkspaceError("Sandbox effect ownership changed.");
+        (active.unsentEffects ??= {})[label] = this.token;
+      }, AbortSignal.timeout(8000));
     });
   }
 
@@ -210,13 +215,15 @@ class Attempt {
     return this.validateBox(await Sandbox.get({ ...this.sdk(), name: this.ns.name, resume: false }), workspace);
   }
 
-  private async sessions(box: Sandbox) {
+  private async sessions(box: Sandbox, predecessor?: string) {
     const found = new Map<string, { id: string; sourceSnapshotId?: string; status: Session["status"] }>();
-    const pages = await box.listSessions({ limit: 50, signal: this.signal });
+    const pages = await box.listSessions({ limit: 50, sortOrder: "desc", signal: this.signal });
     for await (const session of pages) {
+      if (predecessor && session.id === predecessor) return [...found.values()];
       if (found.size === 1000 || found.has(session.id)) throw new WorkspaceError("Sandbox session history exceeds its reconciliation limit.");
       found.set(session.id, session);
     }
+    if (predecessor) throw new WorkspaceError("Sandbox resume predecessor could not be found.");
     return [...found.values()];
   }
 
@@ -224,19 +231,11 @@ class Attempt {
     const session = box.currentSession();
     if (session.sessionId !== sessionId || session.sourceSnapshotId !== parent || !terminalSession(session.status) ||
         !box.currentSnapshotId) throw new WorkspaceError("The exact stopped Sandbox session and snapshot could not be confirmed.");
-    const snapshots = await box.listSnapshots({ limit: 50, signal: this.signal });
-    let candidate;
-    let count = 0;
-    for await (const snapshot of snapshots) {
-      if (++count > 1000 || snapshot.sourceSessionId === sessionId && candidate) {
-        throw new WorkspaceError("Sandbox snapshot history is ambiguous.");
-      }
-      if (snapshot.sourceSessionId === sessionId) candidate = snapshot;
-    }
-    if (!candidate || candidate.status !== "created" || candidate.id !== box.currentSnapshotId) {
+    const snapshot = await Snapshot.get({ ...this.sdk(), snapshotId: box.currentSnapshotId });
+    if (snapshot.sourceSessionId !== sessionId || snapshot.status !== "created" || snapshot.snapshotId !== box.currentSnapshotId) {
       throw new WorkspaceError("The current Sandbox checkpoint could not be verified.");
     }
-    return candidate.id;
+    return snapshot.snapshotId;
   }
 
   private exactSession(box: Sandbox, parent?: string, expectedId?: string) {
@@ -276,18 +275,16 @@ class Attempt {
         await this.successor(box, previous.sessionId, previous.sourceSnapshotId) !== parent) {
       throw new WorkspaceError("Sandbox current checkpoint differs from the recorded parent.");
     }
-    const baseline = (await this.sessions(box)).map(session => session.id);
-    if (!baseline.includes(previous.sessionId)) throw new WorkspaceError("Sandbox session history is incomplete.");
     const effect = `${phase}-resume-${randomUUID()}`;
     await this.update((_workspace, active) => {
       active.checkpoint = { phase, startedFrom, startedFromSession, intent: {
-        kind: "resume", parent, previousSessionId: previous.sessionId, baseline, effect,
+        kind: "resume", parent, previousSessionId: previous.sessionId, effect,
       } };
     });
     const resumed = this.validateBox(await this.effect(effect,
       () => Sandbox.get({ ...this.sdk(), name: this.ns.name, resume: true })), workspace);
     const session = this.exactSession(resumed, parent);
-    if (baseline.includes(session.sessionId)) throw new WorkspaceError("Sandbox resume did not establish a new session.");
+    if (session.sessionId === previous.sessionId) throw new WorkspaceError("Sandbox resume did not establish a new session.");
     return this.bind(session);
   }
 
@@ -448,7 +445,7 @@ class Attempt {
     if (checkpoint.session) return checkpoint.session;
     const intent = checkpoint.intent;
     if (!intent) return undefined;
-    if (!active.effects[intent.effect]) {
+    if (!active.effects[intent.effect] || active.unsentEffects?.[intent.effect] === active.effects[intent.effect]) {
       if (checkpoint.phase !== "verify" || intent.kind !== "resume") return undefined;
       // The write checkpoint already became the provider's current pointer.
       // Losing authority before verification dispatch must not discard it.
@@ -462,10 +459,6 @@ class Attempt {
       return { id: source.sessionId, parent: source.sourceSnapshotId };
     }
     const box = await this.inspectBox(workspace);
-    const sessions = await this.sessions(box);
-    const candidates = intent.kind === "create" ? sessions :
-      sessions.filter(session => !intent.baseline.includes(session.id));
-    const candidate = candidates[0];
     const parent = intent.kind === "resume" ? intent.parent : undefined;
     let previousSessionId;
     if (intent.kind === "resume") {
@@ -476,9 +469,11 @@ class Attempt {
         previousSessionId = previous.sourceSessionId;
       }
     }
+    const candidates = await this.sessions(box, previousSessionId);
+    const candidate = candidates[0];
     if (candidates.length !== 1 || !candidate || candidate.sourceSnapshotId !== parent ||
-        intent.kind === "resume" && (!previousSessionId || !intent.baseline.includes(previousSessionId) ||
-          !intent.baseline.every(id => sessions.some(session => session.id === id)))) {
+        intent.kind === "resume" && (!previousSessionId || intent.baseline &&
+          (!intent.baseline.includes(previousSessionId) || intent.baseline.includes(candidate.id)))) {
       throw new WorkspaceError("Sandbox name-based dispatch remains unresolved.");
     }
     this.exactSession(box, parent, candidate.id);
@@ -983,17 +978,34 @@ export async function getAnalysisResult(owner: LookupContext, input: unknown): P
   const report = detail?.status === "completed" && detail.report;
   const missing = { status: "unavailable", message: "No verified historical report was found for this selection." } as const;
   if (!report || !detail) return missing;
-  const start = productId ? 0 : ((page ?? 1) - 1) * 3;
-  const rows = productId ? report.rows.filter(row => row.productId === productId).slice(0, 3) : report.rows.slice(start, start + 3);
-  if ((productId || start > 0) && !rows.length) return missing;
-  for (let count = rows.length; count >= 0; count--) {
-    const result = getAnalysisResultOutputSchema.safeParse({
-      status: "historical", assistantId, toolCallId, operationId: detail.operationId,
-      page: productId ? undefined : (page ?? 1),
-      nextPage: !productId && start + 3 < report.rows.length ? (page ?? 1) + 1 : undefined,
-      report: compactReport(report, rows.slice(0, count), count),
-    });
-    if (result.success) return result.data;
+
+  const { previewRows, reportPreviewBytes } = ADMIN_ANALYSIS_LIMITS;
+  const requestedPage = page ?? 1;
+  const rows = productId ? report.rows.filter(row => row.productId === productId) : report.rows;
+  const frame = (selected: Array<AdminAnalysisReport["rows"][number]>, pagination: { page?: number; nextPage?: number }) => ({
+    status: "historical" as const, assistantId, toolCallId, operationId: detail.operationId,
+    ...pagination, report: compactReport(report, selected, selected.length),
+  });
+  if (!rows.length) {
+    if (productId || requestedPage !== 1) return missing;
+    if (report.totalRowCount) {
+      return { status: "unavailable", message: "No report rows were retained within the size limit.", page: 1 };
+    }
+    return getAnalysisResultOutputSchema.safeParse(frame([], { page: 1 })).data ?? missing;
+  }
+
+  // Rebuild from the first row so every lookup uses the same byte-bounded pages.
+  for (let start = 0, currentPage = 1; start < rows.length; currentPage++) {
+    const selected = rows.slice(start, start + previewRows);
+    const paginationFor = (count: number) => productId ? {} : {
+      page: currentPage, nextPage: start + Math.max(1, count) < rows.length ? currentPage + 1 : undefined,
+    };
+    while (selected.length && byteSize(frame(selected, paginationFor(selected.length))) > reportPreviewBytes) selected.pop();
+    const pagination = paginationFor(selected.length);
+    start += Math.max(1, selected.length);
+    if (currentPage !== requestedPage) continue;
+    if (!selected.length) return { status: "unavailable", message: "A report row exceeds the size limit.", ...pagination };
+    return getAnalysisResultOutputSchema.safeParse(frame(selected, pagination)).data ?? missing;
   }
   return missing;
 }

@@ -63,3 +63,43 @@ test("raw log budget is shared between multiple reads within a command attempt",
   assert.equal((await (await transport.fetch(url)).arrayBuffer()).byteLength, 40 * 1024);
   await assert.rejects((await transport.fetch(url)).text(), SandboxOutputLimit);
 });
+
+
+test("unsent evidence is emitted once only when no request started", async () => {
+  const url = "https://api.vercel.com/v2/sandboxes/example?resume=true";
+  let sends = 0, unsent = 0, guards = 0;
+  const transport = createSandboxTransport(async () => { sends++; throw Error("lost after send"); });
+  await assert.rejects(transport.effect(async () => {
+    for (let i = 0; i < 3; i++) await assert.rejects(transport.fetch(url), /signed out/);
+    throw Error("SDK exhausted retries");
+  }, async () => { guards++; throw Error("signed out"); }, async () => { unsent++; }));
+  assert.equal(sends, 0);
+  assert.equal(guards, 1);
+  assert.equal(unsent, 1);
+  await assert.rejects(transport.effect(() => transport.fetch(url), async () => {}, async () => { unsent++; }), /lost after send/);
+  assert.equal(sends, 1);
+  assert.equal(unsent, 1);
+  await assert.rejects(transport.effect(() => transport.fetch(url), async () => { throw Error("revoked"); }, async () => { throw Error("CAS unavailable"); }), /revoked/);
+  assert.equal(sends, 1);
+});
+
+
+test("an abandoned asynchronous guard cannot dispatch after unsent evidence", async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let sends = 0, unsent = 0, pending;
+  const transport = createSandboxTransport(async () => { sends++; return Response.json({ok: true}); });
+  const url = "https://api.vercel.com/v2/sandboxes/example?resume=true";
+  await assert.rejects(transport.effect(async () => {
+    pending = transport.fetch(url).then(() => null, error => error);
+    throw Error("abandoned SDK request");
+  }, () => gate, async () => { unsent++; }));
+  assert.equal(unsent, 1);
+  await transport.effect(async () => {
+    release();
+    assert.ok(await pending instanceof Error);
+    assert.equal(sends, 0);
+    return transport.fetch(url);
+  });
+  assert.equal(sends, 1);
+});

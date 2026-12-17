@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 
-registerHooks({ resolve(specifier, context, next) {
-  if (["./admin-contract", "./admin-analysis-contract", "./shopping-contract"].includes(specifier)) {
-    return { url: new URL(`../lib/${specifier.slice(2)}.ts`, import.meta.url).href, shortCircuit: true };
+const lib = new URL("../lib/", import.meta.url);
+const stub = source => ({ url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true });
+const hook = registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.startsWith(lib.href)) {
+    if (specifier === "./admin-auth") return stub("export async function readAdminIdentity() {}");
+    if (specifier === "@vercel/oidc") return stub("export function getContext() { return {}; } export async function getVercelOidcToken() { throw new Error('offline fixture'); }");
+    if (specifier.startsWith("./") && !/\.[a-z]+$/.test(specifier)) return next(`${specifier}.ts`, context);
   }
   return next(specifier, context);
 } });
@@ -15,6 +19,10 @@ const {
 } = await import("../lib/admin-analysis.ts");
 const { ADMIN_ANALYSIS_LIMITS, adminAnalysisArtifactSchema } = await import("../lib/admin-analysis-contract.ts");
 const { analysisRuntimeLimits, runAdminAnalysisManifest } = await import("../lib/admin-analysis-helper.mjs");
+const { getAnalysisResultInputSchema, getAnalysisResultOutputSchema } = await import("../lib/admin-sandbox-contract.ts");
+const { getAnalysisResult } = await import("../lib/admin-sandbox.ts");
+const { digest, workspaceNamespace } = await import("../lib/admin-workspace-store.ts");
+hook.deregister();
 
 const range = { from: "2026-12-01", to: "2026-12-15" };
 const identity = {
@@ -93,6 +101,129 @@ function report(request, ...prepared) {
 function rowById(report, productId) {
   return report.rows.find(row => row.productId === productId);
 }
+
+function historicalReportReader(t, report) {
+  const owner = {
+    id: "conversation-fixture", authId: "login-fixture", ownerHash: "a".repeat(64),
+    messageId: "message-fixture", assistantId: "assistant-fixture", runId: "run-fixture",
+  };
+  const toolCallId = "historical-call";
+  const operationId = "b".repeat(64);
+  const env = {
+    VERCEL_PROJECT_ID: "prj_offline", VERCEL_ENV: "development", VERCEL_TOKEN: "provider-offline",
+    VERCEL_TEAM_ID: "team_offline", VERCEL_OIDC_TOKEN: "",
+    KV_REST_API_URL: "https://redis.invalid", KV_REST_API_TOKEN: "redis-offline",
+  };
+  const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const namespace = workspaceNamespace(env.VERCEL_PROJECT_ID);
+  const key = `${namespace.key}:turn:${digest(JSON.stringify([owner.id, owner.authId, owner.ownerHash, owner.assistantId]))}`;
+  const detail = {
+    operationId, assistantId: owner.assistantId, toolCallId, status: "completed",
+    exitCode: 0, stdout: "", stderr: "", truncated: false, report,
+  };
+  const receipt = { owner, operationId, toolCallId, kind: "bash", state: "terminal", outcome: { kind: "bash", detail } };
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, env.KV_REST_API_URL);
+    assert.deepEqual(JSON.parse(init.body), ["EVAL", "return redis.call('GET', KEYS[1]) or ''", "1", key]);
+    return Response.json({ result: JSON.stringify({ schemaVersion: 1, receipts: [receipt] }) });
+  });
+  return input => getAnalysisResult(owner, { assistantId: owner.assistantId, toolCallId, ...input });
+}
+
+test("historical pagination greedily packs full byte-bounded responses and visits each retained row once", async t => {
+  const rows = Array.from({ length: 6 }, (_, index) => sale(`p${index}`, "🌱".repeat(160), 10));
+  const completed = report(rate, artifact("returns", range, returns([])), artifact("sales", range, sold(rows)));
+  assert.equal(completed.rows.length, 6);
+  const read = historicalReportReader(t, completed);
+  const pages = [];
+  for (let page = 1; page !== undefined;) {
+    const result = await read({ page });
+    assert.equal(result.status, "historical");
+    assert.equal(result.page, page);
+    assert.equal(result.report.rows.length, 2);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= ADMIN_ANALYSIS_LIMITS.reportPreviewBytes);
+    pages.push(result);
+    page = result.nextPage;
+  }
+  assert.deepEqual(pages.flatMap(page => page.report.rows), completed.rows);
+  for (const prior of pages.toReversed()) assert.deepEqual(await read({ page: prior.page }), prior);
+  assert.deepEqual((await read({ productId: "p4" })).report.rows, [completed.rows[4]]);
+});
+
+test("a final report row fitting exactly 3072 bytes remains readable", async t => {
+  const completed = report(rate, artifact("returns", range, returns([])), artifact("sales", range, sold([sale("a", "", 10)])));
+  const expected = {
+    status: "historical", assistantId: "assistant-fixture", toolCallId: "historical-call", operationId: "b".repeat(64), page: 1, nextPage: undefined,
+    report: { ...completed, shownRowCount: 1, availableRowCount: 1 },
+  };
+  completed.rows[0].productName = "x";
+  completed.rows[0].productName += "x".repeat(3072 - Buffer.byteLength(JSON.stringify(expected)));
+  assert.equal(Buffer.byteLength(JSON.stringify(expected)), 3072);
+  assert.equal(getAnalysisResultOutputSchema.safeParse(expected).success, true);
+  assert.deepEqual(await historicalReportReader(t, completed)({ page: 1 }), expected);
+});
+
+test("a retained row that cannot fit has an unavailable page and later rows remain reachable", async t => {
+  const rows = [sale("a", "First", 10), sale("b", "🌱".repeat(800), 10), sale("c", "Last", 10)];
+  const completed = report(rate, artifact("returns", range, returns([])), artifact("sales", range, sold(rows)));
+  assert.equal(completed.rows.length, 3);
+  const read = historicalReportReader(t, completed);
+  const first = await read({ page: 1 });
+  assert.deepEqual(first.report.rows.map(row => row.productId), ["a"]);
+  const unavailable = await read({ page: first.nextPage });
+  assert.equal(unavailable.status, "unavailable");
+  assert.match(unavailable.message, /size limit/);
+  assert.equal(unavailable.page, 2);
+  assert.equal(unavailable.nextPage, 3);
+  const last = await read({ page: unavailable.nextPage });
+  assert.deepEqual(last.report.rows.map(row => row.productId), ["c"]);
+  assert.equal(last.nextPage, undefined);
+  assert.deepEqual(await read({ page: 2 }), unavailable);
+  assert.equal((await read({ productId: "b" })).status, "unavailable");
+});
+
+test("a report with no retained rows cannot show an empty page for calculated rows", async t => {
+  const completed = report(rate, artifact("returns", range, returns([])),
+    artifact("sales", range, sold([sale("p", "🌱".repeat(2_000), 10)])));
+  assert.equal(completed.rows.length, 0);
+  assert.equal(completed.totalRowCount, 1);
+  const read = historicalReportReader(t, completed);
+  const result = await read({ page: 1 });
+  assert.equal(result.status, "unavailable");
+  assert.equal(result.page, 1);
+  assert.equal(result.nextPage, undefined);
+});
+
+test("historical contracts bound page numbers and the full serialized result in UTF-8 bytes", () => {
+  const ref = { assistantId: "assistant", toolCallId: "call" };
+  const page = { status: "unavailable", message: "A report row exceeds the size limit.", page: 19, nextPage: 20 };
+  assert.equal(getAnalysisResultInputSchema.safeParse({ ...ref, page: 20 }).success, true);
+  assert.equal(getAnalysisResultInputSchema.safeParse({ ...ref, page: 21 }).success, false);
+  assert.equal(getAnalysisResultOutputSchema.safeParse(page).success, true);
+  assert.equal(getAnalysisResultOutputSchema.safeParse({ ...page, nextPage: 21 }).success, false);
+  assert.equal(getAnalysisResultOutputSchema.safeParse({ ...page, page: 21 }).success, false);
+  const completed = report(rate, artifact("returns", range, returns([])), artifact("sales", range, sold([sale("p", "", 10)])));
+  const result = {
+    ...ref, operationId: "operation", status: "historical", page: 20,
+    report: { ...completed, availableRowCount: 1, shownRowCount: 1 },
+  };
+  const row = result.report.rows[0];
+  row.productName = "";
+  const remaining = ADMIN_ANALYSIS_LIMITS.reportPreviewBytes - Buffer.byteLength(JSON.stringify(result));
+  row.productName = "🌱".repeat(Math.floor(remaining / 4)) + "x".repeat(remaining % 4);
+  assert.equal(getAnalysisResultOutputSchema.safeParse(result).success, true);
+  row.productName += "x";
+  assert.equal(getAnalysisResultOutputSchema.safeParse(result).success, false);
+  row.productName = "";
+  assert.equal(getAnalysisResultOutputSchema.safeParse({ ...result, page: 21 }).success, false);
+});
 
 const bestsellerSales = [
   sale("mug", "Mug A", 20), sale("shirt", "Shirt B", 10),
@@ -373,7 +504,7 @@ test("enforces UTF-8 byte budgets, whole-row previews, and the twenty displayed 
 
 test("binds helper results to the selected request, exact digests, and one server run", () => {
   const r = artifact("returns", range, returns([returned("r1", [["mug", 2]])]));
-  const s = artifact("sales", range, sold(bestsellerSales));
+  const s = artifact("sales", range, sold(bestsellerSales), { fetchedAt: "2026-12-16T01:02:03+01:00" });
   const completed = report(rate, r, s);
   const manifest = {
     schemaVersion: 1, request: rate,
@@ -385,7 +516,14 @@ test("binds helper results to the selected request, exact digests, and one serve
   const files = new Map(manifest.artifacts.map(({ path }, index) => [path, Buffer.from([r, s][index].json)]));
   const remoteFixture = runAdminAnalysisManifest(manifest, path => files.get(path));
   assert.equal(remoteFixture.rows.find(row => row.productId === "mug").percent, 10);
+  assert.deepEqual(remoteFixture.sources.map(source => source.fetchedAt), [r.artifact.fetchedAt, s.artifact.fetchedAt]);
   assert.deepEqual(parseAdminAnalysisReport(JSON.stringify(remoteFixture), manifest), completed);
+  const { sources } = completed;
+  const legacy = { ...completed, sources: sources.map(({ fetchedAt: _fetchedAt, ...source }) => source) };
+  assert.deepEqual(parseAdminAnalysisReport(JSON.stringify(legacy), manifest), legacy);
+  assert.throws(() => parseAdminAnalysisReport(JSON.stringify({
+    ...completed, sources: [{ ...sources[0], fetchedAt: "yesterday" }, sources[1]],
+  }), manifest));
   files.set(manifest.artifacts[1].path, Buffer.from(s.json + " "));
   assert.throws(() => runAdminAnalysisManifest(manifest, path => files.get(path)), /digest mismatch/);
   assert.deepEqual(completed.sources.map(source => source.digest), [r.digest, s.digest]);

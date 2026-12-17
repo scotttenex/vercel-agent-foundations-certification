@@ -269,6 +269,12 @@ test("source previews use projected rows and distinguish omitted rows from cover
   assert.match(html, /&lt;Desk lamp&gt;.*11 units sold/);
   assert.doesNotMatch(html, /private|analysis_a|lookup failed|Reported count/);
   assert.match(result(tool("getInventoryStock", preview)), /Inventory lookup failed/);
+  const inventory = result(tool("getInventoryStock", {
+    ...preview, analysis: { ...preview.analysis, sourceKind: "inventory", responseWindow: null },
+    data: [{ productId: "p1", productName: "Desk lamp", stock: 3, updatedAt: range.to }],
+  }, { analysis: true }));
+  assert.match(inventory, /Record updated/);
+  assert.doesNotMatch(inventory, /Current stock|Observed/);
   const missing = {
     ...preview,
     analysis: { sourceKind: "returns", fetchedCount: 0, shownCount: 0, omittedCount: 0,

@@ -1,20 +1,21 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test, { beforeEach } from "node:test";
+import { operationIdFor } from "../lib/admin-workspace-store.ts";
 
-const moduleURL = new URL("../lib/admin-session.ts", import.meta.url);
+const lib = new URL("../lib/", import.meta.url);
 const hooks = registerHooks({ resolve(specifier, context, next) {
-  if (context.parentURL === moduleURL.href && specifier === "./shopping-session") {
-    return { url: new URL("./shopping-session.ts", moduleURL).href, shortCircuit: true };
+  if (context.parentURL?.startsWith(lib.href) && specifier.startsWith(".")) {
+    return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
 } });
 const {
   AdminSessionError, adminSessionKey, adminSessionScript, createAdminConversation, readAdminSession, publicAdminSession,
-  reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake, releaseAdminWake,
+  reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake, releaseAdminWake, repairAdminAssistantParts,
   readAdminConversationMemory, checkpointAdminConversationMemory, updateAdminConversationMemory,
   ADMIN_ANALYSIS_MESSAGE_BYTES,
-} = await import(moduleURL);
+} = await import("../lib/admin-session.ts");
 hooks.deregister();
 
 const records = new Map();
@@ -187,6 +188,88 @@ test("memory initialization is private and first-write-wins, with monotonic corr
   assert.equal((await readAdminSession(turn)).revision, 1);
 });
 
+function savedMemoryPart(turn, toolCallId, revision) {
+  return {
+    type: "tool-saveMemory", state: "output-available", toolCallId,
+    input: { key: "period", kind: "preference", text: "Calendar weeks" },
+    output: {
+      operationId: operationIdFor(turn, toolCallId),
+      assistantId: turn.assistantId, toolCallId, status: "saved", revision, key: "period",
+    },
+  };
+}
+
+test("new turns recover the highest saved memory revision from legacy conversation history", async () => {
+  const session = await createAdminConversation(owner);
+  const request = user();
+  const turn = context(await reserveAdminTurn(session, 0, request));
+  await checkpointAdminConversationMemory(turn, { status: "loaded", context: "Fiscal weeks", revision: 1 });
+  const legacy = await finishAdminTurn(turn, {
+    id: turn.assistantId, role: "assistant",
+    parts: [savedMemoryPart(turn, "save", 2), savedMemoryPart(turn, "older-save", 1)],
+  }, "failed");
+  assert.equal(legacy.memoryRequiredRevision, undefined);
+  assert.deepEqual(await reserveAdminTurn(legacy, 0, request), legacy);
+
+  const reserved = await reserveAdminTurn(legacy, legacy.revision, user("follow"));
+  const follow = context(reserved);
+  assert.equal(await readAdminConversationMemory(follow, { forPreload: true }), undefined);
+  assert.equal(reserved.memoryRequiredRevision, 2);
+  assert.equal(reserved.turns.follow.memoryRequiredRevision, 2);
+  assert.equal(Object.hasOwn(publicAdminSession(reserved), "memoryRequiredRevision"), false);
+  assert.equal(Object.hasOwn(publicAdminSession(reserved).activeTurn, "memoryRequiredRevision"), false);
+  const refreshed = { status: "loaded", context: "Calendar weeks", revision: 2 };
+  await checkpointAdminConversationMemory(follow, refreshed);
+  assert.deepEqual(await readAdminConversationMemory(follow, { forPreload: true }), refreshed);
+});
+
+test("an older repair before admission cannot hide a newer canonical legacy save", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  await checkpointAdminConversationMemory(turn, { status: "loaded", context: "Fiscal weeks", revision: 1 });
+  const older = savedMemoryPart(turn, "older-save", 1);
+  const unresolved = { ...older, output: { ...older.output, status: "uncertain" } };
+  const legacy = await finishAdminTurn(turn, {
+    id: turn.assistantId, role: "assistant", parts: [unresolved, savedMemoryPart(turn, "newer-save", 2)],
+  }, "failed");
+  const repaired = await repairAdminAssistantParts(legacy, [{
+    context: turn, replacements: [{ previous: unresolved, next: older }],
+  }]);
+  assert.equal(repaired.memoryRequiredRevision, 1);
+  const reserved = await reserveAdminTurn(repaired, repaired.revision, user("follow"));
+  assert.equal(reserved.memoryRequiredRevision, 2);
+  assert.equal(reserved.turns.follow.memoryRequiredRevision, 2);
+  assert.equal(await readAdminConversationMemory(context(reserved), { forPreload: true }), undefined);
+});
+
+test("invalid, preliminary, and foreign saved memory frames do not set a legacy floor", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  const cached = { status: "loaded", context: "Fiscal weeks", revision: 1 };
+  await checkpointAdminConversationMemory(turn, cached);
+  const invalid = savedMemoryPart(turn, "invalid", 10);
+  delete invalid.output.key;
+  const mismatched = savedMemoryPart(turn, "mismatched", 10);
+  mismatched.output.toolCallId = "another-call";
+  const legacy = await finishAdminTurn(turn, {
+    id: turn.assistantId, role: "assistant",
+    parts: [
+      invalid, mismatched,
+      { ...savedMemoryPart(turn, "preliminary", 10), preliminary: true },
+      savedMemoryPart({ ...turn, id: "foreign-conversation" }, "foreign", 10),
+    ],
+  }, "completed");
+  const orphan = { ...turn, assistantId: "unowned-assistant" };
+  legacy.messages.push({ id: orphan.assistantId, role: "assistant", parts: [savedMemoryPart(orphan, "orphan", 10)] });
+  legacy.messages[0].parts.push(savedMemoryPart(turn, "user-frame", 10));
+  records.set(adminSessionKey(legacy), JSON.stringify(legacy));
+
+  const reserved = await reserveAdminTurn(legacy, legacy.revision, user("follow"));
+  assert.equal(reserved.memoryRequiredRevision, undefined);
+  assert.equal(reserved.turns.follow.memoryRequiredRevision, undefined);
+  assert.deepEqual(await readAdminConversationMemory(context(reserved), { forPreload: true }), cached);
+});
+
 test("wake release requires the exact claim identity and cannot clear a later owner", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   owner.expiresAt = Date.now() + 120000;
@@ -216,4 +299,7 @@ test("a verified saved revision invalidates stale private context when reload is
   const unavailable={status:"unavailable",context:"",revision:2,notice:"Updated context unavailable."};
   assert.deepEqual(await updateAdminConversationMemory(turn,unavailable),unavailable);
   assert.deepEqual(await updateAdminConversationMemory(turn,{status:"loaded",context:"old preference",revision:1}),unavailable);
+  const recovered={status:"loaded",context:"new preference",revision:2};
+  assert.deepEqual(await updateAdminConversationMemory(turn,recovered),recovered);
+  assert.deepEqual(await updateAdminConversationMemory(turn,unavailable),recovered);
 });

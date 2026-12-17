@@ -53,7 +53,7 @@ export type ReceiptBook = { schemaVersion: 1; receipts: Receipt[] };
 
 type NameIntent =
   | { kind: "create"; effect: string }
-  | { kind: "resume"; effect: string; parent: string; previousSessionId?: string; baseline: string[] };
+  | { kind: "resume"; effect: string; parent: string; previousSessionId?: string; baseline?: string[] };
 type CheckpointEvidence = {
   snapshotId: string; sessionId: string; parentSnapshotId?: string;
   writeSnapshotId?: string; writeSessionId?: string; memory: MemoryState;
@@ -69,7 +69,7 @@ export type Checkpoint = {
 };
 export type Claim = {
   op: Receipt; token: string; generation: number; usableUntil: number; yielded?: boolean; blocked?: string;
-  effects: Record<string, string>; checkpoint: Checkpoint; receiver?: AdminWorkspaceContext;
+  effects: Record<string, string>; unsentEffects?: Record<string, string>; checkpoint: Checkpoint; receiver?: AdminWorkspaceContext;
   commandId?: string;
   expectedSave?: { state: MemoryState; entry: MemoryEntry };
   outcome?: WorkspaceOutcome;

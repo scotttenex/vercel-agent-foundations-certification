@@ -150,6 +150,7 @@ export const adminAnalysisManifestSchema = z.strictObject({
 });
 
 const reportSource = sourceReference.extend({
+  fetchedAt: adminAnalysisIdentitySchema.shape.fetchedAt.optional(),
   responseWindow: window.nullable(),
   coverage: coverage.omit({ shownCount: true }),
 });

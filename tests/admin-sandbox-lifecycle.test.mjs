@@ -30,6 +30,7 @@ let pausePinned;
 let onMutation;
 let onRead;
 let failAfterCommand;
+let failUnsentEvidence;
 const now = () => Date.now();
 const identity = (authId = randomUUID()) => ({
   id: randomUUID(), authId, ownerHash: (authId[0] ?? "a").repeat(64), assistantId: randomUUID(),
@@ -53,6 +54,7 @@ beforeEach(() => {
   onMutation = undefined;
   onRead = undefined;
   failAfterCommand = false;
+  failUnsentEvidence = false;
   // Both the implementation and the installed SDK use their public fetch hook.
   globalThis.revokedSandboxLogins = new Set();
   process.env.KV_REST_API_URL = "https://redis.invalid";
@@ -131,6 +133,7 @@ globalThis.fetch = async (input, init) => {
     if ((records.get(key) ?? "") !== previous || (records.get(bookKey) ?? "") !== previousBook) return Response.json({ result: 0 });
     const effectsBefore = previous && JSON.parse(previous)?.active?.effects;
     const effectsAfter = next && JSON.parse(next)?.active?.effects;
+    if (failUnsentEvidence && next && JSON.parse(next).active?.unsentEffects) throw Error("unsent evidence CAS unavailable");
     records.set(key, next);
     if (nextBook) records.set(bookKey, nextBook);
     onMutation?.(JSON.parse(next));
@@ -156,7 +159,17 @@ globalThis.fetch = async (input, init) => {
     begin();
     return answer("create", { sandbox: box(), session: current(), routes: [] });
   }
-  if (path === "/v2/sandboxes/sessions") return items("sessions", hideNewest ? provider.sessions.slice(0, -1) : provider.sessions);
+  if (path === "/v2/sandboxes/sessions") {
+    providerCounts.sessionLists = (providerCounts.sessionLists ?? 0) + 1;
+    const rows = hideNewest ? provider.sessions.slice(0, -1) : provider.sessions;
+    const ordered = url.searchParams.get("sortOrder") === "desc" ? [...rows].reverse() : rows;
+    const start = Number(url.searchParams.get("cursor") ?? 0);
+    const limit = Number(url.searchParams.get("limit") ?? 50);
+    const page = ordered.slice(start, start + limit);
+    return Response.json({ sessions: page, pagination: {
+      count: page.length, next: start + limit < ordered.length ? String(start + limit) : null,
+    } });
+  }
   if (path === "/v2/sandboxes/snapshots") return items("snapshots", provider.snapshots);
   if (path.startsWith("/v2/sandboxes/snapshots/")) {
     return Response.json({ snapshot: provider.snapshots.find(snapshot => snapshot.id === path.split("/").at(-1)) });
@@ -238,6 +251,7 @@ test("lost resume does not retry across Workflow deliveries and fresh authorized
   // Earlier intent records omitted this denormalized ID. The application must
   // verify the same predecessor through the retained parent snapshot.
   const older = workspace();
+  older.active.checkpoint.intent.baseline = provider.sessions.slice(0, -1).map(session => session.id);
   delete older.active.checkpoint.intent.previousSessionId;
   records.set(ns().key, JSON.stringify(older));
   globalThis.revokedSandboxLogins.add(first.authId);
@@ -456,4 +470,101 @@ test("a waiting duplicate reauthorizes after a racing terminal receipt and logou
   finally{onRead=undefined;gate.release();}
   assert.equal(reads,2);
   assert.equal(providerCounts.launch,1);
+});
+
+for (const phase of ["work", "verify"]) {
+  test(`logout after a ${phase} resume grant but before send does not strand the workspace`, async () => {
+    const owner = identity();
+    await saveAdminMemory(owner, "initial", preference("Week", "ISO weeks"));
+    const resumes = providerCounts.resume;
+    onMutation = record => {
+      const active = record.active;
+      const intent = active?.checkpoint.intent;
+      if (active?.checkpoint.phase === phase && intent?.kind === "resume" && active.effects[intent.effect]) {
+        onMutation = undefined;
+        globalThis.revokedSandboxLogins.add(owner.authId);
+      }
+    };
+    if (phase === "work") await assert.rejects(loadAdminMemory(identity(owner.authId)), /sign-in/);
+    else await assert.rejects(saveAdminMemory(owner, "correction", preference("Week", "Calendar weeks")), /sign-in/);
+    assert.equal(providerCounts.resume, resumes + (phase === "verify" ? 1 : 0), "the revoked resume never reached the provider");
+    const recalled = await loadAdminMemory(identity());
+    assert.equal(recalled.status, "loaded", recalled.notice);
+    assert.equal(recalled.revision, phase === "verify" ? 2 : 1);
+    assert.match(recalled.context, phase === "verify" ? /Calendar weeks/ : /ISO weeks/);
+  });
+}
+
+test("healthy resumes and ambiguous resume recovery ignore old session and snapshot history", async () => {
+  const owner = identity();
+  await saveAdminMemory(owner, "initial", preference("Week", "ISO weeks"));
+  const oldest = provider.sessions[0];
+  provider.sessions.unshift(...Array.from({length: 1100}, (_, i) => ({...oldest, id: `old-session-${i}`})));
+  const snapshot = provider.snapshots[0];
+  provider.snapshots.unshift(...Array.from({length: 1100}, (_, i) => ({...snapshot, id: `old-snapshot-${i}`, sourceSessionId: `old-session-${i}`, status: "deleted"})));
+  const lists = providerCounts.sessionLists ?? 0;
+  const healthy = await loadAdminMemory(identity());
+  assert.equal(healthy.status, "loaded", healthy.notice);
+  assert.equal(providerCounts.sessionLists ?? 0, lists, "normal resume must not list session history");
+  fail.resume = providerCounts.resume + 1;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  end();
+  const recovered = await loadAdminMemory(identity());
+  assert.equal(recovered.status, "loaded", recovered.notice);
+  assert.match(recovered.context, /ISO weeks/);
+});
+
+
+test("failed persistence of unsent evidence keeps the grant uncertain", async () => {
+  const owner = identity();
+  await saveAdminMemory(owner, "initial", preference("Week", "ISO weeks"));
+  const resumes = providerCounts.resume;
+  onMutation = record => {
+    const intent = record.active?.checkpoint.intent;
+    if (intent?.kind === "resume" && record.active.effects[intent.effect]) {
+      onMutation = undefined;
+      failUnsentEvidence = true;
+      globalThis.revokedSandboxLogins.add(owner.authId);
+    }
+  };
+  await assert.rejects(loadAdminMemory(identity(owner.authId)), /sign-in/);
+  assert.equal(workspace().active.unsentEffects, undefined);
+  failUnsentEvidence = false;
+  const fresh = await loadAdminMemory(identity());
+  assert.equal(fresh.status, "unavailable");
+  assert.equal(providerCounts.resume, resumes);
+});
+
+
+test("a stale claim cannot certify its grant as unsent", async () => {
+  const owner = identity();
+  onMutation = record => {
+    if (record.active?.effects["bootstrap-create"]) {
+      onMutation = undefined;
+      record.generation++;
+      record.active.generation = record.generation;
+      record.active.token = randomUUID();
+      record.active.yielded = true;
+      records.set(ns().key, JSON.stringify(record));
+    }
+  };
+  assert.equal((await loadAdminMemory(owner)).status, "unavailable");
+  assert.equal(workspace().active.unsentEffects, undefined);
+  assert.equal(providerCounts.create, undefined);
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.create, undefined);
+});
+
+test("logout after a create grant before send permits a fresh owner to initialize once", async () => {
+  const owner = identity();
+  onMutation = record => {
+    if (record.active?.effects["bootstrap-create"]) {
+      onMutation = undefined;
+      globalThis.revokedSandboxLogins.add(owner.authId);
+    }
+  };
+  await assert.rejects(loadAdminMemory(owner), /sign-in/);
+  assert.equal(providerCounts.create, undefined);
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.create, 1);
 });

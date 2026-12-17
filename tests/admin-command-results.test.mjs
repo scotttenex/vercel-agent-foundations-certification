@@ -116,3 +116,34 @@ test("verified and historical report cards explain the source dates, ratio, cove
   }));
   assert.match(historical, /Historical calculation.*Lamp.*25%/);
 });
+
+test("historical stock cards show source observations and distinguish the inventory record update", () => {
+  const observedAt = "2026-12-16T08:31:00Z";
+  const updatedAt = "2026-12-14T11:00:00Z";
+  const { selection: _selection, measure: _measure, outcome: _outcome, ...base } = report;
+  const stock = {
+    ...base, request: { kind: "low-stock-top-sellers", topN: 1 }, helperVersion: "low-stock-top-sellers@1",
+    counts: { low_stock: 1 }, totalRowCount: 1, availableRowCount: 1,
+    sources: [report.sources[0], { ...report.sources[1], sourceKind: "inventory", responseWindow: null }],
+    rows: [{ productId: "p1", productName: "Lamp", rank: 1, soldUnits: 4, status: "low_stock",
+      stock: 2, lowStock: true, inStock: true, updatedAt }],
+  };
+  const renderReport = report => renderToStaticMarkup(createElement(AdminHistoricalAnalysisResult, {
+    output: { operationId: "op-1", assistantId, toolCallId, status: "historical", report, page: 1 },
+  }));
+  const historical = renderReport({ ...stock, sources: stock.sources.map(source => ({ ...source, fetchedAt: observedAt })) });
+  assert.match(historical, /Inventory observations for the top 1 products by units sold/);
+  assert.match(historical, /Inventory .*Observed <time dateTime="2026-12-16T08:31:00Z">2026-12-16T08:31:00Z/);
+  assert.match(historical, /Record updated <time dateTime="2026-12-14T11:00:00Z">2026-12-14T11:00:00Z/);
+  assert.doesNotMatch(historical, /current inventory/i);
+  const legacy = renderReport(stock);
+  assert.match(legacy, /Inventory .*Observation time unavailable/);
+  assert.match(legacy, /Record updated/);
+});
+
+test("an unavailable historical page explains the size limit", () => {
+  const html = renderToStaticMarkup(createElement(AdminHistoricalAnalysisResult, {
+    output: { status: "unavailable", message: "A report row exceeds the size limit.", page: 1, nextPage: 2 },
+  }));
+  assert.match(html, /report row exceeds the size limit/i);
+});

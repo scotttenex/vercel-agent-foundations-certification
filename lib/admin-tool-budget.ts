@@ -1,5 +1,6 @@
-import { isToolUIPart } from "ai";
+import { getToolName, isToolUIPart } from "ai";
 import type { AdminUIMessage } from "./admin-agent";
+import { adminToolNames } from "./admin-contract";
 import {
   ADMIN_ANALYSIS_MESSAGE_BYTES, ADMIN_OPERATION_RECEIPT_BYTES, updateAdminToolBudget, type AdminRunContext,
 } from "./admin-session";
@@ -181,6 +182,7 @@ export function projectAdminToolTurn(
     }
   }
   const trusted = new Map<string, { part: AssistantPart; operation: boolean }>();
+  const acceptedIds = new Set(budget.calls.map(call => call.id));
   let pendingBytes = 0;
   for (const call of budget.calls) {
     if (operation(call.name) && call.reserved) {
@@ -201,9 +203,11 @@ export function projectAdminToolTurn(
     if (seen && isToolUIPart(seen) && seen.state === "output-available" && seen.type === `tool-${call.name}` &&
         digestAdminToolValue(seen.input) === call.inputDigest && call.result?.digest === digestAdminToolValue(seen.output)) {
       trusted.set(call.id, { part: toolPart(call, seen.input, { output: seen.output }), operation: false });
-    }
+    } else incomplete = true;
   }
 
+  // Replay redacts a rejected input to null. Only ignore that error when
+  // the registered call never entered the budget.
   const seen = new Set<string>();
   let parts: AssistantPart[] = [];
   for (const part of raw?.parts ?? []) {
@@ -212,9 +216,16 @@ export function projectAdminToolTurn(
       parts.push({ type: "text", text: part.text, state: "streaming" });
     } else if (part.type === "step-start") {
       parts.push({ type: "step-start" });
-    } else if (isToolUIPart(part) && trusted.has(part.toolCallId) && !seen.has(part.toolCallId)) {
-      parts.push(trusted.get(part.toolCallId)!.part);
-      seen.add(part.toolCallId);
+    } else if (isToolUIPart(part)) {
+      const canonical = trusted.get(part.toolCallId)?.part;
+      if (canonical?.type === part.type && !part.providerExecuted && !seen.has(part.toolCallId)) {
+        parts.push(canonical);
+        seen.add(part.toolCallId);
+      } else if (part.state !== "output-error" || part.input !== null || part.providerExecuted ||
+          typeof part.toolCallId !== "string" || !part.toolCallId || part.toolCallId.length > 256 || typeof part.errorText !== "string" ||
+          acceptedIds.has(part.toolCallId) || !adminToolNames.some(name => name === getToolName(part))) {
+        incomplete = true;
+      }
     } else {
       incomplete = true;
     }

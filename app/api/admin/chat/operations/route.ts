@@ -2,13 +2,13 @@ import { z } from "zod";
 import { adminError, authorizeAdminRequest, ownedAdminSession, revalidateAdminIdentity } from "@/lib/admin-request";
 import { AdminSessionError } from "@/lib/admin-session";
 import { getAdminOperation, getAnalysisResult } from "@/lib/admin-sandbox";
-import { adminOperationStatusSchema, getAnalysisResultOutputSchema } from "@/lib/admin-sandbox-contract";
+import { adminAnalysisPageSchema, adminOperationStatusSchema, getAnalysisResultOutputSchema } from "@/lib/admin-sandbox-contract";
 
 const querySchema = z.strictObject({
   id: z.uuid(),
   assistantId: z.uuid(),
   toolCallId: z.string().min(1).max(256).regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
-  page: z.string().regex(/^[1-7]$/).transform(Number).optional(),
+  page: z.string().regex(/^[1-9][0-9]?$/).transform(Number).pipe(adminAnalysisPageSchema).optional(),
 });
 
 // Strip internal fields and deliver report rows only through the bounded page reader.
@@ -41,6 +41,9 @@ export async function GET(request: Request) {
       : undefined;
     if (analysis?.status === "historical" && (analysis.assistantId !== assistantId || analysis.toolCallId !== toolCallId ||
         analysis.operationId !== operation?.operationId || analysis.page !== page)) {
+      throw new AdminSessionError(404);
+    }
+    if (analysis?.status === "unavailable" && analysis.page !== undefined && analysis.page !== page) {
       throw new AdminSessionError(404);
     }
 

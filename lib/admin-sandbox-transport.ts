@@ -41,7 +41,7 @@ function responseWithBody(response: Response, body: BodyInit | null) {
 // The durable claim grants one invocation of effect(). The SDK may retry
 // within it, but all retries see this attempt's original response or error.
 export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
-  type Effect = { beforeSend: () => Promise<void>; identity?: string; response?: Promise<{ original: Response; body: ArrayBuffer | null }> };
+  type Effect = { beforeSend: () => Promise<void>; dispatched?: boolean; closed?: boolean; identity?: string; response?: Promise<{ original: Response; body: ArrayBuffer | null }> };
   let current: Effect | undefined;
   let rawBytes = 0;
   let limited = false;
@@ -55,6 +55,7 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
     const dispatch = () => send(input, { ...options, redirect: "error", cache: "no-store", signal });
     if (effectful(url, method)) {
       if (!current) throw new Error("Sandbox effect lacks dispatch permission.");
+      const effect = current;
       const body = options.body;
       if (body != null && typeof body !== "string" && !ArrayBuffer.isView(body)) {
         throw new Error("Sandbox effect body is unsupported.");
@@ -62,10 +63,12 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
       const bodyHash = body == null ? null : createHash("sha256").update(typeof body === "string" ? body :
         Buffer.from(body.buffer, body.byteOffset, body.byteLength)).digest("hex");
       const fingerprint = JSON.stringify([method, url.href, bodyHash]);
-      if (current.identity && current.identity !== fingerprint) throw new Error("Sandbox effect changed across retries.");
-      current.identity = fingerprint;
-      current.response ??= (async () => {
-        await current!.beforeSend();
+      if (effect.identity && effect.identity !== fingerprint) throw new Error("Sandbox effect changed across retries.");
+      effect.identity = fingerprint;
+      effect.response ??= (async () => {
+        await effect.beforeSend();
+        if (effect.closed) throw new Error("Sandbox effect is no longer active.");
+        effect.dispatched = true;
         const original = await dispatch();
         let bytes = 0;
         const bounded = original.body && boundedBody(original.body, size => {
@@ -75,7 +78,7 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
         const responseBody = bounded && await responseWithBody(original, bounded).arrayBuffer();
         return { original, body: responseBody };
       })();
-      const response = await current.response;
+      const response = await effect.response;
       return responseWithBody(response.original, response.body);
     }
     const response = await dispatch();
@@ -92,11 +95,19 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
   return {
     fetch,
     get limited() { return limited; },
-    async effect<T>(apply: () => Promise<T>, beforeSend = async () => {}): Promise<T> {
+    async effect<T>(apply: () => Promise<T>, beforeSend = async () => {}, onUnsent = async () => {}): Promise<T> {
       if (current) throw new Error("Concurrent sandbox effects are forbidden.");
-      current = { beforeSend };
+      const effect: Effect = { beforeSend };
+      current = effect;
       try { return await apply(); }
-      finally { current = undefined; }
+      catch (error) {
+        // Only this live transport can prove no invocation reached fetch. A
+        // crash or lost acknowledgement without this evidence stays uncertain.
+        effect.closed = true;
+        if (!effect.dispatched) await onUnsent().catch(() => {});
+        throw error;
+      }
+      finally { effect.closed = true; current = undefined; }
     },
   };
 }

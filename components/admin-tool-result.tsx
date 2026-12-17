@@ -96,7 +96,7 @@ function AnalysisPreview({ value }: { value: ReturnType<typeof adminAnalysisPrev
     <Records title={`${analysisSourceLabels[sourceKind]} calculation input`} filters={[]} metadata={
       <>
         {responseWindow && <p><AnalysisWindow window={responseWindow} /></p>}
-        {sourceKind === "inventory" && <p>Current stock observations</p>}
+        {sourceKind === "inventory" && <p>Stock observations</p>}
         {sourceCurrency && <p>Source currency {sourceCurrency}</p>}
         {(fetchedCount > 0 || !artifactUnavailable) && <p>{fetchedCount} fetched · {shownCount} shown · {omittedCount} omitted</p>}
         <AnalysisCoverage coverage={coverage} />
@@ -113,7 +113,7 @@ function AnalysisPreview({ value }: { value: ReturnType<typeof adminAnalysisPrev
           {sourceKind === "inventory" && typeof row.stock === "number" && (
             <p>{quantity(row.stock, "unit")}{row.inStock === false ? " · Out of stock" : row.lowStock === true ? " · Low stock" : ""}</p>
           )}
-          {sourceKind === "inventory" && typeof row.updatedAt === "string" && <p className="text-muted-foreground">Observed {row.updatedAt}</p>}
+          {sourceKind === "inventory" && typeof row.updatedAt === "string" && <p className="text-muted-foreground">Record updated {row.updatedAt}</p>}
           {sourceKind === "returns" && typeof row.status === "string" && (
             <p>{row.status}{typeof row.decision === "string" && ` · Decision ${row.decision.replaceAll("_", " ")}`}</p>
           )}

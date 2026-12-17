@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { isToolUIPart } from "ai";
 import type { AdminUIMessage } from "./admin-agent";
+import { saveMemoryInputSchema, saveMemoryOutputSchema } from "./admin-sandbox-contract";
 import type { AdminToolTurnBudget } from "./admin-tool-budget";
+import { operationIdFor } from "./admin-workspace-store";
 import { hash, sessionKey } from "./shopping-session";
 
 const errors = {
@@ -39,6 +41,7 @@ export type AdminTurn = {
   messageId: string; assistantId: string; fingerprint: string; historyCount: number;
   state: "starting" | "running" | "completed" | "failed"; runId?: string;
   wake?: { id: string; at: number };
+  memoryRequiredRevision?: number;
 };
 export type AdminSession = AdminConversation & {
   expiresAt: number; revision: number; messages: AdminUIMessage[];
@@ -46,6 +49,7 @@ export type AdminSession = AdminConversation & {
   lastTurnState?: "completed" | "failed";
   pendingAdmissionHistory?: AdminUIMessage[];
   memory?: AdminConversationMemory;
+  memoryRequiredRevision?: number;
   toolBudget?: AdminToolTurnBudget;
 };
 
@@ -154,13 +158,18 @@ export function reserveAdminTurn(ref: AdminConversation, revision: number, messa
     if (session.activeMessageId || session.revision !== revision ||
         Object.values(session.turns).some(turn => turn.assistantId === message.id)) throw new AdminSessionError(409);
     if (session.messages.length >= 39) throw new AdminSessionError(413);
+    const requiredRevision = Math.max(session.memoryRequiredRevision ?? 0, retainedMemoryRevision(session));
+    if (requiredRevision > 0) session.memoryRequiredRevision = requiredRevision;
     session.messages.push(message);
     if (Buffer.byteLength(JSON.stringify(session.messages)) + 1 +
         ADMIN_ANALYSIS_MESSAGE_BYTES + pendingReceiptBytes(session.messages) > 131072) {
       throw new AdminSessionError(413);
     }
     session.pendingAdmissionHistory = structuredClone(session.messages);
-    const turn: AdminTurn = { messageId: message.id, assistantId, fingerprint, historyCount: session.messages.length, state: "starting" };
+    const turn: AdminTurn = {
+      messageId: message.id, assistantId, fingerprint, historyCount: session.messages.length, state: "starting",
+      memoryRequiredRevision: session.memoryRequiredRevision,
+    };
     session.turns = { ...session.turns, [message.id]: turn };
     session.activeMessageId = message.id;
     session.revision++;
@@ -201,10 +210,13 @@ export function updateAdminToolBudget(context: AdminRunContext, apply: (budget: 
   });
 }
 
-export async function readAdminConversationMemory(context: AdminTurnContext) {
+export async function readAdminConversationMemory(context: AdminTurnContext, options?: { forPreload: boolean }) {
   const session = await readAdminSession(context);
-  matchingTurn(session, context);
-  return session.memory;
+  const { memoryRequiredRevision } = matchingTurn(session, context);
+  const memory = session.memory;
+  if (memoryRequiredRevision !== undefined &&
+      ((memory?.revision ?? 0) < memoryRequiredRevision || (options?.forPreload && memory?.status !== "loaded"))) return;
+  return memory;
 }
 
 function checkMemoryResult(result: AdminConversationMemory) {
@@ -218,21 +230,33 @@ function checkMemoryResult(result: AdminConversationMemory) {
 export async function checkpointAdminConversationMemory(context: AdminTurnContext, result: AdminConversationMemory) {
   checkMemoryResult(result);
   const session = await update(context, session => {
-    matchingTurn(session, context);
-    session.memory ??= result;
+    const { memoryRequiredRevision } = matchingTurn(session, context);
+    if (memoryRequiredRevision === undefined) {
+      session.memory ??= result;
+    } else {
+      updateMemoryCache(session, result.status === "loaded" && (result.revision ?? 0) >= memoryRequiredRevision ? result : {
+        status: "unavailable", context: "", revision: memoryRequiredRevision,
+        notice: "Saved context could not be loaded at the required revision.",
+      });
+    }
   });
   return session.memory!;
+}
+
+function updateMemoryCache(session: AdminSession, result: AdminConversationMemory) {
+  const revision = result.revision ?? -1;
+  const cachedRevision = session.memory?.revision ?? -1;
+  if (!session.memory || revision > cachedRevision ||
+      (revision === cachedRevision && session.memory.status === "unavailable" && result.status === "loaded")) {
+    session.memory = result;
+  }
 }
 
 export async function updateAdminConversationMemory(context: AdminTurnContext, result: AdminConversationMemory) {
   checkMemoryResult(result);
   const session = await update(context, session => {
     matchingTurn(session, context);
-    if ((result.revision ?? -1) > (session.memory?.revision ?? -1)) {
-      session.memory = result;
-    } else {
-      session.memory ??= result;
-    }
+    updateMemoryCache(session, result);
   });
   return session.memory!;
 }
@@ -267,6 +291,34 @@ export function failUnadmittedAdminTurn(context: AdminTurnContext) {
 
 type FinalTurn = { message?: AdminUIMessage; state: "completed" | "failed" };
 
+function savedMemoryRevision(part: AdminUIMessage["parts"][number]) {
+  if (part.type !== "tool-saveMemory" || part.state !== "output-available" || part.output?.status !== "saved") return 0;
+  const revision = part.output.revision ?? 0;
+  return Number.isSafeInteger(revision) && revision > 0 ? revision : 0;
+}
+
+function retainedMemoryRevision(session: AdminSession) {
+  const { id, authId, ownerHash } = session;
+  let requiredRevision = 0;
+  for (const { messageId, assistantId, runId, state } of Object.values(session.turns)) {
+    if (!runId || (state !== "completed" && state !== "failed")) continue;
+    const message = session.messages.find(message => message.id === assistantId && message.role === "assistant");
+    if (!message) continue;
+    const context = { id, authId, ownerHash, messageId, assistantId, runId };
+    for (const part of message.parts) {
+      if (part.type !== "tool-saveMemory" || part.state !== "output-available" || part.preliminary || part.providerExecuted) continue;
+      const revision = savedMemoryRevision(part);
+      if (revision <= requiredRevision || !saveMemoryInputSchema.safeParse(part.input).success ||
+          !saveMemoryOutputSchema.safeParse(part.output).success) continue;
+      if (part.output.assistantId === assistantId && part.output.toolCallId === part.toolCallId &&
+          part.output.operationId === operationIdFor(context, part.toolCallId)) {
+        requiredRevision = revision;
+      }
+    }
+  }
+  return requiredRevision;
+}
+
 export function finishAdminTurn(context: AdminRunContext, message: AdminUIMessage | undefined, state: FinalTurn["state"],
   projectAnalysis?: (budget: AdminToolTurnBudget) => FinalTurn) {
   return update(context, session => {
@@ -291,7 +343,13 @@ export function finishAdminTurn(context: AdminRunContext, message: AdminUIMessag
         session.messages.push(bounded.parts.length <= 100 && Buffer.byteLength(JSON.stringify(bounded)) <= 262144
           ? bounded : { ...bounded, parts: [notice] });
         final.state = "failed";
-      } else session.messages.push(final.message);
+      } else {
+        session.messages.push(final.message);
+        if (session.toolBudget?.analysis) {
+          const requiredRevision = Math.max(session.memoryRequiredRevision ?? 0, ...final.message.parts.map(savedMemoryRevision));
+          if (requiredRevision > 0) session.memoryRequiredRevision = requiredRevision;
+        }
+      }
     }
     session.lastTurnState = turn.state = final.state;
     delete session.activeMessageId;
@@ -315,6 +373,7 @@ export function repairAdminAssistantParts(
       const message = session.messages.find(message => message.id === turn.assistantId && message.role === "assistant");
       if (!message) continue;
       let replaced = false;
+      let requiredRevision = session.memoryRequiredRevision ?? 0;
       const parts = message.parts.map(part => {
         if (!isToolUIPart(part)) return part;
         const current = JSON.stringify(part);
@@ -322,10 +381,12 @@ export function repairAdminAssistantParts(
           previous.toolCallId === part.toolCallId && previous.type === part.type && JSON.stringify(previous) === current);
         if (!replacement || JSON.stringify(replacement.next) === current) return part;
         replaced = true;
+        requiredRevision = Math.max(requiredRevision, savedMemoryRevision(replacement.next));
         return replacement.next;
       });
       if (!replaced || Buffer.byteLength(JSON.stringify({ ...message, parts })) > ADMIN_ANALYSIS_MESSAGE_BYTES) continue;
       message.parts = parts;
+      if (requiredRevision > 0) session.memoryRequiredRevision = requiredRevision;
       changed = true;
     }
     if (changed) session.revision++;
