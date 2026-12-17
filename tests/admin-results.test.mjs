@@ -177,6 +177,16 @@ test("inventory retains page boundaries, counts and false-valued filters even fo
   assert.match(low, /No previous page · No next page/);
 });
 
+test("saved inventory results render legacy arrays with 201 IDs", () => {
+  const productIds = Array.from({ length: 201 }, (_, index) => `sku-${index}`);
+  const output = { data: [stock], meta: { pagination } };
+  const html = result(tool("getInventoryStock", output, { productIds, lowStock: false, inStock: false }));
+  assert.match(html, /sku-199, sku-200 · Low stock excluded · Out of stock only/);
+  assert.match(html, /Desk lamp/);
+  const malformed = result(tool("getInventoryStock", output, { productIds: [...productIds, "bad,id"] }));
+  assert.match(malformed, /Inventory lookup failed/);
+});
+
 test("sales use the backend count, dates and totals separately from row revenue in cents", () => {
   const html = result(tool("getSalesAnalytics", { data: [sale], meta: salesMeta }, { productId: "p1" }));
   assert.match(html, /p1 · 14 days/);

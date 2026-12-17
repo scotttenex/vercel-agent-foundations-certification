@@ -1,8 +1,31 @@
 import type { UIMessageChunk } from "ai";
-import { createShoppingUIStream, type createShoppingReplayStream, RESPONSE_ERROR } from "./shopping-http";
+import { createShoppingUIStream, type createShoppingReplayStream, RESPONSE_ERROR, shoppingSnapshot } from "./shopping-http";
 
-export { shoppingSnapshot as adminSnapshot, ShoppingStreamOverflowError as AdminStreamOverflowError,
+export { ShoppingStreamOverflowError as AdminStreamOverflowError,
   ShoppingStreamMissingTailError as AdminStreamMissingTailError, RESPONSE_ERROR } from "./shopping-http";
+
+const SNAPSHOT_TIMEOUT_MS = 5000;
+
+export class AdminStreamReadTimeoutError extends Error {}
+
+export function adminSnapshot(readable: Parameters<typeof shoppingSnapshot>[0], count: number) {
+  return shoppingSnapshot(readable, count, {
+    deadline: Date.now() + SNAPSHOT_TIMEOUT_MS,
+    timeoutError: () => new AdminStreamReadTimeoutError("Response stream prefix timed out."),
+  });
+}
+
+export async function readAdminStreamBoundary<T>(read: () => PromiseLike<T>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Response stream boundary lookup timed out.")), SNAPSHOT_TIMEOUT_MS);
+      }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
 
 export function createAdminReplayStream(...[run, assistantId, startIndex = 0, strict = false]: Parameters<typeof createShoppingReplayStream>) {
   const toolNames = new Map<string, string>();

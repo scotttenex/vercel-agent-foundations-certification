@@ -14,17 +14,19 @@ const {
   AdminSessionError, adminSessionKey, adminSessionScript, createAdminConversation, readAdminSession, publicAdminSession,
   reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake, releaseAdminWake, repairAdminAssistantParts,
   readAdminConversationMemory, checkpointAdminConversationMemory, updateAdminConversationMemory,
-  ADMIN_ANALYSIS_MESSAGE_BYTES,
+  ADMIN_ANALYSIS_MESSAGE_BYTES, markAdminStepLimit,
 } = await import("../lib/admin-session.ts");
 hooks.deregister();
 
 const records = new Map();
 const unavailable = "internal storage failure";
 let lostWrite;
+let beforeCompare;
 let owner;
 beforeEach(() => {
   records.clear();
   lostWrite = false;
+  beforeCompare = undefined;
   owner = { id: crypto.randomUUID(), ownerHash: "d".repeat(64), expiresAt: Date.now() + 60000 };
   process.env.KV_REST_API_URL = "https://redis.invalid";
   process.env.KV_REST_API_TOKEN = "offline";
@@ -37,6 +39,7 @@ globalThis.fetch = async (url, init) => {
   assert.deepEqual([url, init.method, init.cache, command, script, count],
     [process.env.KV_REST_API_URL, "POST", "no-store", "EVAL", adminSessionScript, "1"]);
   assert.match(key, /^shipshop:admin:chat:[a-f0-9]{64}$/);
+  if (next && beforeCompare) await beforeCompare(JSON.parse(next));
   if (next && (records.get(key) ?? "") === previous) {
     assert.equal(Number(expiresAt), JSON.parse(next).expiresAt);
     records.set(key, next);
@@ -152,6 +155,28 @@ test("oversized responses release the turn with a bounded interrupted assistant 
   assert.equal((await readAdminSession(session)).revision, 6);
 });
 
+test("a lost step-limit acknowledgement can retry and preserve one notice beside bounded lookup results", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  await attachAdminRun(turn, turn.runId);
+  lostWrite = true;
+  await assert.rejects(markAdminStepLimit(turn), status(503));
+  await markAdminStepLimit(turn);
+  const marked = await readAdminSession(turn);
+  assert.equal(marked.turns.request.incompleteReason, "step-limit");
+  assert.equal(marked.revision, 1);
+  assert.doesNotMatch(JSON.stringify(publicAdminSession(marked)), /incompleteReason/);
+  const lookup = { type: "tool-getAllCategories", toolCallId: "read", state: "output-available", input: {}, output: { categories: [] } };
+  const reply = answer(turn.assistantId, "p".repeat(262145));
+  reply.parts.push(lookup);
+  const saved = await finishAdminTurn(turn, reply, "completed");
+  assert.equal(saved.lastTurnState, "failed");
+  assert.deepEqual(saved.messages.at(-1).parts[0], lookup);
+  assert.deepEqual(saved.messages.at(-1).parts.slice(1).map(part => [part.type, part.state]), [["text", "streaming"]]);
+  assert.match(saved.messages.at(-1).parts[1].text, /step limit/i);
+  assert.deepEqual(await finishAdminTurn(turn, reply, "completed"), saved);
+});
+
 test("admission reserves a complete analysis reply within the history limit", async () => {
   const session = await createAdminConversation(owner);
   const limit = 128 * 1024 - ADMIN_ANALYSIS_MESSAGE_BYTES - 1;
@@ -171,21 +196,92 @@ test("admission reserves a complete analysis reply within the history limit", as
   assert.equal((await reserveAdminTurn(smaller, 2, user("follow"))).messages.length, 3);
 });
 
-test("memory initialization is private and first-write-wins, with monotonic correction refreshes", async () => {
+test("concurrent preloads keep the first checkpoint while corrections refresh the private cache", async () => {
   const session = await createAdminConversation(owner);
   const turn = context(await reserveAdminTurn(session, 0, user()));
   assert.equal(await readAdminConversationMemory(turn), undefined);
   const empty = { status: "empty", context: "" };
   const unavailable = { status: "unavailable", context: "", notice: "Memory could not be loaded." };
-  const writes = await Promise.all([checkpointAdminConversationMemory(turn, empty), checkpointAdminConversationMemory(turn, unavailable)]);
-  assert.deepEqual(writes[0], writes[1]);
+  const writes = await Promise.all([checkpointAdminConversationMemory(turn, unavailable), checkpointAdminConversationMemory(turn, empty)]);
+  assert.deepEqual(writes, [unavailable, unavailable]);
   const correction = { status: "loaded", context: "Calendar weeks", revision: 2 };
   assert.deepEqual(await updateAdminConversationMemory(turn, correction), correction);
   assert.deepEqual(await updateAdminConversationMemory(turn, { ...correction, revision: 1, context: "Old preference" }), correction);
-  assert.deepEqual(await checkpointAdminConversationMemory(turn, unavailable), correction);
+  assert.deepEqual(await checkpointAdminConversationMemory(turn, unavailable), unavailable);
+  assert.deepEqual(await readAdminConversationMemory(turn), correction);
   await assert.rejects(readAdminConversationMemory({ ...turn, assistantId: "other" }), status(409));
   assert.ok(!JSON.stringify(publicAdminSession(await readAdminSession(turn))).includes("Calendar weeks"));
   assert.equal((await readAdminSession(turn)).revision, 1);
+});
+
+test("a lost preload CAS reply preserves the selection for the owned run", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  const unavailable = { status: "unavailable", context: "", notice: "Saved context could not be loaded." };
+  await attachAdminRun(turn, turn.runId);
+  lostWrite = true;
+  await assert.rejects(checkpointAdminConversationMemory(turn, unavailable), status(503));
+  assert.deepEqual(await checkpointAdminConversationMemory(turn), unavailable);
+  assert.deepEqual(await checkpointAdminConversationMemory(turn, { status: "empty", context: "" }), unavailable);
+  for (const invalid of [{ ...turn, runId: "other-run" }, { ...turn, assistantId: "other-assistant" }]) {
+    await assert.rejects(checkpointAdminConversationMemory(invalid), status(409));
+    await assert.rejects(checkpointAdminConversationMemory(invalid, unavailable), status(409));
+  }
+  const snapshot = await readAdminSession(turn);
+  assert.deepEqual(snapshot.memory, unavailable);
+  assert.doesNotMatch(JSON.stringify(publicAdminSession(snapshot)), /Saved context could not be loaded|preloadMemory/);
+});
+
+for (const refreshed of [{ status: "empty", context: "" }, { status: "loaded", context: "Calendar weeks", revision: 2 }]) {
+  test(`the next preload retries unversioned unavailable memory and caches ${refreshed.status}`, async () => {
+    const session = await createAdminConversation(owner);
+    const turn = context(await reserveAdminTurn(session, 0, user()));
+    const unavailable = { status: "unavailable", context: "", notice: "Saved context could not be loaded." };
+    assert.deepEqual(await checkpointAdminConversationMemory(turn, unavailable), unavailable);
+    assert.deepEqual(await readAdminConversationMemory(turn), unavailable);
+    assert.deepEqual(await checkpointAdminConversationMemory(turn), unavailable);
+    const saved = await finishAdminTurn(turn, undefined, "completed");
+    const follow = context(await reserveAdminTurn(saved, saved.revision, user("follow")));
+    assert.equal(await checkpointAdminConversationMemory(follow), undefined);
+    assert.deepEqual(await checkpointAdminConversationMemory(follow, refreshed), refreshed);
+    assert.deepEqual(await checkpointAdminConversationMemory(follow), refreshed);
+    assert.deepEqual(await checkpointAdminConversationMemory(turn), unavailable);
+  });
+}
+
+test("an attached turn without a preload checkpoint pins a shared cache hit", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  const cached = { status: "loaded", context: "Fiscal weeks", revision: 1 };
+  await attachAdminRun(turn, turn.runId);
+  await updateAdminConversationMemory(turn, cached);
+  assert.deepEqual(await checkpointAdminConversationMemory(turn), cached);
+  const correction = { status: "loaded", context: "Calendar weeks", revision: 2 };
+  await updateAdminConversationMemory(turn, correction);
+  assert.deepEqual(await checkpointAdminConversationMemory(turn), cached);
+  const snapshot = await readAdminSession(turn);
+  assert.deepEqual(snapshot.memory, correction);
+  assert.doesNotMatch(JSON.stringify(publicAdminSession(snapshot)), /Fiscal weeks|Calendar weeks|preloadMemory/);
+});
+
+test("a preload CAS returns a racing higher unavailable save result and respects the frozen floor", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  const saved = await finishAdminTurn(turn, {
+    id: turn.assistantId, role: "assistant", parts: [savedMemoryPart(turn, "save", 2)],
+  }, "completed");
+  const follow = context(await reserveAdminTurn(saved, saved.revision, user("follow")));
+  const candidate = { status: "loaded", context: "Revision two", revision: 2 };
+  const racing = { status: "unavailable", context: "", revision: 3, notice: "Revision three could not be loaded." };
+  beforeCompare = async proposed => {
+    assert.deepEqual(proposed.memory, candidate);
+    beforeCompare = undefined;
+    await updateAdminConversationMemory(follow, racing);
+  };
+  assert.deepEqual(await checkpointAdminConversationMemory(follow, candidate), racing);
+  assert.deepEqual(await checkpointAdminConversationMemory(follow, { status: "empty", context: "" }), racing);
+  assert.deepEqual(await readAdminConversationMemory(follow), racing);
+  assert.deepEqual(await checkpointAdminConversationMemory(follow), racing);
 });
 
 function savedMemoryPart(turn, toolCallId, revision) {
@@ -213,14 +309,14 @@ test("new turns recover the highest saved memory revision from legacy conversati
 
   const reserved = await reserveAdminTurn(legacy, legacy.revision, user("follow"));
   const follow = context(reserved);
-  assert.equal(await readAdminConversationMemory(follow, { forPreload: true }), undefined);
+  assert.equal(await checkpointAdminConversationMemory(follow), undefined);
   assert.equal(reserved.memoryRequiredRevision, 2);
   assert.equal(reserved.turns.follow.memoryRequiredRevision, 2);
   assert.equal(Object.hasOwn(publicAdminSession(reserved), "memoryRequiredRevision"), false);
   assert.equal(Object.hasOwn(publicAdminSession(reserved).activeTurn, "memoryRequiredRevision"), false);
   const refreshed = { status: "loaded", context: "Calendar weeks", revision: 2 };
   await checkpointAdminConversationMemory(follow, refreshed);
-  assert.deepEqual(await readAdminConversationMemory(follow, { forPreload: true }), refreshed);
+  assert.deepEqual(await checkpointAdminConversationMemory(follow), refreshed);
 });
 
 test("an older repair before admission cannot hide a newer canonical legacy save", async () => {
@@ -239,7 +335,7 @@ test("an older repair before admission cannot hide a newer canonical legacy save
   const reserved = await reserveAdminTurn(repaired, repaired.revision, user("follow"));
   assert.equal(reserved.memoryRequiredRevision, 2);
   assert.equal(reserved.turns.follow.memoryRequiredRevision, 2);
-  assert.equal(await readAdminConversationMemory(context(reserved), { forPreload: true }), undefined);
+  assert.equal(await checkpointAdminConversationMemory(context(reserved)), undefined);
 });
 
 test("invalid, preliminary, and foreign saved memory frames do not set a legacy floor", async () => {
@@ -267,7 +363,7 @@ test("invalid, preliminary, and foreign saved memory frames do not set a legacy 
   const reserved = await reserveAdminTurn(legacy, legacy.revision, user("follow"));
   assert.equal(reserved.memoryRequiredRevision, undefined);
   assert.equal(reserved.turns.follow.memoryRequiredRevision, undefined);
-  assert.deepEqual(await readAdminConversationMemory(context(reserved), { forPreload: true }), cached);
+  assert.deepEqual(await checkpointAdminConversationMemory(context(reserved)), cached);
 });
 
 test("wake release requires the exact claim identity and cannot clear a later owner", async t => {

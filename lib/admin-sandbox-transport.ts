@@ -41,7 +41,7 @@ function responseWithBody(response: Response, body: BodyInit | null) {
 // The durable claim grants one invocation of effect(). The SDK may retry
 // within it, but all retries see this attempt's original response or error.
 export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
-  type Effect = { beforeSend: () => Promise<void>; dispatched?: boolean; closed?: boolean; identity?: string; response?: Promise<{ original: Response; body: ArrayBuffer | null }> };
+  type Effect = { beforeSend: () => Promise<void>; onRateLimited?: (seconds?: number) => Promise<void>; dispatched?: boolean; closed?: boolean; identity?: string; response?: Promise<{ original: Response; body: ArrayBuffer | null }> };
   let current: Effect | undefined;
   let rawBytes = 0;
   let limited = false;
@@ -76,6 +76,15 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
           if (bytes > effectResponseLimit) throw new Error("Sandbox effect response exceeded its limit.");
         });
         const responseBody = bounded && await responseWithBody(original, bounded).arrayBuffer();
+        // This is a retry assumption matching the SDK, not proof of no effect.
+        // Only a complete response to the actual named request can record it.
+        if (original.status === 429 && url.origin === "https://api.vercel.com" &&
+            (method === "POST" && url.pathname === "/v3/sandboxes" ||
+             method === "GET" && /^\/v2\/sandboxes\/[^/]+$/.test(url.pathname) && url.searchParams.get("resume") === "true")) {
+          const header = original.headers.get("Retry-After");
+          const seconds = header?.trim() ? Number(header) : NaN;
+          await effect.onRateLimited?.(Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined);
+        }
         return { original, body: responseBody };
       })();
       const response = await effect.response;
@@ -95,9 +104,9 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
   return {
     fetch,
     get limited() { return limited; },
-    async effect<T>(apply: () => Promise<T>, beforeSend = async () => {}, onUnsent = async () => {}): Promise<T> {
+    async effect<T>(apply: () => Promise<T>, beforeSend = async () => {}, onUnsent = async () => {}, onRateLimited?: (seconds?: number) => Promise<void>): Promise<T> {
       if (current) throw new Error("Concurrent sandbox effects are forbidden.");
-      const effect: Effect = { beforeSend };
+      const effect: Effect = { beforeSend, onRateLimited };
       current = effect;
       try { return await apply(); }
       catch (error) {

@@ -1,19 +1,26 @@
 import { normalizeUIMessageStreamParts } from "@ai-sdk/workflow";
 import { isToolUIPart, safeValidateUIMessages, readUIMessageStream, UIMessageStreamError, type UIMessageChunk } from "ai";
 import { getRun } from "workflow/api";
-import { WorkflowWorldError } from "workflow/errors";
 import type { AdminUIMessage } from "./admin-agent";
-import { adminSnapshot, AdminStreamOverflowError, AdminStreamMissingTailError, createAdminReplayStream, RESPONSE_ERROR } from "./admin-http";
-import { createAdminTools } from "./admin-tools";
+import {
+  adminSnapshot, AdminStreamOverflowError, AdminStreamMissingTailError, AdminStreamReadTimeoutError,
+  createAdminReplayStream, readAdminStreamBoundary, RESPONSE_ERROR,
+} from "./admin-http";
+import { adminHistoryTools } from "./admin-history";
 import { adminToolNames } from "./admin-contract";
 import {
   finishAdminTurn, readAdminSession, repairAdminAssistantParts, type AdminRunContext, type AdminSession,
 } from "./admin-session";
 import { bashInputSchema, bashOutputSchema, saveMemoryInputSchema, saveMemoryOutputSchema } from "./admin-sandbox-contract";
-import { digestAdminToolValue, projectAdminToolTurn } from "./admin-tool-budget";
+import { digestAdminToolValue, projectAdminToolTurn, type AdminToolTurnBudget } from "./admin-tool-budget";
 import { operationIdFor } from "./admin-workspace-store";
 
 type AssistantPart = AdminUIMessage["parts"][number];
+type StreamBoundary = "producer-finished" | "workflow-terminal";
+
+function isReservedOperation(call: AdminToolTurnBudget["calls"][number]) {
+  return Boolean(call.reserved) && (call.name === "bash" || call.name === "saveMemory");
+}
 
 async function readOperationParts(context: AdminRunContext): Promise<AssistantPart[]> {
   // Recovery only reads receipts. Keep sandbox runtime isolated from the
@@ -21,6 +28,7 @@ async function readOperationParts(context: AdminRunContext): Promise<AssistantPa
   const { listAdminOperationReceipts } = await import("./admin-sandbox");
   const receipts = await listAdminOperationReceipts(context, context.assistantId);
   return receipts.flatMap(receipt => {
+    if (receipt.toolName !== "bash" && receipt.toolName !== "saveMemory") return [];
     const schemas = receipt.toolName === "bash"
       ? { input: bashInputSchema, output: bashOutputSchema }
       : { input: saveMemoryInputSchema, output: saveMemoryOutputSchema };
@@ -69,7 +77,7 @@ export async function reconcileAdminOperationParts(session: AdminSession) {
   return updates.length ? repairAdminAssistantParts(session, updates) : session;
 }
 
-export async function finalizeAdminTurn(context: AdminRunContext, failed: boolean): Promise<"completed" | "failed"> {
+export async function finalizeAdminTurn(context: AdminRunContext, failed: boolean, boundary?: StreamBoundary): Promise<"completed" | "failed"> {
   "use step";
   const run = getRun(context.runId);
   let state: "completed" | "failed" = failed ? "failed" : "completed";
@@ -80,20 +88,18 @@ export async function finalizeAdminTurn(context: AdminRunContext, failed: boolea
       (turn.state === "completed" || turn.state === "failed")) return turn.state;
   const toolBudget = session.activeMessageId === context.messageId && turn?.assistantId === context.assistantId &&
     turn.runId === context.runId ? session.toolBudget : undefined;
-  const hasOperation = toolBudget?.calls.some(call => call.reserved && (call.name === "bash" || call.name === "saveMemory"));
-  const ledgerParts = hasOperation ? await readOperationParts(context).catch(() => []) : [];
+  const hasOperation = toolBudget?.calls.some(isReservedOperation);
+  const ledgerParts = hasOperation ? await readOperationParts(context).catch(() => undefined) : undefined;
+  let timedOut = false;
   try {
     // Read only persisted parts. Waiting for this workflow's returnValue here
     // would deadlock, and a terminal failure can leave the writable open.
     const readable = run.getReadable({ startIndex: 0 });
     let count: number;
-    try { count = (await readable.getTailIndex()) + 1; }
+    try { count = (await readAdminStreamBoundary(() => readable.getTailIndex())) + 1; }
     catch (error) {
-      if ((failed || hasOperation) && WorkflowWorldError.is(error) && error.status === 404) {
-        count = 0;
-        state = "failed";
-      }
-      else throw error;
+      void readable.cancel().catch(() => {});
+      throw error;
     }
     const replay = createAdminReplayStream({
       readable: adminSnapshot(readable, count), returnValue: Promise.resolve(),
@@ -113,23 +119,25 @@ export async function finalizeAdminTurn(context: AdminRunContext, failed: boolea
     for await (const snapshot of readUIMessageStream<AdminUIMessage>({ stream, terminateOnError: true })) {
       message = structuredClone(snapshot);
     }
-    if (!failed && message?.parts.some(part => (part.type === "text" || part.type === "reasoning") && part.state === "streaming")) {
-      if (!toolBudget?.analysis) throw new Error("Incomplete response history.");
-      state = "failed";
-    }
   } catch (error) {
     // Retry storage/transient read failures without discarding completed tools.
     // A bound operation remains recoverable even if the provider lost its
     // stream tail. Preserve the receipt and mark the reply incomplete.
-    if (!(error instanceof AdminStreamOverflowError || UIMessageStreamError.isInstance(error) ||
-        (hasOperation && (error instanceof AdminStreamMissingTailError || WorkflowWorldError.is(error) && error.status === 404)))) {
+    if (error instanceof AdminStreamReadTimeoutError && hasOperation && ledgerParts) {
+      // Older callers may have no explicit producer boundary. A workflow
+      // status read can confirm termination without waiting on its return value.
+      const status = boundary ? undefined : await readAdminStreamBoundary(() => run.status).catch(() => undefined);
+      timedOut = Boolean(boundary) || status === "completed" || status === "failed" || status === "cancelled";
+    }
+    if (!(timedOut || error instanceof AdminStreamOverflowError || UIMessageStreamError.isInstance(error) ||
+        (hasOperation && error instanceof AdminStreamMissingTailError))) {
       throw new Error("Response history could not be saved.");
     }
     state = "failed";
     const parts: AdminUIMessage["parts"] = [];
-    const tools = createAdminTools({ id: context.authId, ownerHash: context.ownerHash });
+    const tools = adminHistoryTools({ id: context.authId, ownerHash: context.ownerHash });
     for (const part of message?.parts ?? []) {
-      if (!isToolUIPart(part) || part.state !== "output-available" || part.preliminary ||
+      if (!isToolUIPart(part) || part.state !== "output-available" || part.preliminary || part.providerExecuted ||
           !adminToolNames.some(name => part.type === `tool-${name}`)) continue;
       const validated = await safeValidateUIMessages<AdminUIMessage>({
         messages: [{ id: context.assistantId, role: "assistant", parts: [part] }], tools,
@@ -141,6 +149,11 @@ export async function finalizeAdminTurn(context: AdminRunContext, failed: boolea
     if (!toolBudget?.analysis) parts.push({ type: "text", text: RESPONSE_ERROR });
     message = { id: context.assistantId, role: "assistant", parts };
   }
+  if (failed && boundary === "producer-finished" && !toolBudget?.analysis && turn?.incompleteReason !== "step-limit" &&
+      !message?.parts.some(part => part.type === "text" && part.text === RESPONSE_ERROR)) {
+    message ??= { id: context.assistantId, role: "assistant", parts: [] };
+    message.parts.push({ type: "text", text: RESPONSE_ERROR });
+  }
   if (state === "failed" && message) {
     // A part can end before the turn fails. Keep it out of future model input.
     for (const part of message.parts) {
@@ -148,7 +161,12 @@ export async function finalizeAdminTurn(context: AdminRunContext, failed: boolea
     }
   }
   const saved = await finishAdminTurn(context, message?.parts.length ? message : undefined, state,
-    budget => projectAdminToolTurn(context.assistantId, budget, message, state, ledgerParts));
+    (budget, effectiveState) => projectAdminToolTurn(context.assistantId, timedOut ? {
+      ...budget,
+      // A timeout leaves the reserved slot repairable. Use the owned ledger
+      // as the result authority for this path, including a successful empty read.
+      calls: budget.calls.map(call => isReservedOperation(call) ? { ...call, result: undefined } : call),
+    } : budget, message, effectiveState, ledgerParts));
   const result = saved.turns[context.messageId].state;
   if (result !== "completed" && result !== "failed") throw new Error("Response history could not be saved.");
   return result;

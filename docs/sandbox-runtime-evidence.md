@@ -83,3 +83,22 @@ A fresh isolated Development `smoke-sandbox.mjs` run used workspace `shipshop-ad
 Independent code review approved the final diff with no remaining findings; the architecture review reported CLEAR. Focused re-review tests passed, and TypeScript language-server diagnostics reported no errors across all twenty-two changed code and test files.
 
 These checks update the open PR. They do not establish a new Production deployment or complete the separate certification release gates listed above.
+
+## Additional PR #7 recovery fixes — 2026-12-17
+
+The final review-fix suite passed all **604 tests**, with zero failures, skips or cancellations. `pnpm typecheck`, `pnpm build` and `git diff --check` passed. No dependency or package configuration changed. There is no configured lint command; the existing intermediate Workflow `import.meta` build warning remains.
+
+Fresh regressions cover these six changes:
+
+- Named Sandbox create/resume requests record complete HTTP 429 responses and permit at most three separately fenced dispatches per retry batch. Recovery reconciles lineage before another attempt, preserves pending writes and cooldowns across takeovers, and adopts a unique late session. Atomic replacement grants retain one prior observation; proven-unsent replacements restore it. Early timer wakeups cannot bypass the absolute retry deadline. Request-specific cancellation prevents the installed SDK's cached retry waits from consuming the workflow's cooldown twice.
+- Admin stream prefixes have a five-second total read budget. Terminal timeout recovery requires a confirmed producer/workflow boundary, an admitted operation and a successful owned-ledger read. Tail-index/storage failures, including typed 404 responses, remain retryable. Empty ledgers retain the same repairable slot.
+- An unavailable memory preload can be retried by a later turn. Each admitted turn privately pins its selected context so same-run redelivery remains stable, including lost acknowledgments and concurrent cache updates; validated memory floors remain monotonic.
+- The twelfth tool-calling step records a durable incomplete reason. Canonical compare-and-set retries preserve trusted results and exactly one bounded notice instead of committing an apparently successful answer. A normal stop at step twelve still succeeds.
+- Legacy inventory tool inputs above the newer 200-product limit remain readable through admission, recovery and rendering. New model calls and artifact preparation retain the current input limit.
+- Operation lifecycle headers distinguish terminal uncertainty from pending work without changing response JSON. Terminal and legacy uncertain receipts use manual checks. Pending work continues polling beyond one minute; retry after a temporary error restores the automatic cadence, while an explicit manual check remains one-shot through errors and retries.
+
+Independent code review approved the fixes with no remaining findings; architecture review reported **CLEAR**. The final polling re-review passed all 24 focused tests and confirmed the 66-second regression and manual retry behavior. TypeScript diagnostics for the final changed component and its regression file reported no errors.
+
+The named-request 429 retry policy is an explicit POC assumption: Vercel's public API does not guarantee that a 429 means the original request had no effect. Bounded retries and reconciliation reduce that risk; they do not prove exactly-once provider behavior. Incomplete responses, missing durable evidence, commands, writes and stops do not use this exception.
+
+This pass used offline regressions and the installed Sandbox SDK with controlled provider responses. It did **not** rerun the live Development Sandbox smoke or mutate store records. The live provider evidence above belongs to the earlier revision. Exact commit and connected Preview deployment status are recorded in the PR after push; a successful Preview build does not establish a new deployed runtime demonstration or Production release.

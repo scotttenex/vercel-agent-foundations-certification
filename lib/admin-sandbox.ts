@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { getContext, getVercelOidcToken } from "@vercel/oidc";
-import { Sandbox, Snapshot, type Command, type Session } from "@vercel/sandbox";
+import { APIError, Sandbox, Snapshot, type Command, type Session } from "@vercel/sandbox";
 import { readAdminIdentity } from "./admin-auth";
 import { getAdminAnalysisHelperSource, parseAdminAnalysisReport } from "./admin-analysis";
 import {
@@ -131,9 +131,38 @@ function saved(op: Receipt & { kind: "save" }, revision: number): WorkspaceOutco
 
 const terminalSession = (status: Session["status"]) => status === "stopped" || status === "failed" || status === "aborted";
 
+function rateLimitedName(active: Claim) {
+  const intent = active.checkpoint.intent;
+  const retry = intent?.retry;
+  if (!intent || !retry) return undefined;
+  return retry.status === "rate-limited" && retry.attemptId === intent.effect &&
+    active.effects[intent.effect] === retry.token && retry.generation <= active.generation &&
+    Number.isInteger(retry.ordinal) && retry.ordinal >= 1 && retry.ordinal <= 3 &&
+    Number.isSafeInteger(retry.retryAt) ? retry : undefined;
+}
+
+function reconcileUnsentName(active: Claim): Claim {
+  const intent = active.checkpoint.intent;
+  const prior = intent?.retry?.prior;
+  if (!intent || !prior || !active.effects[intent.effect] ||
+      active.unsentEffects?.[intent.effect] !== active.effects[intent.effect]) return active;
+  // Proof that the latest attempt was unsent says nothing about an older 429.
+  // Restore that bounded observation before inspecting provider lineage.
+  const restored = {
+    ...active, effects: { ...active.effects, [prior.attemptId]: prior.token },
+    unsentEffects: { ...active.unsentEffects },
+    checkpoint: { ...active.checkpoint, intent: { ...intent, effect: prior.attemptId, retry: prior } },
+  };
+  delete restored.effects[intent.effect];
+  delete restored.unsentEffects[intent.effect];
+  if (!rateLimitedName(restored)) throw new WorkspaceError("Prior Sandbox rate-limit evidence could not be confirmed.");
+  return restored;
+}
+
 class Attempt {
   readonly token = randomUUID();
   readonly signal = AbortSignal.timeout(operationTimeout);
+  readonly deadline = Date.now() + operationTimeout;
   readonly transport = createSandboxTransport();
   readonly ns: WorkspaceNamespace;
   readonly credentials: Awaited<ReturnType<typeof configuration>>["credentials"];
@@ -171,13 +200,15 @@ class Attempt {
     throw new WorkspaceError("Sandbox coordination could not settle.");
   }
 
-  private async effect<T>(label: string, apply: () => Promise<T>, cleanup = false): Promise<T> {
+  private async effect<T>(label: string, apply: () => Promise<T>, cleanup = false,
+    onRateLimited?: (seconds?: number) => Promise<void>, prepareGrant?: (active: Claim) => void): Promise<T> {
     if (!cleanup) await this.authorize();
     let granted = false;
     let granting = false;
     try {
       await this.update((_workspace, active) => {
         if (active.effects[label]) throw new WorkspaceError("Sandbox effect was already dispatched.");
+        prepareGrant?.(active);
         granting = true;
         active.effects[label] = this.token;
       });
@@ -194,12 +225,15 @@ class Attempt {
       const { active } = await this.claim();
       if (active.effects[label] !== this.token) throw new WorkspaceError("Sandbox effect ownership changed.");
       if (!cleanup) await this.authorize();
+      if (onRateLimited && Date.now() + 5000 >= this.deadline) {
+        throw new WorkspaceError("Sandbox name dispatch deferred until a fresh recovery budget is available.");
+      }
     }, async () => {
       await this.update((_workspace, active) => {
         if (active.effects[label] !== this.token) throw new WorkspaceError("Sandbox effect ownership changed.");
         (active.unsentEffects ??= {})[label] = this.token;
       }, AbortSignal.timeout(8000));
-    });
+    }, onRateLimited);
   }
 
   private validateBox(box: Sandbox, workspace: Workspace) {
@@ -257,13 +291,93 @@ class Attempt {
   private async create(workspace: Workspace) {
     const effect = "bootstrap-create";
     await this.update((_workspace, active) => { active.checkpoint.intent = { kind: "create", effect }; });
-    const box = this.validateBox(await this.effect(effect, () => Sandbox.create({
-      ...this.sdk(), name: this.ns.name, image: "vercel/sandbox/node:24", persistent: true, networkPolicy: "deny-all",
-      ports: [], timeout: sessionTimeout, resources: { vcpus: 1 },
-      snapshotExpiration: 0, keepLastSnapshots: { count: 2, expiration: 0 },
-      tags: { [creationTag]: workspace.creationMarker },
-    })), workspace);
-    return this.bind(this.exactSession(box));
+    return this.nameSession(workspace);
+  }
+
+  private async nameSession(workspace: Workspace): Promise<Session> {
+    for (;;) {
+      const { active } = await this.claim();
+      const intent = active.checkpoint.intent;
+      if (!intent) throw new WorkspaceError("Sandbox name intent is missing.");
+      const limited = rateLimitedName(active);
+      if (limited) {
+        // A late successor takes precedence over the POC retry assumption.
+        const recovered = await this.bindRecovered(workspace, active);
+        if (recovered) return this.bind(this.exactSession(await this.inspectBox(workspace), recovered.parent, recovered.id));
+        const wait = Math.max(0, limited.retryAt! - Date.now());
+        if (wait > 20_000 || Date.now() + wait + 5000 >= this.deadline) {
+          throw new WorkspaceError("Sandbox rate limited. Its outcome is uncertain; recovery can continue after the cooldown.");
+        }
+        if (wait) {
+          await delay(wait, this.signal);
+          // Timers can wake before the absolute deadline. Re-read the claim,
+          // cooldown and late provider candidates before granting a dispatch.
+          continue;
+        }
+      } else if (active.effects[intent.effect]) {
+        throw new WorkspaceError("Sandbox name dispatch remains uncertain.");
+      }
+      const attemptId = limited ? `name-${randomUUID()}` : intent.effect;
+      const batchId = limited && limited.ordinal < 3 ? limited.batchId : randomUUID();
+      const ordinal = limited && limited.ordinal < 3 ? limited.ordinal + 1 : 1;
+      const request = new AbortController();
+      const sdk = this.sdk(AbortSignal.any([this.signal, request.signal]));
+      try {
+        const box = this.validateBox(await this.effect(attemptId, () => intent.kind === "create"
+          ? Sandbox.create({
+            ...sdk, name: this.ns.name, image: "vercel/sandbox/node:24", persistent: true, networkPolicy: "deny-all",
+            ports: [], timeout: sessionTimeout, resources: { vcpus: 1 },
+            snapshotExpiration: 0, keepLastSnapshots: { count: 2, expiration: 0 },
+            tags: { [creationTag]: workspace.creationMarker },
+          }) : Sandbox.get({ ...sdk, name: this.ns.name, resume: true }), false, async seconds => {
+            try {
+              const retryAt = Date.now() + Math.ceil((seconds ?? (ordinal === 1 ? 1 : 2)) * 1000);
+              if (!Number.isSafeInteger(retryAt)) throw new WorkspaceError("Sandbox retry deadline could not be recorded.");
+              await this.update((_current, current) => {
+                const retry = current.checkpoint.intent?.retry;
+                if (!retry || retry.attemptId !== attemptId || retry.token !== this.token ||
+                    retry.generation !== current.generation || current.effects[attemptId] !== this.token) {
+                  throw new WorkspaceError("Sandbox rate-limit evidence ownership changed.");
+                }
+                retry.status = "rate-limited";
+                retry.retryAt = retryAt;
+              }, AbortSignal.timeout(8000));
+            } finally {
+              // Cancel this SDK request's local retry waits, not the workflow.
+              // Durable retryAt is the sole authority for the next dispatch.
+              request.abort(new WorkspaceError("Sandbox name request rate limited."));
+            }
+          }, current => {
+            // Preserve the previous 429 until the new intent and dispatch grant
+            // commit together. A crash between separate writes could lose it.
+            const previous = current.checkpoint.intent;
+            if (!previous || previous.effect !== intent.effect ||
+                limited && (rateLimitedName(current)?.attemptId !== limited.attemptId || Date.now() < limited.retryAt!)) {
+              throw new WorkspaceError("Sandbox name retry ownership changed.");
+            }
+            if (limited) {
+              delete current.effects[previous.effect];
+              delete current.unsentEffects?.[previous.effect];
+            }
+            previous.effect = attemptId;
+            const prior = limited && { ...limited };
+            if (prior) delete prior.prior;
+            previous.retry = {
+              batchId, attemptId, ordinal, token: this.token, generation: current.generation,
+              ...(prior && { prior }),
+            };
+          }), workspace);
+        const session = this.exactSession(box, intent.kind === "resume" ? intent.parent : undefined);
+        if (intent.kind === "resume" && session.sessionId === intent.previousSessionId) {
+          throw new WorkspaceError("Sandbox resume did not establish a new session.");
+        }
+        return this.bind(session);
+      } catch (error) {
+        const observed = rateLimitedName((await this.claim()).active);
+        if (!observed || observed.attemptId !== attemptId) throw error;
+        if (observed.ordinal === 3) throw new WorkspaceError("Sandbox rate limited after three attempts. The outcome is uncertain; recovery retains this operation.");
+      }
+    }
   }
 
   private async resume(
@@ -281,11 +395,7 @@ class Attempt {
         kind: "resume", parent, previousSessionId: previous.sessionId, effect,
       } };
     });
-    const resumed = this.validateBox(await this.effect(effect,
-      () => Sandbox.get({ ...this.sdk(), name: this.ns.name, resume: true })), workspace);
-    const session = this.exactSession(resumed, parent);
-    if (session.sessionId === previous.sessionId) throw new WorkspaceError("Sandbox resume did not establish a new session.");
-    return this.bind(session);
+    return this.nameSession(workspace);
   }
 
   private async pinnedStop(session: Session) {
@@ -458,7 +568,12 @@ class Attempt {
       }
       return { id: source.sessionId, parent: source.sourceSnapshotId };
     }
-    const box = await this.inspectBox(workspace);
+    let box: Sandbox;
+    try { box = await this.inspectBox(workspace); }
+    catch (error) {
+      if (intent.kind === "create" && rateLimitedName(active) && error instanceof APIError && error.response.status === 404) return undefined;
+      throw error;
+    }
     const parent = intent.kind === "resume" ? intent.parent : undefined;
     let previousSessionId;
     if (intent.kind === "resume") {
@@ -470,6 +585,9 @@ class Attempt {
       }
     }
     const candidates = await this.sessions(box, previousSessionId);
+    if (!candidates.length && rateLimitedName(active) && intent.kind === "resume" &&
+        box.currentSession().sessionId === previousSessionId && box.currentSnapshotId === intent.parent &&
+        await this.successor(box, previousSessionId!, box.currentSession().sourceSnapshotId) === intent.parent) return undefined;
     const candidate = candidates[0];
     if (candidates.length !== 1 || !candidate || candidate.sourceSnapshotId !== parent ||
         intent.kind === "resume" && (!previousSessionId || intent.baseline &&
@@ -483,17 +601,22 @@ class Attempt {
   async recover() {
     await this.authorize();
     const { raw, workspace } = await readWorkspace(this.ns, this.signal);
-    const previous = workspace?.active;
-    if (!workspace || !previous || previous.blocked || !previous.yielded && previous.usableUntil > Date.now()) return false;
+    const retained = workspace?.active;
+    if (!workspace || !retained || retained.blocked || !retained.yielded && retained.usableUntil > Date.now()) return false;
+    const previous = reconcileUnsentName(retained);
     // Read-only inspection is safe before rotating the token. A consumed name
     // intent must bind to an exact session first, even when its claim expired.
-    const sessionRef = await this.bindRecovered(workspace, previous);
+    let sessionRef = await this.bindRecovered(workspace, previous);
     workspace.active = {
       ...previous, token: this.token, generation: ++workspace.generation, yielded: false,
       usableUntil: Date.now() + claimTimeout, receiver: this.request.owner,
       checkpoint: { ...previous.checkpoint, session: sessionRef },
     };
     if (!await workspaceCas(this.ns, raw, workspace, this.signal)) return false;
+    if (!sessionRef && rateLimitedName(previous)) {
+      const resumed = await this.nameSession(workspace);
+      sessionRef = { id: resumed.sessionId, parent: resumed.sourceSnapshotId };
+    }
     if (!sessionRef) {
       await this.releaseWithoutCheckpoint(failure(previous.op, "uncertain", uncertain));
       return true;
@@ -953,23 +1076,28 @@ export async function getAdminArtifactHandles(context: AdminWorkspaceContext, ar
   return selectStagedArtifacts(receipts, context.runId, artifactIds);
 }
 
-export async function getAdminOperation(owner: LookupContext, assistantId: string, toolCallId: string): Promise<AdminOperationStatus | undefined> {
+export async function getAdminOperationRead(owner: LookupContext, assistantId: string, toolCallId: string): Promise<{ operation: AdminOperationStatus; terminal: boolean } | undefined> {
   const { ns, receipts, signal } = await ownedReceipts(owner, assistantId);
   const op = receipts.find(receipt => receipt.toolCallId === toolCallId);
   if (!op || op.kind !== "bash" && op.kind !== "save") return undefined;
-  if (op.outcome?.kind === "bash") return op.outcome.detail;
+  const result = (operation: AdminOperationStatus) => ({ operation, terminal: op.state === "terminal" });
+  if (op.outcome?.kind === "bash") return result(op.outcome.detail);
   if (op.outcome?.kind === "save") {
     const { status, message } = op.outcome.output;
-    return blankCommand(op, status === "saved" ? "completed" : status, message);
+    return result(blankCommand(op, status === "saved" ? "completed" : status, message));
   }
   const { workspace } = await readWorkspace(ns, signal);
   const active = workspace?.active;
-  if (active?.blocked) return blankCommand(op, "uncertain", active.blocked);
+  if (active?.blocked) return result(blankCommand(op, "uncertain", active.blocked));
   if (active?.op.operationId === op.operationId && (active.receiver || active.yielded || active.usableUntil <= Date.now())) {
-    if (active.outcome?.kind === "bash" && active.outcome.output.status === "uncertain") return active.outcome.detail;
-    return blankCommand(op, "uncertain", uncertain);
+    if (active.outcome?.kind === "bash" && active.outcome.output.status === "uncertain") return result(active.outcome.detail);
+    return result(blankCommand(op, "uncertain", uncertain));
   }
-  return blankCommand(op, op.state === "terminal" ? "uncertain" : op.state);
+  return result(blankCommand(op, op.state === "terminal" ? "uncertain" : op.state));
+}
+
+export async function getAdminOperation(owner: LookupContext, assistantId: string, toolCallId: string): Promise<AdminOperationStatus | undefined> {
+  return (await getAdminOperationRead(owner, assistantId, toolCallId))?.operation;
 }
 
 export async function getAnalysisResult(owner: LookupContext, input: unknown): Promise<GetAnalysisResultOutput> {

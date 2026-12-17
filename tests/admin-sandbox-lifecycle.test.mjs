@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { registerHooks } from "node:module";
 import test, { beforeEach } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 const lib = new URL("../lib/", import.meta.url).href;
 const authModule = "export async function readAdminIdentity(id){if(globalThis.revokedSandboxLogins.has(id)) throw new Error('sign-in');}";
@@ -13,7 +14,7 @@ const hook = registerHooks({ resolve(specifier, context, next) {
   if (specifier.startsWith("./") && !/\.[a-z]+$/.test(specifier)) return next(`${specifier}.ts`, context);
   return next(specifier, context);
 } });
-const { loadAdminMemory, saveAdminMemory, executeAdminBash, getAdminOperation, listAdminOperationReceipts } =
+const { loadAdminMemory, saveAdminMemory, executeAdminBash, getAdminOperation, getAdminOperationRead, listAdminOperationReceipts } =
   await import("../lib/admin-sandbox.ts");
 const { workspaceNamespace } = await import("../lib/admin-workspace-store.ts");
 hook.deregister();
@@ -31,6 +32,12 @@ let onMutation;
 let onRead;
 let failAfterCommand;
 let failUnsentEvidence;
+let throttle;
+let failRateEvidence;
+let loseRateEvidence;
+let onRateResponse;
+let failRetryGrant;
+let loseRetryGrant;
 const now = () => Date.now();
 const identity = (authId = randomUUID()) => ({
   id: randomUUID(), authId, ownerHash: (authId[0] ?? "a").repeat(64), assistantId: randomUUID(),
@@ -55,6 +62,12 @@ beforeEach(() => {
   onRead = undefined;
   failAfterCommand = false;
   failUnsentEvidence = false;
+  throttle = { create: 0, resume: 0, verify: 0, retryAfter: "0.001" };
+  failRateEvidence = false;
+  loseRateEvidence = false;
+  onRateResponse = undefined;
+  failRetryGrant = false;
+  loseRetryGrant = false;
   // Both the implementation and the installed SDK use their public fetch hook.
   globalThis.revokedSandboxLogins = new Set();
   process.env.KV_REST_API_URL = "https://redis.invalid";
@@ -133,10 +146,24 @@ globalThis.fetch = async (input, init) => {
     if ((records.get(key) ?? "") !== previous || (records.get(bookKey) ?? "") !== previousBook) return Response.json({ result: 0 });
     const effectsBefore = previous && JSON.parse(previous)?.active?.effects;
     const effectsAfter = next && JSON.parse(next)?.active?.effects;
+    const nextRetry = next && JSON.parse(next).active?.checkpoint.intent?.retry;
+    const retryGrant = nextRetry && !nextRetry.status && effectsAfter?.[nextRetry.attemptId] && !effectsBefore?.[nextRetry.attemptId];
+    if (failRetryGrant && retryGrant) {
+      failRetryGrant = false;
+      throw Error("Retry grant CAS unavailable before commit");
+    }
     if (failUnsentEvidence && next && JSON.parse(next).active?.unsentEffects) throw Error("unsent evidence CAS unavailable");
+    const rateEvidence = next && JSON.parse(next).active?.checkpoint.intent?.retry?.status === "rate-limited";
+    if (failRateEvidence && rateEvidence) throw Error("429 observation CAS unavailable");
     records.set(key, next);
     if (nextBook) records.set(bookKey, nextBook);
     onMutation?.(JSON.parse(next));
+    if (loseRetryGrant && retryGrant) {
+      loseRetryGrant = false;
+      refundGrantReadback = true;
+      throw Error("Retry grant stored, acknowledgement lost");
+    }
+    if (loseRateEvidence && rateEvidence) { loseRateEvidence = false; throw Error("429 observation stored, reply lost"); }
     if (loseGrant && effectsAfter && Object.keys(effectsAfter).length > Object.keys(effectsBefore || {}).length) {
       loseGrant = false;
       refundGrantReadback = true;
@@ -148,6 +175,12 @@ globalThis.fetch = async (input, init) => {
   const path = url.pathname;
   if (path === "/v3/sandboxes") {
     providerCounts.createWire = (providerCounts.createWire ?? 0) + 1;
+    if (throttle.create-- > 0) {
+      onRateResponse?.();
+      return Response.json({ error: { code: "rate_limited" } }, {
+        status: 429, headers: { "Retry-After": throttle.retryAfter },
+      });
+    }
     const body = JSON.parse(init.body);
     assert.equal(body.persistent, true);
     assert.deepEqual(body.networkPolicy, { mode: "deny-all" });
@@ -177,6 +210,11 @@ globalThis.fetch = async (input, init) => {
   if (path === `/v2/sandboxes/${ns().name}`) {
     if (!provider) return Response.json({ error: { message: "missing" } }, { status: 404 });
     if (url.searchParams.get("resume") === "true") {
+      providerCounts.resumeWire = (providerCounts.resumeWire ?? 0) + 1;
+      const phase = workspace().active.checkpoint.phase;
+      if (throttle[phase === "verify" ? "verify" : "resume"]-- > 0) return Response.json({ error: { code: "rate_limited" } }, {
+        status: 429, headers: { "Retry-After": throttle.retryAfter },
+      });
       assert.equal(current().status, "stopped");
       begin(provider.snapshots.at(-1).id);
       return answer("resume", { sandbox: box(), session: current(), routes: [], resumed: true });
@@ -302,8 +340,14 @@ test("detached launch loss is never replayed and status reads do not touch the p
   assert.equal(first.status, "uncertain");
   const before = { ...providerCounts };
   assert.equal((await getAdminOperation(owner, owner.assistantId, "bash")).status, "uncertain");
+  assert.equal((await getAdminOperationRead(owner, owner.assistantId, "bash")).terminal, false);
   assert.deepEqual(providerCounts, before);
   assert.equal((await executeAdminBash(owner, "bash", input)).status, "uncertain");
+  assert.equal(providerCounts.launch, 1);
+  await loadAdminMemory(identity());
+  const settled = await getAdminOperationRead(owner, owner.assistantId, "bash");
+  assert.equal(settled.terminal, true);
+  assert.equal(settled.operation.status, "uncertain");
   assert.equal(providerCounts.launch, 1);
 });
 
@@ -567,4 +611,193 @@ test("logout after a create grant before send permits a fresh owner to initializ
   assert.equal(providerCounts.create, undefined);
   assert.equal((await loadAdminMemory(identity())).status, "empty");
   assert.equal(providerCounts.create, 1);
+});
+
+test("named create and work resume retry only recorded 429 responses", async () => {
+  throttle.create = 2;
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.createWire, 3);
+  throttle.resume = 2;
+  const sent = providerCounts.resumeWire;
+  assert.equal((await saveAdminMemory(identity(), "save", preference("Week", "ISO weeks"))).status, "saved");
+  assert.equal(providerCounts.resumeWire, sent + 4, "three work attempts and one verification");
+  assert.equal(providerCounts.write, 1);
+});
+
+test("exhausted 429 batch retains its exact intent and later recovery resets only after cooldown", async () => {
+  throttle.create = 3;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 3);
+  assert.equal(workspace().active.checkpoint.intent.retry.ordinal, 3);
+  assert.equal(workspace().active.yielded, true);
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.createWire, 4);
+});
+
+test("verification rate limits preserve the written file and never repeat the save", async () => {
+  const owner = identity();
+  throttle.verify = 3;
+  assert.equal((await saveAdminMemory(owner, "save", preference("Week", "ISO weeks"))).status, "uncertain");
+  assert.equal(providerCounts.write, 1);
+  assert.equal(workspace().active.checkpoint.phase, "verify");
+  const recalled = await loadAdminMemory(identity());
+  assert.equal(recalled.status, "loaded", recalled.notice);
+  assert.equal(recalled.revision, 1);
+  assert.equal(providerCounts.write, 1);
+  assert.equal((await saveAdminMemory(owner, "save", preference("Week", "ISO weeks"))).status, "saved");
+});
+
+test("a late successor after the third 429 is adopted without another name dispatch", async () => {
+  throttle.create = 3;
+  const owner = identity();
+  assert.equal((await loadAdminMemory(owner)).status, "unavailable");
+  const w = workspace();
+  provider = { name: w.name, tags: { "shipshop-creation": w.creationMarker }, sessions: [], snapshots: [], commands: new Map() };
+  begin();
+  end();
+  assert.equal((await loadAdminMemory(owner)).status, "empty");
+  assert.equal(providerCounts.createWire, 3);
+});
+
+test("conflicting late successors after 429 never authorize another named dispatch", async () => {
+  throttle.create = 3;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  const w = workspace();
+  provider = { name: w.name, tags: { "shipshop-creation": w.creationMarker }, sessions: [], snapshots: [], commands: new Map() };
+  begin(); end(); begin(); end();
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 3);
+  assert.equal(providerCounts.resumeWire, undefined);
+});
+
+test("long Retry-After yields without dispatch and preserves the batch across recovery", async () => {
+  throttle.create = 1;
+  throttle.retryAfter = "21";
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 1);
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 1);
+  const w = workspace();
+  assert.equal(w.active.checkpoint.intent.retry.ordinal, 1);
+  w.active.checkpoint.intent.retry.retryAt = Date.now() - 1;
+  records.set(ns().key, JSON.stringify(w));
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.createWire, 2);
+});
+
+test("a lost 429 CAS acknowledgement is read back, but missing evidence never allows resend", async () => {
+  throttle.create = 1;
+  loseRateEvidence = true;
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.createWire, 2);
+  throttle.resume = 1;
+  failRateEvidence = true;
+  const sent = providerCounts.resumeWire;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  failRateEvidence = false;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.resumeWire, sent + 1);
+});
+
+test("a late 429 response cannot grant retry eligibility after ownership changes", async () => {
+  throttle.create = 1;
+  onRateResponse = () => {
+    onRateResponse = undefined;
+    const w = workspace();
+    w.generation++;
+    w.active.generation = w.generation;
+    w.active.token = randomUUID();
+    w.active.yielded = true;
+    records.set(ns().key, JSON.stringify(w));
+  };
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(workspace().active.checkpoint.intent.retry.status, undefined);
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 1);
+});
+
+test("a failed retry grant retains the previous 429 record and original operation", async () => {
+  const owner = identity();
+  throttle.create = 1;
+  onRateResponse = () => { onRateResponse = undefined; failRetryGrant = true; };
+  assert.equal((await loadAdminMemory(owner)).status, "unavailable");
+  const w = workspace();
+  const retry = w.active.checkpoint.intent.retry;
+  assert.equal(retry.ordinal, 1);
+  assert.equal(retry.status, "rate-limited");
+  const original = w.active.op.operationId;
+  assert.equal((await loadAdminMemory(owner)).status, "empty");
+  assert.equal(providerCounts.createWire, 2);
+  assert.equal(receiptBook().find(receipt => receipt.operationId === original).outcome.output.status, "empty");
+});
+
+test("an unsent retry restores prior 429 evidence and adopts its late session", async () => {
+  const owner = identity();
+  throttle.create = 1;
+  onMutation = w => {
+    const intent = w.active?.checkpoint.intent;
+    if (intent?.retry?.ordinal === 2 && w.active.effects[intent.effect]) {
+      onMutation = undefined;
+      globalThis.revokedSandboxLogins.add(owner.authId);
+    }
+  };
+  await assert.rejects(loadAdminMemory(owner), /sign-in/);
+  const w = workspace();
+  assert.equal(w.active.checkpoint.intent.retry.prior.status, "rate-limited");
+  assert.equal(w.active.unsentEffects[w.active.checkpoint.intent.effect], w.active.effects[w.active.checkpoint.intent.effect]);
+  provider = { name: w.name, tags: { "shipshop-creation": w.creationMarker }, sessions: [], snapshots: [], commands: new Map() };
+  begin(); end();
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.createWire, 1);
+});
+
+test("a lost retry-grant acknowledgement retains the original claim and adopts a late session", async () => {
+  const owner = identity();
+  throttle.create = 1;
+  onRateResponse = () => { onRateResponse = undefined; loseRetryGrant = true; };
+  assert.equal((await loadAdminMemory(owner)).status, "unavailable");
+  const w = workspace();
+  const original = w.active.op.operationId;
+  assert.equal(w.active.checkpoint.intent.retry.prior.status, "rate-limited");
+  provider = { name: w.name, tags: { "shipshop-creation": w.creationMarker }, sessions: [], snapshots: [], commands: new Map() };
+  begin(); end();
+  assert.equal((await loadAdminMemory(owner)).status, "empty");
+  assert.equal(providerCounts.createWire, 1);
+  assert.equal(receiptBook().find(receipt => receipt.operationId === original).outcome.output.status, "empty");
+});
+
+test("the workflow owns a 20-second 429 cooldown without duplicate SDK waits", { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  throttle.create = 1;
+  throttle.retryAfter = "20";
+  const loading = loadAdminMemory(identity());
+  await setImmediate();
+  await setImmediate();
+  assert.equal(workspace().active.checkpoint.intent.retry.status, "rate-limited");
+  t.mock.timers.tick(19999);
+  await setImmediate();
+  assert.equal(providerCounts.createWire, 1);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal((await loading).status, "empty");
+  assert.equal(providerCounts.createWire, 2);
+});
+
+test("an early timer wake rechecks the persisted cooldown instead of abandoning the retry", { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  throttle.create = 1;
+  let complete = false;
+  const loading = loadAdminMemory(identity()).then(value => { complete = true; return value; });
+  await setImmediate(); await setImmediate();
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(providerCounts.createWire, 1);
+  assert.equal(complete, false);
+  clock++;
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal((await loading).status, "empty");
+  assert.equal(providerCounts.createWire, 2);
 });

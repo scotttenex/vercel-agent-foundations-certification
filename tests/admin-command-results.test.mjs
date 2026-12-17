@@ -2,14 +2,23 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import swc from "next/dist/build/swc/index.js";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 const root = new URL("../", import.meta.url);
+const pollingComponent = new URL("../components/admin-command-result.tsx?polling", import.meta.url);
 registerHooks({
   resolve(specifier, context, next) {
+    if (specifier === "react" && context.parentURL === pollingComponent.href) {
+      const source = `
+        export const useState = (...args) => globalThis.operationHooks.useState(...args);
+        export const useEffect = (...args) => globalThis.operationHooks.useEffect(...args);
+      `;
+      return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
     if (specifier.startsWith("@/")) {
       const extension = specifier.startsWith("@/components/") ? ".tsx" : ".ts";
       return { url: new URL(specifier.slice(2) + extension, root).href, shortCircuit: true };
@@ -20,7 +29,7 @@ registerHooks({
     return next(specifier, context);
   },
   load(url, context, next) {
-    if (!url.startsWith(root.href) || !url.endsWith(".tsx")) return next(url, context);
+    if (!url.startsWith(root.href) || !new URL(url).pathname.endsWith(".tsx")) return next(url, context);
     const filename = fileURLToPath(url);
     const { code } = swc.transformSync(readFileSync(filename, "utf8"), {
       filename, jsc: { parser: { syntax: "typescript", tsx: true }, transform: { react: { runtime: "automatic" } } },
@@ -31,6 +40,7 @@ registerHooks({
 });
 
 const { AdminCommandResult, AdminHistoricalAnalysisResult } = await import("../components/admin-command-result.tsx");
+const { AdminCommandResult: PollingCommandResult } = await import(pollingComponent);
 const { bashOutputSchema } = await import("../lib/admin-sandbox-contract.ts");
 const scope = { conversationId: crypto.randomUUID(), assistantId: crypto.randomUUID(), toolCallId: "call-42", access: true, reconnecting: false };
 const { assistantId, toolCallId } = scope;
@@ -39,6 +49,221 @@ const receipt = {
   operationId: "op-1", assistantId, toolCallId, status: "completed", verified: false,
   exitCode: 0, stdout: "<img src=evil>\u001b", stderr: "<unsafe>", truncated: true, durationMs: 720,
 };
+
+const { verified: _verified, ...operation } = receipt;
+const uncertainOperation = { ...operation, status: "uncertain", exitCode: null };
+const lifecycleHeader = "X-Admin-Operation-Lifecycle";
+const operationResponse = (operation, lifecycle) => Response.json({ operation }, {
+  headers: lifecycle ? { [lifecycleHeader]: lifecycle } : undefined,
+});
+
+// Drive the production component's state and effect without adding a DOM dependency.
+function mountPollingResult(t, read) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const fetch = t.mock.method(globalThis, "fetch", read);
+  const state = [];
+  let dependencies, cleanup;
+  const advance = async ms => {
+    await setImmediate();
+    t.mock.timers.tick(ms);
+    await setImmediate();
+  };
+  const unmount = () => {
+    cleanup?.();
+    cleanup = undefined;
+  };
+  t.after(unmount);
+  return {
+    fetch, advance, unmount,
+    render(options = {}) {
+      let cursor = 0;
+      let effect;
+      globalThis.operationHooks = {
+        useState(initial) {
+          const index = cursor++;
+          if (!(index in state)) state[index] = initial;
+          return [state[index], update => {
+            state[index] = typeof update === "function" ? update(state[index]) : update;
+          }];
+        },
+        useEffect(run, next) {
+          if (dependencies?.length === next.length && next.every((value, i) => Object.is(value, dependencies[i]))) return;
+          dependencies = next;
+          effect = run;
+        },
+      };
+      let tree;
+      try {
+        tree = PollingCommandResult({ kind: "bash", part: { input, state: "input-available" }, active: true, scope, ...options });
+      } finally {
+        delete globalThis.operationHooks;
+      }
+      if (effect) {
+        unmount();
+        cleanup = effect();
+      }
+      return tree;
+    },
+  };
+}
+
+function findElement(tree, predicate) {
+  if (!tree || typeof tree !== "object") return undefined;
+  if (predicate(tree)) return tree;
+  for (const child of [tree.props?.children].flat(Infinity)) {
+    const found = findElement(child, predicate);
+    if (found) return found;
+  }
+}
+
+function button(tree, text) {
+  return findElement(tree, node => node.props?.children === text && typeof node.props.onClick === "function");
+}
+
+test("a pending uncertain receipt keeps polling past 65 seconds without a manual status action", async t => {
+  const mounted = mountPollingResult(t, async () => operationResponse(uncertainOperation, "pending"));
+  const props = { part: { input, state: "output-available", output: { ...receipt, status: "uncertain", exitCode: null } } };
+  mounted.render(props);
+  await mounted.advance(0);
+
+  const tree = mounted.render(props);
+  assert.match(renderToStaticMarkup(tree), /Calculation outcome uncertain/);
+  assert.ok(!button(tree, "Check status"), "Check status would interrupt the automatic poll");
+
+  for (let count = 2; count <= 22; count++) {
+    await mounted.advance(3000);
+    assert.equal(mounted.fetch.mock.callCount(), count);
+    assert.ok(!button(mounted.render(props), "Check status"));
+  }
+  await mounted.advance(2000);
+  assert.equal(mounted.fetch.mock.callCount(), 22);
+  await mounted.advance(1000);
+  assert.equal(mounted.fetch.mock.callCount(), 23);
+  assert.ok(!button(mounted.render(props), "Check status"));
+});
+
+test("a pending uncertain receipt polls until terminal uncertainty, then checks are one-shot", async t => {
+  const answers = ["pending", "terminal", "pending"];
+  const mounted = mountPollingResult(t, async () => operationResponse(uncertainOperation, answers.shift()));
+  mounted.render();
+  await mounted.advance(2999);
+  assert.equal(mounted.fetch.mock.callCount(), 1);
+  await mounted.advance(1);
+  assert.equal(mounted.fetch.mock.callCount(), 2);
+  await mounted.advance(65000);
+  assert.equal(mounted.fetch.mock.callCount(), 2);
+
+  const tree = mounted.render();
+  assert.match(renderToStaticMarkup(tree), /Calculation outcome uncertain/);
+  button(tree, "Check status").props.onClick();
+  mounted.render();
+  await mounted.advance(65000);
+  assert.equal(mounted.fetch.mock.callCount(), 3);
+  assert.ok(button(mounted.render(), "Check status"));
+});
+
+test("legacy queued and running receipts poll every three seconds past a minute, while uncertainty stops", async t => {
+  let status = "queued";
+  const mounted = mountPollingResult(t, async () => operationResponse({ ...operation, status }));
+  mounted.render();
+  await mounted.advance(2999);
+  assert.equal(mounted.fetch.mock.callCount(), 1);
+  for (let count = 2; count <= 23; count++) {
+    if (count === 3) status = "running";
+    await mounted.advance(count === 2 ? 1 : 3000);
+    assert.equal(mounted.fetch.mock.callCount(), count);
+  }
+  assert.match(renderToStaticMarkup(mounted.render()), /Running calculation/);
+  status = "uncertain";
+  await mounted.advance(3000);
+  await mounted.advance(65000);
+  assert.equal(mounted.fetch.mock.callCount(), 24);
+  const tree = mounted.render();
+  assert.match(renderToStaticMarkup(tree), /Calculation outcome uncertain/);
+  status = "running";
+  button(tree, "Check status").props.onClick();
+  mounted.render();
+  await mounted.advance(65000);
+  assert.equal(mounted.fetch.mock.callCount(), 25);
+  const refreshed = mounted.render();
+  assert.match(renderToStaticMarkup(refreshed), /Running calculation/);
+  assert.ok(button(refreshed, "Check status"));
+});
+
+test("retrying a transient automatic status error re-arms pending polling", async t => {
+  let calls = 0;
+  const mounted = mountPollingResult(t, async () => ++calls === 2
+    ? new Response(null, { status: 503 })
+    : operationResponse(uncertainOperation, "pending"));
+  mounted.render();
+  await mounted.advance(0);
+  await mounted.advance(3000);
+  const error = mounted.render();
+  assert.match(renderToStaticMarkup(error), /Could not check the latest status/);
+  button(error, "Retry status check").props.onClick();
+  mounted.render();
+  await mounted.advance(0);
+  assert.equal(calls, 3);
+  for (let tick = 0; tick < 22; tick++) await mounted.advance(3000);
+  assert.equal(calls, 25);
+  assert.doesNotMatch(renderToStaticMarkup(mounted.render()), /Check status/);
+});
+
+test("operation reads still reject unexpected body fields and malformed operation data", async t => {
+  let body = { operation: uncertainOperation, lifecycle: "terminal" };
+  const mounted = mountPollingResult(t, async () => Response.json(body, { headers: { [lifecycleHeader]: "terminal" } }));
+  mounted.render();
+  await mounted.advance(0);
+  const tree = mounted.render();
+  assert.match(renderToStaticMarkup(tree), /Could not check the latest status/);
+  body = { operation: { ...operation, status: "invalid" } };
+  button(tree, "Retry status check").props.onClick();
+  mounted.render();
+  await mounted.advance(65000);
+  assert.match(renderToStaticMarkup(mounted.render()), /Could not check the latest status/);
+  assert.equal(mounted.fetch.mock.callCount(), 2);
+});
+
+test("unmount clears a pending poll, and logout aborts an in-flight read", async t => {
+  let resolve;
+  let stall = true;
+  const mounted = mountPollingResult(t, async () => stall
+    ? new Promise(finish => { resolve = finish; })
+    : operationResponse({ ...operation, status: "running" }, "pending"));
+  mounted.render();
+  const signal = mounted.fetch.mock.calls[0].arguments[1].signal;
+  assert.equal(signal.aborted, false);
+  mounted.render({ scope: { ...scope, access: false } });
+  assert.equal(signal.aborted, true);
+  resolve(operationResponse({ ...operation, status: "running" }, "pending"));
+  await mounted.advance(3000);
+  assert.equal(mounted.fetch.mock.callCount(), 1);
+
+  stall = false;
+  const relocatedScope = { ...scope, conversationId: crypto.randomUUID() };
+  mounted.render({ scope: relocatedScope });
+  await mounted.advance(0);
+  mounted.unmount();
+  await mounted.advance(3000);
+  assert.equal(mounted.fetch.mock.callCount(), 2);
+});
+
+test("access errors end polling and only a 401 announces logout", async t => {
+  for (const status of [401, 403, 404]) {
+    await t.test(`${status}`, async t => {
+      const onAccessLost = t.mock.fn();
+      const scoped = { scope: { ...scope, onAccessLost } };
+      const mounted = mountPollingResult(t, async () => new Response(null, { status }));
+      mounted.render(scoped);
+      await mounted.advance(0);
+      assert.match(renderToStaticMarkup(mounted.render(scoped)), /Access to this operation has ended/);
+      assert.equal(onAccessLost.mock.callCount(), status === 401 ? 1 : 0);
+      await mounted.advance(65000);
+      assert.equal(mounted.fetch.mock.callCount(), 1);
+    });
+  }
+});
+
 function command(part, options = {}) {
   const props = { part: { input, ...part }, kind: "bash", active: false, scope, ...options };
   return renderToStaticMarkup(createElement(AdminCommandResult, props));

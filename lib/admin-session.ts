@@ -5,6 +5,7 @@ import { saveMemoryInputSchema, saveMemoryOutputSchema } from "./admin-sandbox-c
 import type { AdminToolTurnBudget } from "./admin-tool-budget";
 import { operationIdFor } from "./admin-workspace-store";
 import { hash, sessionKey } from "./shopping-session";
+import { RESPONSE_ERROR } from "./shopping-http";
 
 const errors = {
   400: "Send a valid admin chat request.",
@@ -37,11 +38,16 @@ export type AdminConversationMemory = {
 };
 export const ADMIN_ANALYSIS_MESSAGE_BYTES = 24 * 1024;
 export const ADMIN_OPERATION_RECEIPT_BYTES = { bash: 3072, saveMemory: 1024 } as const;
+const STEP_LIMIT_NOTICE = {
+  type: "text", state: "streaming", text: "This response reached the step limit. Start a fresh turn for the remaining work.",
+} as const;
 export type AdminTurn = {
   messageId: string; assistantId: string; fingerprint: string; historyCount: number;
   state: "starting" | "running" | "completed" | "failed"; runId?: string;
   wake?: { id: string; at: number };
   memoryRequiredRevision?: number;
+  preloadMemory?: AdminConversationMemory;
+  incompleteReason?: "step-limit";
 };
 export type AdminSession = AdminConversation & {
   expiresAt: number; revision: number; messages: AdminUIMessage[];
@@ -210,44 +216,57 @@ export function updateAdminToolBudget(context: AdminRunContext, apply: (budget: 
   });
 }
 
-export async function readAdminConversationMemory(context: AdminTurnContext, options?: { forPreload: boolean }) {
-  const session = await readAdminSession(context);
-  const { memoryRequiredRevision } = matchingTurn(session, context);
+export async function readAdminConversationMemory(context: AdminTurnContext) {
+  return eligibleMemory(await readAdminSession(context), context);
+}
+
+function eligibleMemory(session: AdminSession, context: AdminTurnContext) {
+  const floor = matchingTurn(session, context).memoryRequiredRevision ?? 0;
   const memory = session.memory;
-  if (memoryRequiredRevision !== undefined &&
-      ((memory?.revision ?? 0) < memoryRequiredRevision || (options?.forPreload && memory?.status !== "loaded"))) return;
+  if (floor > 0 && (memory?.status === "empty" || (memory?.revision ?? 0) < floor)) return;
   return memory;
 }
 
 function checkMemoryResult(result: AdminConversationMemory) {
-  const revision = result.revision ?? -1;
+  const { revision } = result;
   if (Buffer.byteLength(result.context) > 8192 || Buffer.byteLength(result.notice ?? "") > 1024 ||
-      (result.status === "loaded" && (!Number.isSafeInteger(revision) || revision < 0))) {
+      (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0)) ||
+      (result.status === "empty" && (revision ?? 0) > 0) ||
+      (result.status === "loaded" && revision === undefined)) {
     throw new AdminSessionError(400);
   }
 }
 
-export async function checkpointAdminConversationMemory(context: AdminTurnContext, result: AdminConversationMemory) {
-  checkMemoryResult(result);
+export async function checkpointAdminConversationMemory(context: AdminRunContext, result?: AdminConversationMemory) {
+  if (result) checkMemoryResult(result);
   const session = await update(context, session => {
-    const { memoryRequiredRevision } = matchingTurn(session, context);
-    if (memoryRequiredRevision === undefined) {
-      session.memory ??= result;
-    } else {
-      updateMemoryCache(session, result.status === "loaded" && (result.revision ?? 0) >= memoryRequiredRevision ? result : {
-        status: "unavailable", context: "", revision: memoryRequiredRevision,
-        notice: "Saved context could not be loaded at the required revision.",
-      });
+    const turn = bindRun(session, context, context.runId);
+    if (turn.preloadMemory) return;
+    if (turn.state !== "running" || session.activeMessageId !== turn.messageId) throw new AdminSessionError(409);
+
+    if (result) {
+      const floor = turn.memoryRequiredRevision ?? 0;
+      updateMemoryCache(session, floor > 0 && (result.status === "empty" || (result.revision ?? 0) < floor)
+        ? {
+          status: "unavailable", context: "", revision: floor,
+          notice: "Saved context could not be loaded at the required revision.",
+        }
+        : result);
     }
+    // A shared unavailable entry needs a fresh load. Once this run selects a
+    // preload, redelivery uses that selection even if shared memory advances.
+    const memory = eligibleMemory(session, context);
+    if (memory && (result || memory.status !== "unavailable")) turn.preloadMemory = memory;
   });
-  return session.memory!;
+  return session.turns[context.messageId].preloadMemory;
 }
 
 function updateMemoryCache(session: AdminSession, result: AdminConversationMemory) {
   const revision = result.revision ?? -1;
   const cachedRevision = session.memory?.revision ?? -1;
   if (!session.memory || revision > cachedRevision ||
-      (revision === cachedRevision && session.memory.status === "unavailable" && result.status === "loaded")) {
+      (revision === cachedRevision && session.memory.status === "unavailable" &&
+        (result.status === "loaded" || (revision === -1 && result.status === "empty")))) {
     session.memory = result;
   }
 }
@@ -258,7 +277,7 @@ export async function updateAdminConversationMemory(context: AdminTurnContext, r
     matchingTurn(session, context);
     updateMemoryCache(session, result);
   });
-  return session.memory!;
+  return eligibleMemory(session, context);
 }
 
 export async function claimAdminWake(context: AdminTurnContext, runId: string, id = randomUUID(), signal?: AbortSignal) {
@@ -291,6 +310,14 @@ export function failUnadmittedAdminTurn(context: AdminTurnContext) {
 
 type FinalTurn = { message?: AdminUIMessage; state: "completed" | "failed" };
 
+export async function markAdminStepLimit(context: AdminRunContext) {
+  "use step";
+  await update(context, session => {
+    const turn = bindRun(session, context, context.runId);
+    if (turn.state === "running" && session.activeMessageId === turn.messageId) turn.incompleteReason = "step-limit";
+  });
+}
+
 function savedMemoryRevision(part: AdminUIMessage["parts"][number]) {
   if (part.type !== "tool-saveMemory" || part.state !== "output-available" || part.output?.status !== "saved") return 0;
   const revision = part.output.revision ?? 0;
@@ -320,15 +347,34 @@ function retainedMemoryRevision(session: AdminSession) {
 }
 
 export function finishAdminTurn(context: AdminRunContext, message: AdminUIMessage | undefined, state: FinalTurn["state"],
-  projectAnalysis?: (budget: AdminToolTurnBudget) => FinalTurn) {
+  projectAnalysis?: (budget: AdminToolTurnBudget, state: FinalTurn["state"]) => FinalTurn) {
   return update(context, session => {
     const turn = bindRun(session, context, context.runId);
     if (turn.state === "completed" || turn.state === "failed") return;
     if (session.activeMessageId !== turn.messageId) throw new AdminSessionError(409);
-    let final: FinalTurn = { message, state };
-    if (session.toolBudget?.analysis) {
+    const stepLimited = turn.incompleteReason === "step-limit";
+    const budget = session.toolBudget;
+    const unfinished = state === "completed" && message?.parts.some(part =>
+      (part.type === "text" || part.type === "reasoning") && part.state === "streaming");
+    if (unfinished && !stepLimited && !budget?.analysis) throw new Error("Response history could not be saved.");
+    const effectiveState = stepLimited || unfinished ? "failed" : state;
+    let final: FinalTurn = { message, state: effectiveState };
+    if (budget?.analysis) {
       if (!projectAnalysis) throw new AdminSessionError(409);
-      final = projectAnalysis(session.toolBudget);
+      final = projectAnalysis(budget, effectiveState);
+    }
+    if (stepLimited) {
+      const envelope = final.message ?? { id: turn.assistantId, role: "assistant" as const, parts: [] };
+      // Failed analysis projections already reserve the final notice slot.
+      const parts = budget?.analysis ? envelope.parts.slice(0, -1) : envelope.parts.filter(part =>
+        part.type !== "text" || part.text !== RESPONSE_ERROR && part.text !== STEP_LIMIT_NOTICE.text);
+      final = {
+        state: "failed",
+        message: { ...envelope, parts: [...parts.map(part =>
+          part.type === "text" || part.type === "reasoning" ? { ...part, state: "streaming" as const } : part), STEP_LIMIT_NOTICE] },
+      };
+    }
+    if (budget?.analysis) {
       if (final.message && (final.message.parts.length > 100 ||
           Buffer.byteLength(JSON.stringify(final.message)) > ADMIN_ANALYSIS_MESSAGE_BYTES)) {
         throw new AdminSessionError(413);
@@ -337,7 +383,8 @@ export function finishAdminTurn(context: AdminRunContext, message: AdminUIMessag
     if (final.message) {
       if (final.message.id !== turn.assistantId || final.message.role !== "assistant") throw new AdminSessionError(409);
       if (final.message.parts.length > 100 || Buffer.byteLength(JSON.stringify(final.message)) > 262144) {
-        const notice = { type: "text" as const, text: "This response was too large to save. Please start a new chat.", state: "streaming" as const };
+        const notice = stepLimited ? STEP_LIMIT_NOTICE
+          : { type: "text" as const, text: "This response was too large to save. Please start a new chat.", state: "streaming" as const };
         const tools = final.message.parts.filter(part => isToolUIPart(part) && part.state === "output-available" && !part.preliminary);
         const bounded = { id: turn.assistantId, role: "assistant" as const, parts: [...tools, notice] };
         session.messages.push(bounded.parts.length <= 100 && Buffer.byteLength(JSON.stringify(bounded)) <= 262144
@@ -345,7 +392,7 @@ export function finishAdminTurn(context: AdminRunContext, message: AdminUIMessag
         final.state = "failed";
       } else {
         session.messages.push(final.message);
-        if (session.toolBudget?.analysis) {
+        if (budget?.analysis) {
           const requiredRevision = Math.max(session.memoryRequiredRevision ?? 0, ...final.message.parts.map(savedMemoryRevision));
           if (requiredRevision > 0) session.memoryRequiredRevision = requiredRevision;
         }

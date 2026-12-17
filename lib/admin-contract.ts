@@ -7,6 +7,7 @@ export const adminToolNames = [
   "bash", "saveMemory", "getAnalysisResult",
 ] as const;
 export type AdminToolName = typeof adminToolNames[number];
+export const ADMIN_MAX_STEPS = 12;
 
 const date = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 const dateRange = { from: date.optional(), to: date.optional() };
@@ -43,13 +44,18 @@ export const returnsHistoryInputSchema = z.strictObject({
   analysis: z.boolean().optional(),
 }).refine(ordered, rangeError);
 
-export const inventoryStockInputSchema = z.strictObject({
-  productIds: z.array(productId.regex(/^[^,]+$/)).min(1).max(200).optional(),
+const inventoryProductIds = z.array(productId.regex(/^[^,]+$/)).min(1);
+// Stored inventory results can predate the product ID cap on new reads.
+export const inventoryStockHistoryInputSchema = z.strictObject({
+  productIds: inventoryProductIds.optional(),
   lowStock: z.boolean().optional(),
   inStock: z.boolean().optional(),
   page: z.int().min(1).optional(),
   limit: z.int().min(1).max(200).optional(),
   analysis: z.boolean().optional(),
+});
+export const inventoryStockInputSchema = inventoryStockHistoryInputSchema.extend({
+  productIds: inventoryProductIds.max(200).optional(),
 });
 
 export const salesAnalyticsInputSchema = z.strictObject({
@@ -120,7 +126,7 @@ export const adminAnalysisPreviewSchema = z.strictObject({
   "The analysis preview is too large.");
 
 // Check the role-specific allowlist before safeValidateUIMessages checks
-// individual tool inputs and outputs against the authenticated registry.
+// individual tool inputs and outputs against the owned history contracts.
 const messageId = z.string().min(1).max(128);
 const assistantParts = z.enum(["text", "reasoning", "step-start", ...adminToolNames.map(name => `tool-${name}` as const)]);
 export const adminHistorySchema = z.array(z.discriminatedUnion("role", [

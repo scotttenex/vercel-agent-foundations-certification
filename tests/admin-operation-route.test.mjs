@@ -10,7 +10,7 @@ registerHooks({
     if (specifier === "server-only") return stub("");
     if (specifier === "next/headers") return stub("export function cookies() { throw new Error('Use the request cookie'); }");
     if (specifier === "@/lib/admin-sandbox") return stub(`
-      export const getAdminOperation = (...args) => globalThis.adminOperationTest.operation(...args);
+      export const getAdminOperationRead = (...args) => globalThis.adminOperationTest.readOperation(...args);
       export const getAnalysisResult = (...args) => globalThis.adminOperationTest.analysis(...args);
     `);
     if (specifier.startsWith("@/lib/")) return { url: new URL(specifier.slice(2) + ".ts", root).href, shortCircuit: true };
@@ -26,9 +26,10 @@ const { issueAdminToken, requireAdminSession } = await import("../lib/admin-auth
 const { adminSessionKey, adminSessionScript } = await import("../lib/admin-session.ts");
 const records = new Map();
 const calls = [];
-let token, owner, conversation, currentTurn, oldTurn, provisionalTurn, operation, readAnalysis;
+let token, owner, conversation, currentTurn, oldTurn, provisionalTurn, operation, terminal, readAnalysis;
 const toolCallId = "tool:call_101";
 const fixtureUrl = "https://shop.invalid/api/admin/chat/operations";
+const lifecycle = response => response.headers.get("X-Admin-Operation-Lifecycle");
 
 function request(fields = {}, cookie = token, headers = {}) {
   const query = new URLSearchParams({ id: conversation.id, assistantId: oldTurn.assistantId, toolCallId, ...fields });
@@ -42,9 +43,10 @@ beforeEach(async () => {
   records.clear();
   calls.length = 0;
   globalThis.adminOperationTest = {
-    operation(context, assistantId, call) {
+    readOperation(context, assistantId, call) {
       calls.push(["operation", context, assistantId, call]);
-      return operation(context, assistantId, call);
+      const detail = operation(context, assistantId, call);
+      return detail && { operation: detail, terminal: terminal(assistantId) };
     },
     analysis(context, input) {
       calls.push(["analysis", context, input]);
@@ -84,6 +86,7 @@ beforeEach(async () => {
     status: assistantId === oldTurn.assistantId ? "completed" : "running", stdout: "safe log", stderr: "", exitCode: 0, truncated: false,
     providerCommandId: "private-provider", runId: "private-run",
   });
+  terminal = assistantId => assistantId === oldTurn.assistantId;
   readAnalysis = () => assert.fail("unexpected report lookup");
   calls.length = 0;
 });
@@ -93,6 +96,7 @@ test("status authorizes the request and uses the matching canonical historical t
   const response = await route.GET(request());
   assert.equal(response.status, 200);
   noStore(response);
+  assert.equal(lifecycle(response), "terminal");
   const payload = await response.json();
   assert.deepEqual(Object.keys(payload), ["operation"]);
   assert.equal(payload.operation.status, "completed");
@@ -104,9 +108,26 @@ test("status authorizes the request and uses the matching canonical historical t
     messageId: oldTurn.messageId, assistantId: oldTurn.assistantId, runId: oldTurn.runId,
   }, oldTurn.assistantId, toolCallId]);
   const second = await route.GET(request({ assistantId: currentTurn.assistantId }));
+  assert.equal(lifecycle(second), "pending");
   const { operation: next } = await second.json();
   assert.equal(next.status, "running");
   assert.notEqual(next.operationId, payload.operation.operationId);
+});
+
+test("the lifecycle header distinguishes receipts with the same uncertain status without changing strict JSON", async () => {
+  const uncertain = {
+    operationId: `local_${oldTurn.assistantId}`, assistantId: oldTurn.assistantId, toolCallId,
+    status: "uncertain", stdout: "", stderr: "", exitCode: null, truncated: false,
+  };
+  operation = () => uncertain;
+  for (const [isTerminal, expected] of [[false, "pending"], [true, "terminal"]]) {
+    terminal = () => isTerminal;
+    const response = await route.GET(request());
+    assert.equal(response.status, 200);
+    noStore(response);
+    assert.equal(lifecycle(response), expected);
+    assert.deepEqual(await response.json(), { operation: uncertain });
+  }
 });
 
 test("malformed, duplicate, oversize and provider-addressed queries fail before any status read", async () => {
@@ -136,16 +157,19 @@ test("missing auth, cross-origin requests and foreign conversations or assistant
     const response = await route.GET(req);
     assert.equal(response.status, expected);
     noStore(response);
+    assert.equal(lifecycle(response), null);
   }
   assert.ok(calls.every(([kind]) => kind === "auth" || kind === "session"));
 });
 
 test("missing or unadmitted operations remain preparing without asking for execution", async () => {
   const provisional = await route.GET(request({ assistantId: provisionalTurn.assistantId }));
+  assert.equal(lifecycle(provisional), null);
   assert.deepEqual(await provisional.json(), { operation: null });
   assert.deepEqual(calls.map(([kind]) => kind), ["auth", "session", "auth"]);
   operation = () => undefined;
   const pending = await route.GET(request());
+  assert.equal(lifecycle(pending), null);
   assert.deepEqual(await pending.json(), { operation: null });
   assert.deepEqual(calls.slice(3).map(([kind]) => kind), ["auth", "session", "operation", "auth"]);
 });
@@ -155,6 +179,7 @@ test("mismatched receipts and over-limit logs fail closed", async () => {
   operation = (...args) => ({ ...details(...args), assistantId: currentTurn.assistantId });
   const mismatch = await route.GET(request());
   assert.equal(mismatch.status, 404);
+  assert.equal(lifecycle(mismatch), null);
   noStore(mismatch);
   assert.doesNotMatch(await mismatch.text(), /safe log/);
   operation = (...args) => ({ ...details(...args), stdout: "private".repeat(3000) });
@@ -189,6 +214,7 @@ test("only a bounded selected report page is sent, and a logout during loading d
   const withoutPage = await route.GET(request());
   assert.ok(!(await withoutPage.text()).includes("Product 0"));
   const response = await route.GET(request({ page: "2" }));
+  assert.equal(lifecycle(response), "terminal");
   const { operation: publicOperation, analysis } = await response.json();
   assert.equal(publicOperation.report, undefined);
   assert.equal(publicOperation.stdout, "");
@@ -204,6 +230,7 @@ test("only a bounded selected report page is sent, and a logout during loading d
   };
   const revoked = await route.GET(request({ page: "2" }));
   assert.equal(revoked.status, 401);
+  assert.equal(lifecycle(revoked), null);
   noStore(revoked);
   assert.doesNotMatch(await revoked.text(), /Product 3|safe log|private/);
 });

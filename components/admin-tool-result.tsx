@@ -3,7 +3,7 @@ import { getToolName } from "ai";
 import type { AdminUIMessage } from "@/lib/admin-agent";
 import {
   adminAnalysisPreviewSchema, adminToolNames, type AdminToolName,
-  inventoryStockInputSchema, inventoryStockOutputSchema,
+  inventoryStockHistoryInputSchema, inventoryStockOutputSchema,
   returnsHistoryInputSchema, returnsHistoryOutputSchema,
   salesAnalyticsInputSchema, salesAnalyticsOutputSchema,
   supportTicketsInputSchema, supportTicketsOutputSchema,
@@ -152,6 +152,8 @@ export const AdminToolResult = memo(function AdminToolResult({ part, active, sco
     );
   }
 
+  const inventoryFilters = name === "getInventoryStock" ? inventoryStockHistoryInputSchema.safeParse(part.input ?? {}) : undefined;
+  if (inventoryFilters && !inventoryFilters.success) return unavailable;
   if (name === "getReturnsHistory" || name === "getInventoryStock" || name === "getSalesAnalytics") {
     const output = part.output;
     const preview = adminAnalysisPreviewSchema.safeParse(
@@ -216,12 +218,11 @@ export const AdminToolResult = memo(function AdminToolResult({ part, active, sco
       );
     }
     case "tool-getInventoryStock": {
-      const filters = inventoryStockInputSchema.safeParse(part.input ?? {});
       const result = inventoryStockOutputSchema.safeParse(part.output);
-      if (!filters.success || !result.success) return unavailable;
+      if (!inventoryFilters?.success || !result.success) return unavailable;
       if (!result.data.meta) return recordFailure(result.data.error);
       const { data, meta } = result.data;
-      const { productIds, lowStock, inStock } = filters.data;
+      const { productIds, lowStock, inStock } = inventoryFilters.data;
       const { page, totalPages, limit, total, hasPreviousPage, hasNextPage } = meta.pagination;
       return (
         <Records

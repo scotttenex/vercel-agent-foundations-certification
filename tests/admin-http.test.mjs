@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 const lib = new URL("../lib/", import.meta.url).href;
 registerHooks({resolve(specifier,context,next){
   if(context.parentURL?.startsWith(lib) && specifier.startsWith(".") && !/\.[a-z]+$/.test(specifier)) return next(`${specifier}.ts`,context);
   return next(specifier,context);
 }});
-const {createAdminReplayStream} = await import("../lib/admin-http.ts");
+const {createAdminReplayStream, adminSnapshot, AdminStreamReadTimeoutError} = await import("../lib/admin-http.ts");
 const secret = "customer@example.invalid";
 const input = {key:"customer",kind:"context",text:secret};
 const parts = [
@@ -44,4 +45,26 @@ test("a known non-memory tool retains its streamed input",async()=>{
   const frames=parts.map(part=>part.toolName ? {...part,toolName:"searchProducts"} : part);
   const chunks=await read(0,frames);
   assert.ok(chunks.some(chunk=>chunk.type==="tool-input-delta" && chunk.inputTextDelta===JSON.stringify(input)));
+});
+
+test("an advertised admin prefix has a five-second total read deadline", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  let source;
+  let cancelled = false;
+  const readable = new ReadableStream({
+    start(controller) { source = controller; },
+    cancel() { cancelled = true; },
+  });
+  const reader = adminSnapshot(readable, 3).getReader();
+  const first = reader.read();
+  t.mock.timers.tick(4000);
+  source.enqueue(parts[0]);
+  assert.deepEqual(await first, { value: parts[0], done: false });
+  const second = reader.read();
+  const timedOut = assert.rejects(second, error => error instanceof AdminStreamReadTimeoutError);
+  await setImmediate();
+  t.mock.timers.tick(1000);
+  await setImmediate();
+  assert.equal(cancelled, true);
+  await timedOut;
 });

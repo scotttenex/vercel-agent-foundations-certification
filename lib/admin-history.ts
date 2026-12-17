@@ -1,8 +1,19 @@
 import { isToolUIPart, safeValidateUIMessages } from "ai";
 import type { AdminUIMessage } from "./admin-agent";
-import { adminHistorySchema } from "./admin-contract";
+import { adminHistorySchema, inventoryStockHistoryInputSchema } from "./admin-contract";
 import { AdminSessionError, type AdminOwner } from "./admin-session";
 import { createAdminTools } from "./admin-tools";
+
+export function adminHistoryTools(owner: AdminOwner) {
+  const tools = createAdminTools(owner);
+  return {
+    ...tools,
+    getInventoryStock: {
+      inputSchema: inventoryStockHistoryInputSchema,
+      outputSchema: tools.getInventoryStock.outputSchema,
+    },
+  };
+}
 
 // Use server history only. Interrupted text remains visible in the UI but
 // cannot supply facts to a later turn. Preserve completed, validated reads.
@@ -17,9 +28,11 @@ export async function prepareAdminHistory(owner: AdminOwner, messages: AdminUIMe
   const parsed = adminHistorySchema.safeParse(history);
   if (parsed.success && parsed.data.at(-1)?.role === "user") {
     const validated = await safeValidateUIMessages<AdminUIMessage>({
-      messages: parsed.data, tools: createAdminTools(owner),
+      messages: parsed.data, tools: adminHistoryTools(owner),
     });
-    if (validated.success) return validated.data;
+    if (validated.success && validated.data.every(message => message.parts.every(part => part.type !== "dynamic-tool"))) {
+      return validated.data;
+    }
   }
   throw new AdminSessionError(400);
 }

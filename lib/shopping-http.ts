@@ -20,10 +20,14 @@ function checkLimit(count: number) {
 
 // A terminal workflow can leave its writable open. Read exactly the persisted
 // tail instead of relying on EOF or discarding chunks when the run fails.
-export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
+export function shoppingSnapshot(readable: ShoppingReadable, count: number, policy?: {
+  deadline: number;
+  timeoutError: () => Error;
+}) {
   let remaining = checkedCount(count);
   checkLimit(remaining);
   const reader = readable.getReader();
+  const timeoutError = policy?.timeoutError ?? (() => new Error("Response stream timed out."));
   return new ReadableStream<ModelCallStreamPart>({
     async pull(controller) {
       if (!remaining) {
@@ -33,10 +37,13 @@ export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        const wait = policy ? policy.deadline - Date.now() : 5000;
+        if (wait <= 0) throw timeoutError();
         const result = await Promise.race([
           reader.read(),
-          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Response stream timed out.")), 5000); }),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeoutError()), wait); }),
         ]);
+        if (policy && Date.now() >= policy.deadline) throw timeoutError();
         if (result.done) throw new ShoppingStreamMissingTailError("Response stream ended before its persisted tail.");
         remaining--;
         controller.enqueue(result.value);

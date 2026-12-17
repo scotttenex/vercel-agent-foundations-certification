@@ -51,9 +51,15 @@ export type Receipt = ReceiptInput & {
 };
 export type ReceiptBook = { schemaVersion: 1; receipts: Receipt[] };
 
-type NameIntent =
+export type NameRetry = {
+  batchId: string; attemptId: string; token: string; generation: number; ordinal: number;
+  status?: "rate-limited"; retryAt?: number;
+  prior?: Omit<NameRetry, "prior">;
+};
+export type NameIntent = (
   | { kind: "create"; effect: string }
-  | { kind: "resume"; effect: string; parent: string; previousSessionId?: string; baseline?: string[] };
+  | { kind: "resume"; effect: string; parent: string; previousSessionId?: string; baseline?: string[] }
+) & { retry?: NameRetry };
 type CheckpointEvidence = {
   snapshotId: string; sessionId: string; parentSnapshotId?: string;
   writeSnapshotId?: string; writeSessionId?: string; memory: MemoryState;

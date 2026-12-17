@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { adminError, authorizeAdminRequest, ownedAdminSession, revalidateAdminIdentity } from "@/lib/admin-request";
 import { AdminSessionError } from "@/lib/admin-session";
-import { getAdminOperation, getAnalysisResult } from "@/lib/admin-sandbox";
+import { getAdminOperationRead, getAnalysisResult } from "@/lib/admin-sandbox";
 import { adminAnalysisPageSchema, adminOperationStatusSchema, getAnalysisResultOutputSchema } from "@/lib/admin-sandbox-contract";
 
 const querySchema = z.strictObject({
@@ -31,7 +31,8 @@ export async function GET(request: Request) {
       id: session.id, authId: session.authId, ownerHash: session.ownerHash,
       messageId: turn.messageId, assistantId: turn.assistantId, runId: turn.runId,
     };
-    const record = context.runId ? await getAdminOperation(context, assistantId, toolCallId) : undefined;
+    const read = context.runId ? await getAdminOperationRead(context, assistantId, toolCallId) : undefined;
+    const record = read?.operation;
     const operation = record ? publicOperationSchema.parse(record.report ? { ...record, stdout: "" } : record) : null;
     if (operation && (operation.assistantId !== assistantId || operation.toolCallId !== toolCallId)) {
       throw new AdminSessionError(404);
@@ -48,7 +49,9 @@ export async function GET(request: Request) {
     }
 
     await revalidateAdminIdentity(owner);
-    return Response.json({ operation, analysis }, { headers: { "Cache-Control": "no-store" } });
+    const headers = new Headers({ "Cache-Control": "no-store" });
+    if (read) headers.set("X-Admin-Operation-Lifecycle", read.terminal ? "terminal" : "pending");
+    return Response.json({ operation, analysis }, { headers });
   } catch (error) {
     return adminError(error);
   }

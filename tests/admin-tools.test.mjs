@@ -194,6 +194,7 @@ test("bounds, enums and identifiers reject invalid inputs before any store read"
     getSupportTickets: [{ status: "processing" }, { priority: "critical" }, { category: "unknown" }, { assignee: " " }],
     getReturnsHistory: [{ status: "open" }, { decision: "refunded" }, { decision: null }],
     getInventoryStock: [{ productIds: [] }, { productIds: [" "] }, { productIds: ["a,b"] }, { productIds: "p1" },
+      { productIds: Array.from({ length: 201 }, (_, index) => `sku-${index}`) },
       { lowStock: "false" }, { inStock: 0 }, { page: 0 }, { page: -1 }, { page: 2.5 }, { page: "1" }],
     getSalesAnalytics: [{ productId: "" }, { productId: "   " }, { limit: 1 }],
   };

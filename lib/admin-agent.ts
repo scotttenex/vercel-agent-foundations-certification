@@ -6,6 +6,7 @@ import { readAdminConversationMemory, type AdminOwner, type AdminConversationMem
 import type { AdminWorkspaceContext } from "./admin-sandbox";
 import { createAdminTools } from "./admin-tools";
 import { AdminModel } from "./admin-model";
+import { ADMIN_MAX_STEPS } from "./admin-contract";
 
 async function authorizeModelStep(owner: AdminOwner) {
   "use step";
@@ -50,7 +51,7 @@ Empty memory means no saved context; unavailable/uncertain does not mean empty o
   return new WorkflowAgent({
     model: new AdminModel(owner),
     tools: createAdminTools(owner, workspace),
-    stopWhen: isStepCount(12),
+    stopWhen: isStepCount(ADMIN_MAX_STEPS),
     toolCallConcurrency: 1,
     // Keep authorization in its own durable step before each new model call.
     prepareStep: async () => {

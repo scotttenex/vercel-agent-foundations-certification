@@ -6,14 +6,23 @@ const runtime = globalThis.adminFlowFixture = {};
 const lib = new URL("../lib/", import.meta.url);
 const source = code => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
 const flowURL = new URL("workflows/admin-chat-flow.ts", lib).href;
+const agentURL = new URL("admin-agent.ts", lib).href;
 registerHooks({ resolve(specifier, context, next) {
   if (!context.parentURL?.startsWith(lib.href)) return next(specifier, context);
   if (specifier === "server-only") return source("");
   if (specifier === "next/headers") return source("export function cookies(){ throw Error('unexpected cookie read') }");
-  if ((context.parentURL === flowURL || context.parentURL === new URL("admin-agent.ts", lib).href) && specifier.endsWith("admin-session")) return source(`
+  if ((context.parentURL === flowURL || context.parentURL === agentURL) && specifier.endsWith("admin-session")) return source(`
     export async function readAdminConversationMemory() { return globalThis.adminFlowFixture.memory; }
-    export async function checkpointAdminConversationMemory(_context,value) {
-      return globalThis.adminFlowFixture.memory ??= value;
+    export async function checkpointAdminConversationMemory(context, value) {
+      const r = globalThis.adminFlowFixture;
+      r.preloads.push({ context, value });
+      if (value) r.memory ??= value;
+      return r.memory;
+    }
+    export async function markAdminStepLimit(context) {
+      const r = globalThis.adminFlowFixture;
+      r.events.push({ type: "step-limit", context });
+      if (r.metadataError) throw Error("metadata unavailable");
     }
   `);
   if (specifier.endsWith("admin-sandbox")) return source(`
@@ -34,15 +43,16 @@ registerHooks({ resolve(specifier, context, next) {
       export const getWorkflowMetadata = () => ({workflowRunId: "actual-run"});
     `);
     if (specifier === "../admin-completion") return source(`
-      export async function finalizeAdminTurn(context, failed) {
+      export async function finalizeAdminTurn(context, failed, boundary) {
         const r = globalThis.adminFlowFixture;
         r.writes.push({context, failed});
+        r.events.push({ type: "finalize", boundary });
         if (r.writeError) throw Error("save unavailable");
         return failed ? "failed" : r.outcome;
       }
     `);
   }
-  if (specifier === "@ai-sdk/workflow") return source(`
+  if (specifier === "@ai-sdk/workflow" && context.parentURL === agentURL) return source(`
     export class WorkflowAgent {
       constructor(options) { globalThis.adminFlowFixture.settings = options; }
       async stream(input) { return globalThis.adminFlowFixture.stream(input); }
@@ -73,9 +83,10 @@ const completed = {
 beforeEach(() => {
   Object.assign(runtime, {
     writable: {}, outcome: "completed", writeError: false, writes: [], authReads: 0,
-    result: { messages: [], finishReason: "stop" },
+    result: { messages: [], steps: Array(2), finishReason: "stop" },
+    metadataError: false, events: [],
     models: 0, storeReads: 0, revoked: false, revokeAfter: Infinity, outage: false,
-    memory: undefined, memoryLoads: 0, loadedMemory: {status:"empty",context:""},
+    memory: undefined, memoryLoads: 0, preloads: [], loadedMemory: {status:"empty",context:""},
     async stream(input) {
       this.input = input;
       for (let step = 0; step < 2; step++) {
@@ -112,11 +123,13 @@ test("the admin-only registry is serialized and bounded to twelve steps with mem
   assert.equal(settings.stopWhen({ steps: Array(12) }), true);
   assert.equal(settings.toolCallConcurrency,1);
   assert.equal(runtime.memoryLoads,1);
+  const turn = { ...context, runId: "actual-run" };
+  assert.deepEqual(runtime.preloads, [{ context: turn, value: undefined }, { context: turn, value: runtime.loadedMemory }]);
   assert.equal(input.writable, runtime.writable);
   assert.ok(!JSON.stringify([settings.instructions, input.messages]).includes(context.ownerHash));
   assert.ok(!JSON.stringify([settings.instructions, input.messages]).includes(context.authId));
   assert.deepEqual([runtime.authReads, runtime.models, runtime.storeReads], [8, 2, 1]);
-  assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: false }]);
+  assert.deepEqual(runtime.writes, [{ context: turn, failed: false }]);
 });
 
 for (const [point, authReads, models, storeReads] of [
@@ -154,26 +167,42 @@ test("unavailable memory is distinct from empty and does not prevent fresh store
   await adminChatFlow([user],context);
   assert.ok(runtime.settings.instructions.includes('"status":"unavailable"'));
   assert.equal(runtime.storeReads,1);
-  runtime.loadedMemory={status:"loaded",context:"New context from the file.",revision:2};
-  await adminChatFlow([user],{...context,messageId:"next",assistantId:"next-assistant"});
-  assert.equal(runtime.memoryLoads,1);
-  assert.ok(runtime.settings.instructions.includes('"status":"unavailable"'));
 });
 
-for (const finishReason of ["stop", "tool-calls"]) {
-  test(`${finishReason} completes the turn once`, async () => {
-    runtime.result.finishReason = finishReason;
+for (const stepCount of [2, 12]) {
+  test(`stop completes the turn once after ${stepCount} steps`, async () => {
+    runtime.result.steps = Array(stepCount);
     assert.deepEqual(await adminChatFlow([user], context), { state: "completed" });
     assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: false }]);
+    assert.deepEqual(runtime.events, [{ type: "finalize", boundary: "producer-finished" }]);
   });
 }
 
-for (const finishReason of ["length", "content-filter", "error", "other", "unknown", "unexpected", undefined]) {
+test("the final tool-call step records the limit before finalization", async () => {
+  runtime.result = { ...runtime.result, finishReason: "tool-calls", steps: Array(12) };
+  runtime.outcome = "failed";
+  await assert.rejects(adminChatFlow([user], context));
+  assert.deepEqual(runtime.events, [
+    { type: "step-limit", context: { ...context, runId: "actual-run" } },
+    { type: "finalize", boundary: "producer-finished" },
+  ]);
+});
+
+test("a step-limit metadata retry does not enter the agent failure path", async () => {
+  runtime.result = { ...runtime.result, finishReason: "tool-calls", steps: Array(12) };
+  runtime.metadataError = true;
+  await assert.rejects(adminChatFlow([user], context), { message: "metadata unavailable" });
+  assert.deepEqual(runtime.writes, []);
+  assert.equal(runtime.models, 2);
+});
+
+for (const finishReason of ["tool-calls", "length", "content-filter", "error", "other", "unknown", "unexpected", undefined]) {
   test(`${finishReason ?? "missing"} finishReason fails the turn once`, async () => {
     if (finishReason === undefined) delete runtime.result.finishReason;
     else runtime.result.finishReason = finishReason;
     await assert.rejects(adminChatFlow([user], context), { message: "Admin response failed." });
     assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: true }]);
+    assert.deepEqual(runtime.events, [{ type: "finalize", boundary: "producer-finished" }]);
   });
 }
 
@@ -185,6 +214,7 @@ for (const mode of ["thrown", "streamed", "streamed with undefined error"]) {
     };
     await assert.rejects(adminChatFlow([user], context), { message: "Admin response failed." });
     assert.deepEqual(runtime.writes, [{ context: { ...context, runId: "actual-run" }, failed: true }]);
+    assert.deepEqual(runtime.events, [{ type: "finalize", boundary: mode === "thrown" ? undefined : "producer-finished" }]);
   });
 }
 
@@ -205,6 +235,22 @@ test("a bounded result does not re-enter the agent or finalize twice", async () 
   assert.deepEqual(runtime.writes.map(write => write.failed), [false]);
   assert.equal(runtime.models, 2);
   assert.equal(runtime.storeReads, 1);
+});
+
+test("legacy inventory inputs remain in follow-up history with their false filters", async () => {
+  const input = { productIds: Array.from({ length: 201 }, (_, index) => `sku-${index}`), lowStock: false, inStock: false };
+  const part = {
+    type: "tool-getInventoryStock", toolCallId: "old-stock", state: "output-available", input,
+    output: { data: [], meta: { pagination: { page: 1, limit: 20, total: 0, totalPages: 0, hasNextPage: false, hasPreviousPage: false } } },
+  };
+  const assistant = { id: "old-assistant", role: "assistant", parts: [part] };
+  const history = await prepareAdminHistory(owner, [assistant, user]);
+  assert.deepEqual(history, [assistant, user]);
+  for (const malformed of [{ ...input, productIds: [...input.productIds.slice(0, 200), "bad,id"] },
+    { ...input, productIds: [] }, { ...input, inStock: "false" }, { ...input, fabricated: true }]) {
+    await assert.rejects(prepareAdminHistory(owner, [{ ...assistant, parts: [{ ...part, input: malformed }] }, user]), { status: 400 });
+  }
+  assert.equal(runtime.storeReads, 0);
 });
 
 test("follow-ups retain validated tool results but drop interrupted calls and text without re-executing tools", async () => {

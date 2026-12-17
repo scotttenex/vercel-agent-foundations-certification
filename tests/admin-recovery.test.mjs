@@ -4,7 +4,7 @@ import test, { beforeEach } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { parseJsonEventStream, uiMessageChunkSchema } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
-import { HookConflictError, HookNotFoundError } from "workflow/errors";
+import { HookConflictError, HookNotFoundError, WorkflowWorldError } from "workflow/errors";
 
 // Real routes, cookie verification, session transitions, history validation,
 // Workflow transform and AI SDK wire format. Replace only the I/O boundaries.
@@ -41,6 +41,7 @@ registerHooks({ resolve(specifier, context, next) {
     export const stageAdminArtifact = unexpected, getAnalysisResult = unexpected;
     export function listAdminOperationReceipts(context, assistantId) {
       r.receiptReads.push({ context, assistantId });
+      if (r.receiptFailure) throw Error("sensitive ledger failure");
       return r.receipts.get(assistantId) ?? [];
     }
   `);
@@ -56,9 +57,9 @@ process.env.KV_REST_API_TOKEN = "offline";
 process.env.ADMIN_PASSWORD = "offline-admin-fixture";
 const auth = await import("../lib/admin-auth.ts");
 const sessions = await import("../lib/admin-session.ts");
-const { reserveAdminToolOutput, acceptAdminToolInput } = await import("../lib/admin-tool-budget.ts");
+const { reserveAdminToolOutput, acceptAdminToolInput, recordAdminToolOutput } = await import("../lib/admin-tool-budget.ts");
 const { ensureAdminRun } = await import("../lib/admin-runs.ts");
-const { reconcileAdminOperationParts } = await import("../lib/admin-completion.ts");
+const { finalizeAdminTurn, reconcileAdminOperationParts } = await import("../lib/admin-completion.ts");
 const { operationIdFor } = await import("../lib/admin-workspace-store.ts");
 const sessionRoute = await import("../app/api/admin/chat/session/route.ts");
 const chatRoute = await import("../app/api/admin/chat/route.ts");
@@ -102,6 +103,7 @@ globalThis.fetch = async (url, init) => {
   runtime.conversationReads++;
   if (runtime.exchangeWait) await runtime.exchangeWait.promise;
   if (runtime.unavailable) throw Error("sensitive storage detail");
+  if (next && runtime.beforeConversationCompare) await runtime.beforeConversationCompare(JSON.parse(next));
   if (next && (records.get(target) ?? "") === previous) {
     if (runtime.dropAttach && JSON.parse(next).turns.ask?.state === "running") throw Error("sensitive storage detail");
     records.set(target, next);
@@ -115,12 +117,12 @@ let token;
 beforeEach(async () => {
   records.clear();
   Object.assign(runtime, {
-    receipts: new Map(), receiptReads: [],
+    receipts: new Map(), receiptReads: [], receiptFailure: false, beforeConversationCompare: undefined,
     saveMemory: undefined, loadMemory: undefined,
     runs: new Map(), hooks: new Map(), starts: [], lookups: [], offsets: [], wakes: [], after: [],
     onWakeWrite: undefined, dropWakeReply: false, authReads: 0, conversationReads: 0, unavailable: false, dropAttach: false, lostReply: false,
     admissionWait: undefined, exchangeWait: undefined, controllers: [], onAuthReply: undefined, authReplyWait: undefined, authWait: undefined, authUnavailable: false, statusWait: undefined,
-    state: "completed", parts: raw, open: false, tail: undefined, tailFailure: false, tailWait: undefined, cancellations: 0,
+    state: "completed", parts: raw, open: false, tail: undefined, tailFailure: false, tailWait: undefined, readFailure: false, cancellations: 0,
     async start(flow, [history, context], { hook }) {
       this.starts.push({ flow, history, context, hook });
       if (this.admissionWait) await this.admissionWait.promise;
@@ -137,7 +139,8 @@ beforeEach(async () => {
             start(controller) {
               runtime.controllers.push(controller);
               for (const part of parts.slice(startIndex)) controller.enqueue(part);
-              if (!runtime.open) controller.close();
+              if (runtime.readFailure) controller.error(Error("sensitive read failure"));
+              else if (!runtime.open) controller.close();
             },
             cancel() { runtime.cancellations++; },
           });
@@ -203,6 +206,198 @@ test("a committed ledger receipt survives a missing stream tail and reload is id
   assert.equal(privateSession.memoryRequiredRevision, receipt.output.revision);
   assert.equal(Object.hasOwn(saved, "memoryRequiredRevision"), false);
   assert.equal(runtime.starts.length, 1);
+});
+
+for (const ledger of ["bound receipt", "empty", "invalid receipts", "unavailable"]) {
+  test(`a terminal advertised-prefix timeout handles a ledger read with ${ledger}`, { timeout: 2000 }, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const { context, receipt } = await startMemoryTurn(session, ref);
+    if (ledger === "bound receipt") runtime.receipts.set(context.assistantId, [receipt]);
+    if (ledger === "empty") await recordAdminToolOutput(context, "save", receipt.output);
+    if (ledger === "invalid receipts") runtime.receipts.set(context.assistantId, [
+      { ...receipt, input: { ...receipt.input, text: "Another input" } },
+      { ...receipt, output: { ...receipt.output, assistantId: "another-assistant" } },
+      { ...receipt, output: { ...receipt.output, operationId: operationIdFor({ ...context, messageId: "another-message" }, "save") } },
+      { ...receipt, output: { ...receipt.output, toolCallId: "another-call" } },
+      { ...receipt, output: { ...receipt.output, revision: -1 } },
+    ]);
+    if (ledger === "unavailable") runtime.receiptFailure = true;
+    runtime.open = true;
+    runtime.tail = 0;
+    const pending = request(sessionPath(session.id));
+    await setImmediate();
+    t.mock.timers.tick(5000);
+    const response = await pending;
+    if (ledger === "unavailable") {
+      await denied(response, 503);
+      assert.equal((await sessions.readAdminSession(ref)).turns[context.messageId].state, "running");
+      return;
+    }
+    const saved = await json(response);
+    assert.equal(saved.lastTurnState, "failed");
+    assert.deepEqual(saved.interruptedAssistantIds, [context.assistantId]);
+    assert.deepEqual(saved.messages.at(-1).parts[0], {
+      type: "tool-saveMemory", toolCallId: "save", input: receipt.input,
+      ...(ledger === "bound receipt" ? { state: "output-available", output: receipt.output } : { state: "input-available" }),
+    });
+    runtime.receipts.set(context.assistantId, [receipt]);
+    const repaired = await restore(session);
+    assert.deepEqual(repaired.messages.at(-1).parts[0].output, receipt.output);
+    assert.deepEqual(repaired.interruptedAssistantIds, [context.assistantId]);
+    assert.equal(runtime.starts.length, 1);
+  });
+}
+
+test("a running workflow needs explicit producer completion before timeout salvage", { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref);
+  const run = runtime.runs.get(context.runId);
+  run.state = "running";
+  runtime.receipts.set(context.assistantId, [receipt]);
+  runtime.open = true;
+  runtime.tail = 0;
+  const early = assert.rejects(finalizeAdminTurn(context, true), /Response history could not be saved/);
+  await setImmediate();
+  t.mock.timers.tick(5000);
+  await early;
+  assert.equal((await sessions.readAdminSession(ref)).turns[context.messageId].state, "running");
+  const finished = finalizeAdminTurn(context, false, "producer-finished");
+  await setImmediate();
+  t.mock.timers.tick(5000);
+  assert.equal(await finished, "failed");
+  const saved = await sessions.readAdminSession(ref);
+  assert.deepEqual(saved.messages.at(-1).parts[0].output, receipt.output);
+});
+
+test("a terminal producer without a reserved operation retries an advertised-prefix timeout", { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const reserved = await sessions.reserveAdminTurn(ref, session.revision, user());
+  runtime.open = true;
+  runtime.parts = [];
+  runtime.tail = 0;
+  await ensureAdminRun(reserved, reserved.turns.ask);
+  const pending = request(sessionPath(session.id));
+  await setImmediate();
+  t.mock.timers.tick(5000);
+  await denied(await pending, 503);
+  assert.equal((await sessions.readAdminSession(ref)).turns.ask.state, "running");
+  assert.equal(runtime.receiptReads.length, 0);
+});
+
+for (const failure of ["tail lookup deadline", "reader failure"]) {
+  test(`a ${failure} stays retryable despite a bound receipt`, { timeout: 2000 }, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const { context, receipt } = await startMemoryTurn(session, ref);
+    runtime.receipts.set(context.assistantId, [receipt]);
+    runtime.tail = 0;
+    if (failure === "tail lookup deadline") runtime.tailWait = Promise.withResolvers();
+    else runtime.readFailure = true;
+    const pending = request(sessionPath(session.id));
+    await setImmediate();
+    t.mock.timers.tick(5000);
+    await denied(await pending, 503);
+    assert.equal((await sessions.readAdminSession(ref)).turns[context.messageId].state, "running");
+    runtime.tailWait?.resolve();
+    runtime.tailWait = undefined;
+    runtime.readFailure = false;
+    assert.equal((await restore(session)).lastTurnState, "failed");
+  });
+}
+
+for (const ledgerUnavailable of [false, true]) {
+  test(`a typed tail-index 404 stays retryable with ledger unavailable=${ledgerUnavailable}`, async () => {
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const { context, receipt } = await startMemoryTurn(session, ref);
+    runtime.receipts.set(context.assistantId, [receipt]);
+    runtime.receiptFailure = ledgerUnavailable;
+    const run = runtime.runs.get(context.runId);
+    const getReadable = run.getReadable;
+    run.getReadable = function(options) {
+      return Object.assign(getReadable.call(this, options), {
+        getTailIndex: async () => { throw new WorkflowWorldError("Stream info not found", { status: 404 }); },
+      });
+    };
+    await denied(await request(sessionPath(session.id)), 503);
+    assert.equal((await sessions.readAdminSession(ref)).turns[context.messageId].state, "running");
+    run.getReadable = getReadable;
+    runtime.receiptFailure = false;
+    const saved = await restore(session);
+    assert.equal(saved.lastTurnState, "failed");
+    assert.deepEqual(saved.messages.at(-1).parts.find(part => part.type === "tool-saveMemory").output, receipt.output);
+  });
+}
+
+for (const damage of ["overflow", "tool framing"]) {
+  test(`a step-limited lookup with ${damage} saves one notice`, async () => {
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const reserved = await sessions.reserveAdminTurn(ref, session.revision, user());
+    const run = await ensureAdminRun(reserved, reserved.turns.ask);
+    const context = { ...runtime.starts.at(-1).context, runId: run.runId };
+    await acceptAdminToolInput(context, tool.toolName, tool.toolCallId, tool.input);
+    await reserveAdminToolOutput(context, tool.toolCallId, 1024);
+    await recordAdminToolOutput(context, tool.toolCallId, { categories: [] });
+    await sessions.markAdminStepLimit(context);
+    if (damage === "overflow") runtime.tail = 100000;
+    else runtime.runs.get(run.runId).parts = [...raw.slice(0, 8), { type: "tool-input-delta", id: "missing-start", delta: "{}" }];
+    assert.equal(await finalizeAdminTurn(context, true, "producer-finished"), "failed");
+    const saved = await restore(session);
+    const assistant = saved.messages.at(-1);
+    assert.equal(assistant.parts.filter(part => part.type === "text").length, 1);
+    assert.match(assistant.parts.find(part => part.type === "text").text, /step limit/i);
+    if (damage === "tool framing") assert.deepEqual(assistant.parts.find(part => part.type === "tool-getAllCategories").output, { categories: [] });
+    assert.deepEqual(await restore(session), saved);
+  });
+}
+
+test("terminal reconciliation reprojects a step-limit reason that wins the final CAS", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref);
+  const run = runtime.runs.get(context.runId);
+  run.state = "completed";
+  const call = { toolName: "saveMemory", toolCallId: "save", input: receipt.input };
+  run.parts = [{ type: "model-call-start" }, { type: "tool-call", ...call },
+    { type: "tool-result", ...call, output: receipt.output, writeId: "save" },
+    { type: "model-call-end" }, ...modelReply("Interrupted speculation."), { type: "finish" }];
+  runtime.receipts.set(context.assistantId, [receipt]);
+  runtime.beforeConversationCompare = async proposed => {
+    if (proposed.turns[context.messageId].state !== "completed") return;
+    runtime.beforeConversationCompare = undefined;
+    await sessions.markAdminStepLimit(context);
+    await sessions.markAdminStepLimit(context);
+  };
+  const saved = await restore(session);
+  assert.equal(saved.lastTurnState, "failed");
+  assert.equal((await sessions.readAdminSession(ref)).turns[context.messageId].incompleteReason, "step-limit");
+  assert.equal(saved.revision, 2);
+  assert.doesNotMatch(JSON.stringify(saved), /incompleteReason/);
+  const assistant = saved.messages.at(-1);
+  assert.deepEqual(assistant.parts.find(part => part.type === "tool-saveMemory").output, receipt.output);
+  assert.equal(assistant.parts.filter(part => part.type === "text" && /step limit/i.test(part.text)).length, 1);
+  assert.deepEqual(await restore(session), saved);
+  runtime.state = "completed";
+  runtime.parts = raw;
+  await chunks(await request("", body(saved, user("follow"))));
+  const history = runtime.starts.at(-1).history.find(message => message.id === context.assistantId);
+  assert.ok(history.parts.some(part => part.type === "tool-saveMemory"));
+  assert.ok(!history.parts.some(part => part.type === "text"));
 });
 
 test("late terminal receipts repair the exact slot after a new turn has frozen admission", async () => {
@@ -307,6 +502,33 @@ test("an unexpected required-memory loader exception fails without caching unava
   assert.deepEqual(promptMemory(prompts[0]), fresh);
 });
 
+test("a redelivered unavailable preload stays pinned until the next turn retries", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const unavailable = { status: "unavailable", context: "", notice: "Shared context is unavailable." };
+  const empty = { status: "empty", context: "" };
+  const loads = [];
+  runtime.loadMemory = async context => {
+    loads.push(context.runId);
+    return loads.length === 1 ? unavailable : empty;
+  };
+  const first = await sessions.reserveAdminTurn(ref, session.revision, user("first"));
+  const firstPrompts = await runModelTurn(first, "first", [modelReply("Done")], {
+    async beforeFlow(context) {
+      // The preload checkpoint committed, but the step result still needs redelivery.
+      assert.deepEqual(await sessions.checkpointAdminConversationMemory(context, await runtime.loadMemory(context)), unavailable);
+    },
+  });
+  assert.deepEqual(promptMemory(firstPrompts[0]), unavailable);
+  assert.deepEqual(loads, ["run-1"]);
+  const saved = await sessions.readAdminSession(ref);
+  const follow = await sessions.reserveAdminTurn(ref, saved.revision, user("follow"));
+  const followPrompts = await runModelTurn(follow, "follow", [modelReply("Done")]);
+  assert.deepEqual(promptMemory(followPrompts[0]), empty);
+  assert.deepEqual(loads, ["run-1", "run-2"]);
+});
+
 function modelReply(text) {
   return [
     { type: "text-start", id: "answer" },
@@ -320,7 +542,7 @@ function promptMemory(prompt) {
   return JSON.parse(instructions.split("\n").find(line => line.startsWith('{"status":')));
 }
 
-async function runModelTurn(session, messageId, replies) {
+async function runModelTurn(session, messageId, replies, { beforeFlow, finishReason, failed = false } = {}) {
   runtime.state = "running";
   runtime.parts = [];
   const run = await ensureAdminRun(session, session.turns[messageId]);
@@ -333,16 +555,61 @@ async function runModelTurn(session, messageId, replies) {
       const reply = replies[prompts.length];
       assert.ok(reply, "Unexpected model call");
       prompts.push(prompt);
-      const reason = reply.some(part => part.type === "tool-call") ? "tool-calls" : "stop";
+      const reason = finishReason ?? (reply.some(part => part.type === "tool-call") ? "tool-calls" : "stop");
       return { stream: convertArrayToReadableStream([
         { type: "stream-start", warnings: [] }, ...reply,
         { type: "finish", finishReason: { unified: reason, raw: reason }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } } },
       ]) };
     },
   });
-  assert.deepEqual(await flow(history, context), { state: "completed" });
+  await beforeFlow?.({ ...context, runId: run.runId });
+  if (failed) await assert.rejects(flow(history, context), /Admin response failed/);
+  else assert.deepEqual(await flow(history, context), { state: "completed" });
   assert.equal(prompts.length, replies.length);
   return prompts;
+}
+
+test("premature tool-calls termination saves a generic interrupted response", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const reserved = await sessions.reserveAdminTurn(ref, session.revision, user());
+  runtime.loadMemory = async () => ({ status: "empty", context: "" });
+  await runModelTurn(reserved, "ask", [modelReply("Partial answer")], { finishReason: "tool-calls", failed: true });
+  const saved = await sessions.readAdminSession(ref);
+  assert.equal(saved.lastTurnState, "failed");
+  assert.equal(saved.turns.ask.incompleteReason, undefined);
+  const text = saved.messages.at(-1).parts.filter(part => part.type === "text");
+  assert.ok(text.some(part => /try again/i.test(part.text)));
+  assert.ok(text.every(part => part.state === "streaming"));
+});
+
+for (const lastStep of ["tool-calls", "stop"]) {
+  test(`the installed WorkflowAgent classifies ${lastStep} at twelve steps`, async () => {
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const reserved = await sessions.reserveAdminTurn(ref, session.revision, user());
+    const failed = lastStep === "tool-calls";
+    const toolCallCount = failed ? 12 : 11;
+    runtime.loadMemory = async () => ({ status: "empty", context: "" });
+    runtime.saveMemory = async (context, toolCallId) => ({
+      operationId: operationIdFor(context, toolCallId), assistantId: context.assistantId, toolCallId,
+      status: "failed", message: "The reporting period could not be saved.",
+    });
+    const replies = Array.from({ length: toolCallCount }, (_, i) => [{
+      type: "tool-call", toolName: "saveMemory", toolCallId: `save-${i}`,
+      input: JSON.stringify({ key: "period", kind: "preference", text: "Use calendar weeks." }),
+    }]);
+    if (!failed) replies.push(modelReply("The saves failed."));
+    await runModelTurn(reserved, "ask", replies, { failed });
+    const saved = await sessions.readAdminSession(ref);
+    assert.equal(saved.lastTurnState, failed ? "failed" : "completed");
+    assert.equal(saved.turns.ask.incompleteReason, failed ? "step-limit" : undefined);
+    const parts = saved.messages.at(-1).parts;
+    assert.equal(parts.filter(part => part.type === "tool-saveMemory" && part.state === "output-available").length, toolCallCount);
+    assert.equal(parts.filter(part => part.type === "text" && /step limit/i.test(part.text)).length, failed ? 1 : 0);
+  });
 }
 
 test("WorkflowAgent can correct a rejected save and preserve its completed acknowledgment for follow-ups", async () => {
@@ -1470,8 +1737,17 @@ test("a failed initial wake is handled while its response stream stays open", as
 test("framing recovery keeps valid tools while rejecting invalid completed output and incomplete calls", async () => {
   const s = await create();
   const invalid = { toolName: "getAllCategories", toolCallId: "invalid", input: {} };
+  const inventory = {
+    toolName: "getInventoryStock", toolCallId: "legacy-inventory",
+    input: { productIds: Array.from({ length: 201 }, (_, i) => `p${i}`), lowStock: false, inStock: false },
+  };
+  const inventoryOutput = {
+    data: [], meta: { pagination: { page: 1, limit: 25, total: 0, totalPages: 0, hasNextPage: false, hasPreviousPage: false } },
+  };
   runtime.parts = [
     ...raw.slice(0, 8),
+    { type: "tool-call", ...inventory },
+    { type: "tool-result", ...inventory, output: inventoryOutput, writeId: "inventory-result" },
     { type: "tool-call", ...invalid },
     { type: "tool-result", ...invalid, output: { categories: "invalid output" }, writeId: "invalid-result" },
     { type: "tool-call", toolName: "getAllCategories", toolCallId: "unfinished", input: {} },
@@ -1483,9 +1759,11 @@ test("framing recovery keeps valid tools while rejecting invalid completed outpu
   const tools = saved.messages.at(-1).parts.filter(p => p.type === "tool-getAllCategories");
   assert.deepEqual(tools.map(p => p.toolCallId), ["categories"]);
   assert.equal(tools[0].state, "output-available");
+  assert.deepEqual(saved.messages.at(-1).parts.find(part => part.toolCallId === inventory.toolCallId)?.input, inventory.input);
   runtime.parts = raw;
   await chunks(await request("", body(saved, user("follow"))));
   assert.ok(runtime.starts[1].history.some(m => m.parts.some(p => p.toolCallId === "categories")));
+  assert.ok(runtime.starts[1].history.some(m => m.parts.some(p => p.toolCallId === inventory.toolCallId)));
 });
 
 

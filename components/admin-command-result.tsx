@@ -191,13 +191,19 @@ async function readOperation(url: string, signal: AbortSignal) {
     throw new OperationAccessError(response.status);
   }
   if (!response.ok) throw new Error("Calculation status unavailable.");
-  return responseSchema.parse(await response.json());
+  const lifecycle = response.headers.get("X-Admin-Operation-Lifecycle");
+  return {
+    data: responseSchema.parse(await response.json()),
+    lifecycle: lifecycle === "pending" || lifecycle === "terminal" ? lifecycle : undefined,
+  };
 }
 
-type ReadState = { data?: OperationResponse; error?: "retry" | "access" };
+type ReadState = { data?: OperationResponse; error?: "retry" | "access"; polling?: boolean };
 
 function useOperationRead(url: string | undefined, poll: boolean, onAccessLost?: () => void) {
-  const [attempt, setAttempt] = useState(0);
+  const [manualCheck, setManualCheck] = useState<{ url: string; attempt: number; once: boolean }>();
+  const attempt = manualCheck && manualCheck.url === url ? manualCheck.attempt : 0;
+  const manual = manualCheck?.url === url && manualCheck?.once === true;
   const [result, setResult] = useState<ReadState & { url: string; attempt: number }>();
   useEffect(() => {
     if (!url) return;
@@ -205,11 +211,14 @@ function useOperationRead(url: string | undefined, poll: boolean, onAccessLost?:
     let timeout: ReturnType<typeof setTimeout> | undefined;
     async function check(endpoint: string) {
       try {
-        const data = await readOperation(endpoint, controller.signal);
+        const { data, lifecycle } = await readOperation(endpoint, controller.signal);
         if (controller.signal.aborted) return;
-        setResult({ url: endpoint, attempt, data });
         const status = data.operation?.status;
-        if (poll && status !== "completed" && status !== "failed") {
+        const pending = status === undefined || status === "queued" || status === "running" ||
+          (status === "uncertain" && lifecycle === "pending");
+        const polling = poll && !manual && lifecycle !== "terminal" && pending;
+        setResult({ url: endpoint, attempt, data, polling });
+        if (polling) {
           timeout = setTimeout(() => void check(endpoint), 3000);
         }
       } catch (error) {
@@ -226,13 +235,20 @@ function useOperationRead(url: string | undefined, poll: boolean, onAccessLost?:
       controller.abort();
       clearTimeout(timeout);
     };
-  }, [url, attempt, poll, onAccessLost]);
+  }, [url, attempt, manual, poll, onAccessLost]);
+
+  function refresh(once = manual) {
+    if (url) setManualCheck(previous => ({ url, attempt: previous?.url === url ? previous.attempt + 1 : 1, once }));
+  }
 
   return {
     data: result?.url === url ? result?.data : undefined,
     error: result?.url === url && result?.attempt === attempt ? result?.error : undefined,
     loading: !!url && (result?.url !== url || result.attempt !== attempt),
-    retry: () => setAttempt(value => value + 1),
+    manual,
+    polling: result?.url === url && result?.attempt === attempt && result.polling === true,
+    retry: () => refresh(),
+    check: () => refresh(true),
   };
 }
 
@@ -297,8 +313,8 @@ export function AdminCommandResult({ kind, part, active, scope }: {
   const receipt = !scope || (candidate?.assistantId === scope.assistantId && candidate.toolCallId === scope.toolCallId) ? candidate : undefined;
   const terminal = !!receipt && receipt.status !== "uncertain";
   const pending = part.state === "input-available" && !!(bashInput ?? memoryInput);
-  const polling = !!scope?.access && (pending || receipt?.status === "uncertain");
-  const { data, error, loading, retry } = useOperationRead(polling && scope ? operationUrl(scope) : undefined, true, scope?.onAccessLost);
+  const canReadStatus = !!scope?.access && (pending || receipt?.status === "uncertain");
+  const { data, error, loading, manual, polling, retry, check } = useOperationRead(canReadStatus && scope ? operationUrl(scope) : undefined, true, scope?.onAccessLost);
   const operation = data?.operation;
   const working = active || !!scope?.reconnecting;
   const preparing = (part.state === "input-streaming" && working) || (pending && (working || loading));
@@ -320,6 +336,8 @@ export function AdminCommandResult({ kind, part, active, scope }: {
   const message = terminal ? receipt.message : operation?.message ?? receipt?.message;
   const description = bashInput?.description;
   const showDisclosure = !!scope && !isMemory && (status === "completed" || status === "failed");
+  const canCheckStatus = canReadStatus && !error && !loading && !polling &&
+    (status === "uncertain" || (manual && (status === "queued" || status === "running")));
   return (
     <section aria-label={isMemory ? "Shared memory" : "Calculation"} className={cardClass}>
       <div className="space-y-1">
@@ -347,7 +365,7 @@ export function AdminCommandResult({ kind, part, active, scope }: {
         <p role="status">Could not check the latest status.</p>
         <RetryButton onClick={retry}>Retry status check</RetryButton>
       </>}
-      {polling && status === "uncertain" && !error && !loading && <RetryButton onClick={retry}>Check status</RetryButton>}
+      {canCheckStatus && <RetryButton onClick={check}>Check status</RetryButton>}
       {error === "access" && <p role="status">Access to this operation has ended.</p>}
       {showDisclosure && scope && <CalculationDisclosure scope={scope} showReportSummary={!report} />}
     </section>

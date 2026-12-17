@@ -103,3 +103,33 @@ test("an abandoned asynchronous guard cannot dispatch after unsent evidence", as
   });
   assert.equal(sends, 1);
 });
+
+test("a complete named 429 records one observation across cached SDK retries", async () => {
+  for (const url of ["https://api.vercel.com/v3/sandboxes", "https://api.vercel.com/v2/sandboxes/example?resume=true"]) {
+    let sent = 0, observed = 0;
+    const transport = createSandboxTransport(async () => {
+      sent++;
+      return Response.json({ error: { code: "rate_limited" } }, { status: 429, headers: { "Retry-After": "21" } });
+    });
+    await transport.effect(async () => {
+      for (let i = 0; i < 3; i++) assert.equal((await transport.fetch(url, { method: url.includes("/v3/") ? "POST" : "GET" })).status, 429);
+    }, undefined, undefined, async seconds => { observed++; assert.equal(seconds, 21); });
+    assert.equal(sent, 1);
+    assert.equal(observed, 1);
+  }
+});
+
+test("other effects, incomplete bodies and other statuses cannot record a name retry", async () => {
+  for (const [url, status, broken] of [
+    ["https://api.vercel.com/v2/sandboxes/sessions/pinned/cmd", 429],
+    ["https://api.vercel.com/v2/sandboxes/example?resume=true", 503],
+    ["https://elsewhere.invalid/v3/sandboxes", 429],
+    ["https://api.vercel.com/v3/sandboxes", 429, true],
+  ]) {
+    let observed = 0;
+    const transport = createSandboxTransport(async () => new Response(broken ? new ReadableStream({ start(controller) { controller.error(Error("lost body")); } }) : "{}", { status }));
+    const run = () => transport.effect(() => transport.fetch(url, { method: "POST" }), undefined, undefined, async () => { observed++; });
+    if (broken) await assert.rejects(run()); else await run();
+    assert.equal(observed, 0);
+  }
+});
