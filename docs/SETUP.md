@@ -9,7 +9,7 @@ The initial repository commit is `a0419b24586a30c7b28ef800ca71a73f281e0fcd`. Its
 - Node.js 24 LTS, recorded in `.nvmrc`.
 - pnpm 12.18.0, pinned in `package.json`. The starter requires pnpm 11 or newer.
 - Vercel CLI authenticated with access to the `tenex` team and existing project.
-- GitHub access to this repository. It is private during development and must be public before certification submission.
+- GitHub access to this public repository. See the [release evidence](certification-release.md) for deployment and submission status.
 
 If global pnpm is older, use `npx --yes pnpm@12.18.0` in place of `pnpm`. No global package-manager change is necessary.
 
@@ -119,9 +119,9 @@ If the checkout has a `node_modules` symlink into another checkout, replace that
 - Commit and review source; deploy the exact reviewed Git SHA through the existing Vercel connection.
 - Run tests, typecheck, build, focused live smokes and a clean-checkout install. There is no configured lint command.
 - Preserve `.env.local` and runtime artifacts outside Git. Review source/history and browser output for secret leakage before making the GitHub repository public.
-- The 2026-12-16 audit found the current `ADMIN_PASSWORD` in older starter history, although current source contains no active credential value. Rotate that server-only value and redeploy before repository publication; do not publish or rewrite history as part of opening this private PR.
+- The starter admin credential found in older history was rotated in all three environments and deployed before publication on 2026-12-18. Keep the replacement private; future credential changes require a deployment and a login check. See [release evidence](certification-release.md).
 - Verify the supplied backend is an authorized demo target before widening return access. Preserve `/admin` authentication even when configuring reviewer access.
-- Prove the storefront is usable by an anonymous reviewer and the protected admin login is usable through the supported review route. Current SSO settings may prevent this.
+- The primary reviewer URL in the release evidence permits anonymous storefront/login access while retaining application admin checks. Verify that route after deployment/access changes; alternate deployment aliases can still require Vercel authentication.
 - Complete the AI SDK, Workflow Foundations and Sandbox Academy courses, then submit from the certification project page. These account steps are separate from engineering verification.
 
 Rolling back code does not roll back persistent memory or completed return effects. Preserve the named workspace and its lineage; do not combine a code rollback with deletion or replacement of its Redis coordination records.
