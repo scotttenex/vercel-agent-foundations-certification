@@ -14,6 +14,7 @@ const {
   AdminSessionError, adminSessionKey, adminSessionScript, createAdminConversation, readAdminSession, publicAdminSession,
   reserveAdminTurn, attachAdminRun, finishAdminTurn, failUnadmittedAdminTurn, claimAdminWake, releaseAdminWake, repairAdminAssistantParts,
   readAdminConversationMemory, checkpointAdminConversationMemory, updateAdminConversationMemory,
+  readAdminRunMemory, recordAdminMemorySave,
   ADMIN_ANALYSIS_MESSAGE_BYTES, markAdminStepLimit,
 } = await import("../lib/admin-session.ts");
 hooks.deregister();
@@ -294,6 +295,62 @@ function savedMemoryPart(turn, toolCallId, revision) {
     },
   };
 }
+
+test("redelivery after a lost save refresh CAS reply repairs the exact unavailable revision", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  const preload = { status: "loaded", context: "Fiscal weeks", revision: 1 };
+  const correction = { status: "loaded", context: "Use ISO weeks.", revision: 2 };
+  const unavailable = { status: "unavailable", context: "" };
+  const foreign = { status: "loaded", context: "Other run's correction", revision: 3 };
+  const receipt = savedMemoryPart(turn, "save", 2).output;
+  await checkpointAdminConversationMemory(turn, preload);
+
+  lostWrite = true;
+  await assert.rejects(recordAdminMemorySave(turn, "save", receipt, unavailable), status(503));
+  const pending = await readAdminRunMemory(turn);
+  assert.equal(pending.status, "unavailable");
+  assert.equal(pending.revision, receipt.revision);
+  assert.equal(pending.context, "");
+
+  await recordAdminMemorySave(turn, "save", receipt, foreign);
+  assert.deepEqual(await readAdminConversationMemory(turn), foreign);
+  assert.deepEqual(await readAdminRunMemory(turn), pending);
+  await recordAdminMemorySave(turn, "save", receipt, correction);
+  assert.deepEqual(await readAdminRunMemory(turn), correction);
+
+  await recordAdminMemorySave(turn, "save", receipt, unavailable);
+  await recordAdminMemorySave(turn, "save", receipt, { ...correction, context: "Duplicate revision text" });
+  assert.deepEqual(await readAdminRunMemory(turn), correction);
+  assert.deepEqual(await readAdminConversationMemory(turn), foreign);
+  assert.deepEqual(await checkpointAdminConversationMemory(turn), preload);
+});
+
+test("private memory keeps the highest confirmed correction across CAS races and redelivery", async () => {
+  const session = await createAdminConversation(owner);
+  const turn = context(await reserveAdminTurn(session, 0, user()));
+  const preload = { status: "loaded", context: "Fiscal weeks", revision: 1 };
+  const older = { status: "loaded", context: "Calendar weeks", revision: 2 };
+  const newer = { status: "loaded", context: "ISO weeks", revision: 3 };
+  const foreign = { status: "loaded", context: "Foreign correction", revision: 4 };
+  await checkpointAdminConversationMemory(turn, preload);
+  const first = savedMemoryPart(turn, "first", 2).output;
+  const second = savedMemoryPart(turn, "second", 3).output;
+  beforeCompare = async proposed => {
+    assert.deepEqual(proposed.turns[turn.messageId].savedMemory, older);
+    beforeCompare = undefined;
+    await recordAdminMemorySave(turn, "second", second, newer);
+  };
+  await recordAdminMemorySave(turn, "first", first, older);
+  await recordAdminMemorySave(turn, "first", first, foreign);
+  assert.deepEqual(await readAdminRunMemory(turn), newer);
+  assert.deepEqual(await readAdminConversationMemory(turn), foreign);
+  assert.deepEqual(await checkpointAdminConversationMemory(turn), preload);
+  await assert.rejects(recordAdminMemorySave(turn, "first", second, newer), status(409));
+  await assert.rejects(readAdminRunMemory({ ...turn, runId: "foreign-run" }), status(409));
+  const snapshot = await readAdminSession(turn);
+  assert.doesNotMatch(JSON.stringify(publicAdminSession(snapshot)), /ISO weeks|Foreign correction|savedMemory/);
+});
 
 test("new turns recover the highest saved memory revision from legacy conversation history", async () => {
   const session = await createAdminConversation(owner);

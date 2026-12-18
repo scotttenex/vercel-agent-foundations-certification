@@ -1,8 +1,10 @@
 import { z } from "zod";
 import {
   inventoryStockInputSchema,
+  inventoryStockOutputSchema,
   returnsHistoryInputSchema,
   salesAnalyticsInputSchema,
+  type InventoryStockOutput,
 } from "./admin-contract";
 import { paginationSchema } from "./shopping-contract";
 
@@ -43,6 +45,8 @@ export const adminAnalysisCoverageReasonSchema = z.enum([
   "returns_count_mismatch",
   "returns_selection_excludes_eligible",
   "returns_filter_mismatch",
+  "return_timestamp_invalid",
+  "return_timestamp_outside_window",
   "conflicting_returns",
   "return_units_out_of_range",
   "sales_count_mismatch",
@@ -50,6 +54,7 @@ export const adminAnalysisCoverageReasonSchema = z.enum([
   "sales_totals_out_of_range",
   "duplicate_sales",
   "conflicting_sales",
+  "sales_ranking_unavailable",
   "sales_filtered",
   "sales_product_filter_mismatch",
   "sales_missing_products",
@@ -83,6 +88,26 @@ const salesTotals = {
   ordersCount: count,
   revenue: count,
 };
+
+type InventoryPagination = z.infer<typeof paginationSchema>;
+
+/** Validate a page before its rows or cursor can be used by the workflow. */
+export function readInventoryAnalysisPage(result: InventoryStockOutput, page: number, limit: number, previous?: InventoryPagination) {
+  const parsed = inventoryStockOutputSchema.safeParse(result);
+  if (!parsed.success) return { reason: "inventory_pagination_inconsistent" } as const;
+  const { data, meta } = parsed.data;
+  if (!meta) return { reason: "inventory_page_failed" } as const;
+  const pagination = paginationSchema.parse(meta.pagination);
+  const expectedLength = Math.max(0, Math.min(limit, pagination.total - (page - 1) * limit));
+  if (pagination.page !== page || pagination.limit !== limit ||
+    (pagination.totalPages !== Math.ceil(pagination.total / limit) && !(pagination.total === 0 && pagination.totalPages === 1)) ||
+    pagination.hasNextPage !== (page < pagination.totalPages) || pagination.hasPreviousPage !== (page > 1) ||
+    (previous && (!previous.hasNextPage || previous.total !== pagination.total || previous.totalPages !== pagination.totalPages)) ||
+    data.length !== expectedLength || data.some(row => !row.productId)) {
+    return { reason: "inventory_pagination_inconsistent" } as const;
+  }
+  return { pagination, data };
+}
 
 export const adminAnalysisArtifactSchema = z.discriminatedUnion("sourceKind", [
   z.strictObject({
@@ -125,7 +150,10 @@ export const adminAnalysisArtifactSchema = z.discriminatedUnion("sourceKind", [
     sourceKind: z.literal("inventory"),
     requestedFilters: inventoryStockInputSchema.safeExtend({ analysis: z.never().optional() }),
     responseWindow: z.null(),
-    sourceMetadata: z.strictObject({ pages: z.array(paginationSchema).min(1).max(ADMIN_ANALYSIS_LIMITS.inventoryPages) }),
+    sourceMetadata: z.strictObject({
+      pages: z.array(paginationSchema).min(1).max(ADMIN_ANALYSIS_LIMITS.inventoryPages),
+      validatedPrefix: z.literal(true).optional(),
+    }),
     rows: z.array(z.strictObject({
       ...product,
       stock: count,
@@ -193,7 +221,7 @@ export const adminAnalysisReportSchema = z.union([
   z.strictObject({
     ...reportBase,
     request: adminAnalysisReportRequestSchema.options[0],
-    helperVersion: z.literal("return-rate@1"),
+    helperVersion: z.literal(["return-rate@1", "return-rate@2"]),
     selection: z.strictObject({
       status: z.literal("completed"), decision: z.literal("approved"), timestamp: z.literal("createdAt"),
     }),
@@ -205,7 +233,7 @@ export const adminAnalysisReportSchema = z.union([
   z.strictObject({
     ...reportBase,
     request: adminAnalysisReportRequestSchema.options[1],
-    helperVersion: z.literal("low-stock-top-sellers@1"),
+    helperVersion: z.literal(["low-stock-top-sellers@1", "low-stock-top-sellers@2"]),
     counts: z.partialRecord(stockStatus, count),
     rows: z.array(stockRow).max(ADMIN_ANALYSIS_LIMITS.reportRows),
   }),

@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   inventoryStockInputSchema,
-  inventoryStockOutputSchema,
   returnsHistoryInputSchema,
   returnsHistoryOutputSchema,
   salesAnalyticsInputSchema,
@@ -22,6 +21,7 @@ import {
   adminAnalysisManifestSchema,
   adminAnalysisReportRequestSchema,
   adminAnalysisReportSchema,
+  readInventoryAnalysisPage,
   type AdminAnalysisArtifact,
   type AdminAnalysisCoverageReason,
   type AdminAnalysisIdentity,
@@ -33,12 +33,14 @@ import {
   analysisBound,
   analysisDigest,
   analysisSourceKinds,
+  analysisWindow,
+  compareAnalysisInstants,
   consistentStock,
+  eligibleReturnTimestampIssue,
   groupAnalysisProducts,
   groupAnalysisReturns,
   runAdminAnalysisReport,
 } from "./admin-analysis-helper.mjs";
-import { paginationSchema } from "./shopping-contract";
 
 type Artifact<Kind extends AdminAnalysisArtifact["sourceKind"]> = Extract<AdminAnalysisArtifact, { sourceKind: Kind }>;
 type InventoryPage = { requestedFilters: InventoryStockInput; result: InventoryStockOutput };
@@ -84,6 +86,10 @@ const byteLength = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 
 const maxSafeInteger = BigInt(Number.MAX_SAFE_INTEGER);
 const sum = (left: bigint, right: number) => left + BigInt(right);
 const safeTotal = (value: bigint) => value > maxSafeInteger ? null : Number(value);
+const documentedHistoryMs = 180 * 24 * 60 * 60 * 1000;
+
+const returnsResult = returnsHistoryOutputSchema.options[0];
+const salesResult = salesAnalyticsOutputSchema.options[0];
 
 function artifactId(identity: AdminAnalysisIdentity, sourceKind: AdminAnalysisInput["sourceKind"]) {
   return `analysis_${analysisDigest(JSON.stringify([identity.conversationId, identity.runId, identity.toolCallId, sourceKind]))}`;
@@ -99,15 +105,17 @@ function coverage(fetchedCount: number, partial: AdminAnalysisCoverageReason[], 
   };
 }
 
-function dateCoverage(requested: { from?: string; to?: string }, actual: { from: string; to: string }, fetchedAt: string) {
+function dateCoverage(requested: { from?: string; to?: string }, actual: NonNullable<ReturnType<typeof analysisWindow>>, fetchedAt: string) {
   const partial: AdminAnalysisCoverageReason[] = [];
   const unknown: AdminAnalysisCoverageReason[] = [];
-  if ((requested.from && analysisBound(requested.from, false) !== analysisBound(actual.from, false)) ||
-    (requested.to && analysisBound(requested.to, true) !== analysisBound(actual.to, true))) {
+  const from = analysisBound(requested.from);
+  const to = analysisBound(requested.to, true);
+  if ((from && compareAnalysisInstants(from, actual.from) !== 0) || (to && compareAnalysisInstants(to, actual.to) !== 0)) {
     partial.push("requested_window_differs");
   }
   // The public API reference describes approximately 180 days of both datasets.
-  if (Date.parse(actual.from) <= Date.parse(fetchedAt) - 180 * 24 * 60 * 60 * 1000) {
+  const observed = analysisBound(fetchedAt);
+  if (observed && compareAnalysisInstants(actual.from, { ...observed, milliseconds: observed.milliseconds - documentedHistoryMs }) <= 0) {
     unknown.push("outside_documented_history");
   }
   return { partial, unknown };
@@ -115,11 +123,12 @@ function dateCoverage(requested: { from?: string; to?: string }, actual: { from:
 
 function buildReturns(identity: AdminAnalysisIdentity, input: Extract<AdminAnalysisInput, { sourceKind: "returns" }>): Artifact<"returns"> | null {
   const { analysis: _analysis, ...requestedFilters } = returnsHistoryInputSchema.parse(input.requestedFilters);
-  const { data, meta } = returnsHistoryOutputSchema.parse(input.result);
-  if (!meta) return null;
+  const actual = analysisWindow(input.result.meta);
+  if (!actual) return null;
+  const { data, meta } = returnsResult.parse(input.result);
   const { from, to, count } = meta;
   const responseWindow = { from, to };
-  const { partial, unknown } = dateCoverage(requestedFilters, responseWindow, identity.fetchedAt);
+  const { partial, unknown } = dateCoverage(requestedFilters, actual, identity.fetchedAt);
   const effectiveLimit = requestedFilters.limit ?? 25;
   const rows = data.map(({ id, status, decision, createdAt, refundAmount, items }) => ({
     id, status, decision, createdAt, refundAmount, items,
@@ -134,6 +143,10 @@ function buildReturns(identity: AdminAnalysisIdentity, input: Extract<AdminAnaly
   if (rows.some(row => (requestedFilters.status && row.status !== requestedFilters.status) ||
     (requestedFilters.decision && row.decision !== requestedFilters.decision))) partial.push("returns_filter_mismatch");
   if ([...groupAnalysisReturns(rows).values()].some(records => records.length > 1)) partial.push("conflicting_returns");
+  for (const row of rows) {
+    const issue = eligibleReturnTimestampIssue(row, actual);
+    if (issue && !partial.includes(issue)) partial.push(issue);
+  }
 
   return {
     ...identity, schemaVersion: 1, sourceKind: input.sourceKind, artifactId: artifactId(identity, input.sourceKind),
@@ -144,11 +157,12 @@ function buildReturns(identity: AdminAnalysisIdentity, input: Extract<AdminAnaly
 
 function buildSales(identity: AdminAnalysisIdentity, input: Extract<AdminAnalysisInput, { sourceKind: "sales" }>): Artifact<"sales"> | null {
   const { analysis: _analysis, ...requestedFilters } = salesAnalyticsInputSchema.parse(input.requestedFilters);
-  const { data, meta } = salesAnalyticsOutputSchema.parse(input.result);
-  if (!meta) return null;
+  const actual = analysisWindow(input.result.meta);
+  if (!actual) return null;
+  const { data, meta } = salesResult.parse(input.result);
   const { from, to, count, days, currency, totals } = meta;
   const responseWindow = { from, to };
-  const { partial, unknown } = dateCoverage(requestedFilters, responseWindow, identity.fetchedAt);
+  const { partial, unknown } = dateCoverage(requestedFilters, actual, identity.fetchedAt);
   const rows = data.map(({ productId, product, unitsSold, ordersCount, revenue, currency }) => ({
     productId, productName: product.name || null, unitsSold, ordersCount, revenue, currency,
   }));
@@ -205,27 +219,21 @@ function buildInventory(identity: AdminAnalysisIdentity, input: Extract<AdminAna
   const limit = filters.limit ?? 50;
 
   for (const [index, page] of pages.entries()) {
-    const { page: requestedPage, analysis: _analysis, ...pageFilters } = inventoryStockInputSchema.parse(page.requestedFilters);
-    if (JSON.stringify(pageFilters) !== JSON.stringify(filters) || (requestedPage ?? 1) !== first + index) {
-      throw new Error("Inventory pages must use the original filters and consecutive requested page numbers.");
-    }
-    const { data, meta } = inventoryStockOutputSchema.parse(page.result);
-    if (!meta) {
-      if (index === 0) return null;
-      partial.add("inventory_page_failed");
+    const parsed = inventoryStockInputSchema.safeParse(page.requestedFilters);
+    const checked = parsed.success ? parsed.data : null;
+    const { page: requestedPage, analysis: _analysis, ...pageFilters } = checked ?? {};
+    if (!checked || JSON.stringify(pageFilters) !== JSON.stringify(filters) || (requestedPage ?? 1) !== first + index) {
+      partial.add("inventory_pagination_inconsistent");
       break;
     }
+    if (index === 0 && page.result.data.length > limits.inventoryRows) throw new AdminAnalysisLimitError("inventory_rows");
+    const candidate = readInventoryAnalysisPage(page.result, first + index, limit, pagination.at(-1));
+    if (candidate.reason) {
+      partial.add(candidate.reason);
+      break;
+    }
+    const { data, pagination: current } = candidate;
     if (rows.length + data.length > limits.inventoryRows) throw new AdminAnalysisLimitError("inventory_rows");
-    const current = paginationSchema.parse(meta.pagination);
-    const previous = pagination.at(-1);
-    const totalPages = Math.ceil(current.total / current.limit);
-    const expectedLength = Math.max(0, Math.min(current.limit, current.total - (current.page - 1) * current.limit));
-    if (current.page !== first + index || current.limit !== limit ||
-      (current.totalPages !== totalPages && !(current.total === 0 && current.totalPages === 1)) ||
-      current.hasNextPage !== (current.page < current.totalPages) || current.hasPreviousPage !== (current.page > 1) ||
-      (previous && (!previous.hasNextPage || previous.total !== current.total || previous.totalPages !== current.totalPages)) ||
-      data.length !== expectedLength) partial.add("inventory_pagination_inconsistent");
-
     pagination.push(current);
     for (const { productId, product, stock, inStock, lowStock, updatedAt } of data) {
       const row = { productId, productName: product.name || null, stock, inStock, lowStock, updatedAt };
@@ -236,7 +244,8 @@ function buildInventory(identity: AdminAnalysisIdentity, input: Extract<AdminAna
     }
   }
 
-  const last = pagination.at(-1)!;
+  const last = pagination.at(-1);
+  if (!last) return null;
   if (first > 1 || last.hasNextPage || last.page < last.totalPages) partial.add("inventory_pages_incomplete");
   if (last.hasNextPage && pagination.length === limits.inventoryPages) partial.add("inventory_page_limit_reached");
   if (last.hasNextPage && rows.length === limits.inventoryRows) partial.add("inventory_row_limit_reached");
@@ -248,7 +257,7 @@ function buildInventory(identity: AdminAnalysisIdentity, input: Extract<AdminAna
 
   return {
     ...identity, schemaVersion: 1, sourceKind: input.sourceKind, artifactId: artifactId(identity, input.sourceKind),
-    requestedFilters, responseWindow: null, sourceMetadata: { pages: pagination },
+    requestedFilters, responseWindow: null, sourceMetadata: { pages: pagination, validatedPrefix: true },
     coverage: coverage(rows.length, [...partial], [], notes), rows: [...groups.values()].flat(),
   };
 }

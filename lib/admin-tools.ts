@@ -13,7 +13,7 @@ import {
 } from "./admin-contract";
 import {
   bashInputSchema, bashOutputSchema, saveMemoryInputSchema, saveMemoryOutputSchema,
-  getAnalysisResultInputSchema, getAnalysisResultOutputSchema,
+  getAnalysisResultInputSchema, getAnalysisResultOutputSchema, type SaveMemoryOutput,
 } from "./admin-sandbox-contract";
 import type { AdminWorkspaceContext } from "./admin-sandbox";
 import { prepareReturnsAnalysis, prepareSalesAnalysis, prepareInventoryAnalysis } from "./admin-artifacts";
@@ -175,22 +175,17 @@ async function getProductDetails(context: AdminToolContext, input: DetailsInput)
   return productDetailsOutputSchema.parse({ ...result, ...stock, notice: "Prices are integer cents." });
 }
 
-function privateMemoryInput(input: unknown) {
-  const parsed = saveMemoryInputSchema.safeParse(input);
-  if (!parsed.success) return false;
-  const text = `${parsed.data.key} ${parsed.data.text}`;
-  const secrets = [process.env.ADMIN_PASSWORD, process.env.BYPASS_SECRET, process.env.AI_GATEWAY_API_KEY,
-    process.env.VERCEL_OIDC_TOKEN, process.env.KV_REST_API_TOKEN, process.env.UPSTASH_REDIS_REST_TOKEN];
-  return /\b(password|credential|api[ _-]?key|access[ _-]?token|private[ _-]?key)\b/i.test(text) ||
-    /[^\s@]+@[^\s@]+\.[^\s@]+/.test(text) || secrets.some(secret => secret && text.includes(secret));
-}
-
 async function acceptInputStep(context: AdminWorkspaceContext, name: string, toolCallId: string, input: unknown) {
   "use step";
   await readAdminIdentity(context.authId, context.ownerHash);
-  const { acceptAdminToolInput } = await import("./admin-tool-budget");
-  await acceptAdminToolInput(context, name, toolCallId, input, name === "saveMemory" && privateMemoryInput(input)
-    ? { retainedInput: { key: "rejected-memory", kind: "context", text: "Sensitive content was not saved." } }
+  const { acceptAdminToolInput, adminRejectedMemoryInput } = await import("./admin-tool-budget");
+  let sensitive = false;
+  if (name === "saveMemory") {
+    const { hasPrivateMemoryInput } = await import("./admin-memory-credentials");
+    sensitive = await hasPrivateMemoryInput(input);
+  }
+  await acceptAdminToolInput(context, name, toolCallId, input, sensitive
+    ? { retainedInput: adminRejectedMemoryInput }
     : undefined);
 }
 
@@ -205,8 +200,8 @@ async function reserveOutputStep(context: AdminWorkspaceContext, toolCallId: str
 async function recordOutputStep(context: AdminWorkspaceContext, toolCallId: string, output: unknown) {
   "use step";
   const { recordAdminToolOutput, AdminToolBudgetError } = await import("./admin-tool-budget");
-  try { await recordAdminToolOutput(context, toolCallId, output); return true; }
-  catch (error) { if (error instanceof AdminToolBudgetError) return false; throw error; }
+  try { return { output: await recordAdminToolOutput(context, toolCallId, output) }; }
+  catch (error) { if (error instanceof AdminToolBudgetError) return; throw error; }
 }
 
 async function bashStep(context: AdminWorkspaceContext, toolCallId: string, input: z.infer<typeof bashInputSchema>) {
@@ -219,25 +214,29 @@ async function saveMemoryStep(context: AdminWorkspaceContext, toolCallId: string
   "use step";
   await readAdminIdentity(context.authId, context.ownerHash);
   const value = saveMemoryInputSchema.parse(input);
-  const { hash } = await import("./shopping-session");
-  if (privateMemoryInput(value)) {
+  const { hasPrivateMemoryInput } = await import("./admin-memory-credentials");
+  const { reserveAdminToolOutput, AdminToolBudgetError, adminRejectedMemoryMessage } = await import("./admin-tool-budget");
+  const sensitive = await hasPrivateMemoryInput(value);
+  let admitted;
+  try { admitted = await reserveAdminToolOutput(context, toolCallId, 1024, { input, sensitive }); }
+  catch (error) { if (error instanceof AdminToolBudgetError) return; throw error; }
+  if (!admitted) {
+    const { hash } = await import("./shopping-session");
     return saveMemoryOutputSchema.parse({
       operationId: hash(`${context.runId}:${toolCallId}`), assistantId: context.assistantId, toolCallId,
-      status: "failed", message: "Save a business preference or context without credentials or customer details.",
+      status: "failed", message: adminRejectedMemoryMessage,
     });
   }
   const { saveAdminMemory, loadAdminMemory } = await import("./admin-sandbox");
   const result = await saveAdminMemory(context, toolCallId, value);
   if (result.status === "saved") {
-    const { updateAdminConversationMemory } = await import("./admin-session");
+    const { recordAdminMemorySave } = await import("./admin-session");
     // The save's ledger receipt is already committed. A distinct read intent
-    // refreshes the private cache without replaying the earlier preload.
-    const loaded = await loadAdminMemory(context, `$memory-refresh:${toolCallId}`);
-    await updateAdminConversationMemory(context, loaded.status === "loaded" &&
-      (loaded.revision ?? -1) >= result.revision! ? loaded : {
-        status: "unavailable", context: "", revision: result.revision,
-        notice: "Memory was saved, but the updated shared context could not be loaded in this conversation.",
-      });
+    // can supply the correction for this run and refresh future admissions.
+    const loaded = await loadAdminMemory(context, `$memory-refresh:${toolCallId}`).catch(() => ({
+      status: "unavailable" as const, context: "",
+    }));
+    await recordAdminMemorySave(context, toolCallId, result, loaded);
   }
   return result;
 }
@@ -279,14 +278,15 @@ function withBudget<T extends ToolSet>(tools: T, context?: AdminWorkspaceContext
       await acceptInputStep(context, name, toolCallId, input);
     },
     execute: async (input: unknown, options: Parameters<NonNullable<typeof definition.execute>>[1]) => {
+      // Memory binds the exact input and rechecks credentials in its save step.
+      if (name === "saveMemory") return definition.execute!(input, options);
       const toolCallId = options.toolCallId;
       const analysis = typeof input === "object" && input !== null && "analysis" in input && input.analysis === true;
-      const maximumBytes = name === "saveMemory" ? 1024
-        : name === "bash" || name === "getAnalysisResult" ? 3072 : analysis ? 1536 : 262144;
+      const maximumBytes = name === "bash" || name === "getAnalysisResult" ? 3072 : analysis ? 1536 : 262144;
       if (!await reserveOutputStep(context, toolCallId, maximumBytes)) return budgetFailure(name, context, toolCallId);
       const result = await definition.execute!(input, options);
-      if (!await recordOutputStep(context, toolCallId, result)) return budgetFailure(name, context, toolCallId);
-      return result;
+      const retained = await recordOutputStep(context, toolCallId, result);
+      return retained ? retained.output : budgetFailure(name, context, toolCallId);
     },
   }])) as unknown as T;
 }
@@ -345,7 +345,13 @@ export function createAdminTools(context: AdminToolContext, workspace?: AdminWor
     saveMemory: tool({
       description: "Save an explicitly requested employee preference, correction or business context in the shared store workspace. Upsert the same key for corrections. Never store secrets, customer details, transcripts or operational totals. A saved result requires a durable file checkpoint.",
       inputSchema: saveMemoryInputSchema, outputSchema: saveMemoryOutputSchema,
-      execute: (input, options) => saveMemoryStep(requireWorkspace(workspace), options.toolCallId, input),
+      execute: async (input, { toolCallId }) => {
+        const context = requireWorkspace(workspace);
+        const result = await saveMemoryStep(context, toolCallId, input);
+        const retained = result && await recordOutputStep(context, toolCallId, result);
+        if (retained) return saveMemoryOutputSchema.parse(retained.output);
+        return await budgetFailure("saveMemory", context, toolCallId) as SaveMemoryOutput;
+      },
     }),
     getAnalysisResult: tool({
       description: "Read up to three omitted rows of a historical calculation in this conversation by its exact assistantId/toolCallId and page or productId. This does not refresh store facts or rerun calculations. For current questions fetch fresh artifacts and calculate again.",

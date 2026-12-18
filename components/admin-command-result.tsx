@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,6 +34,10 @@ const reasonLabels: Record<string, string> = {
   returns_count_mismatch: "The reported returns count differs from the number of rows fetched",
   inventory_page_failed: "An inventory page could not be fetched",
   inventory_filtered: "The inventory lookup was restricted by filters",
+  inventory_pagination_inconsistent: "Inventory pages could not be reconciled",
+  sales_ranking_unavailable: "The sales ranking is unavailable because sales records conflict",
+  return_timestamp_invalid: "An eligible return has an invalid timestamp",
+  return_timestamp_outside_window: "An eligible return falls outside the reporting window",
 };
 
 export function AnalysisCoverage({ coverage }: { coverage: Coverage }) {
@@ -198,7 +202,7 @@ async function readOperation(url: string, signal: AbortSignal) {
   };
 }
 
-type ReadState = { data?: OperationResponse; error?: "retry" | "access"; polling?: boolean };
+type ReadState = { data?: OperationResponse; error?: "retry" | "access"; polling?: boolean; terminal?: boolean };
 
 function useOperationRead(url: string | undefined, poll: boolean, onAccessLost?: () => void) {
   const [manualCheck, setManualCheck] = useState<{ url: string; attempt: number; once: boolean }>();
@@ -217,7 +221,7 @@ function useOperationRead(url: string | undefined, poll: boolean, onAccessLost?:
         const pending = status === undefined || status === "queued" || status === "running" ||
           (status === "uncertain" && lifecycle === "pending");
         const polling = poll && !manual && lifecycle !== "terminal" && pending;
-        setResult({ url: endpoint, attempt, data, polling });
+        setResult({ url: endpoint, attempt, data, polling, terminal: lifecycle === "terminal" });
         if (polling) {
           timeout = setTimeout(() => void check(endpoint), 3000);
         }
@@ -247,6 +251,7 @@ function useOperationRead(url: string | undefined, poll: boolean, onAccessLost?:
     loading: !!url && (result?.url !== url || result.attempt !== attempt),
     manual,
     polling: result?.url === url && result?.attempt === attempt && result.polling === true,
+    terminal: result?.url === url && result?.attempt === attempt && result.terminal === true,
     retry: () => refresh(),
     check: () => refresh(true),
   };
@@ -258,10 +263,29 @@ function RetryButton({ children, onClick }: { children: ReactNode; onClick: () =
 
 function CalculationDetails({ scope, showReportSummary }: { scope: AdminOperationScope; showReportSummary: boolean }) {
   const [page, setPage] = useState(1);
+  const [hasReport, setHasReport] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const nextButton = useRef<HTMLButtonElement>(null);
+  const forward = useRef(false);
   const { data, error, loading, retry } = useOperationRead(scope.access ? `${operationUrl(scope)}&page=${page}` : undefined, false, scope.onAccessLost);
   const analysis = data?.analysis;
   const report = analysis?.status === "historical" ? analysis.report : undefined;
+  const hasPagination = !!report || analysis?.nextPage !== undefined;
   const nextPage = analysis?.page === page ? analysis.nextPage : undefined;
+  const unavailable = loading || !!error || !scope.access;
+  useEffect(() => {
+    if (hasPagination) setHasReport(true);
+  }, [hasPagination]);
+  useEffect(() => {
+    if (unavailable || analysis?.page !== page || !forward.current) return;
+    forward.current = false;
+    if (nextPage === undefined && document.activeElement === nextButton.current) heading.current?.focus();
+  }, [unavailable, analysis, page, nextPage]);
+  function navigate(target: number | undefined, ahead: boolean) {
+    if (unavailable || target === undefined || target < 1) return;
+    forward.current = ahead;
+    setPage(target);
+  }
   return (
     <div className="min-w-0 space-y-3 border-t pt-3" aria-busy={loading}>
       {loading && <p role="status">Loading calculation details…</p>}
@@ -278,15 +302,13 @@ function CalculationDetails({ scope, showReportSummary }: { scope: AdminOperatio
         {showReportSummary && <ReportSummary report={report} />}
         <ReportRows report={report} />
       </>}
-      {(page > 1 || nextPage !== undefined) && (
-        <nav aria-label="Report pages" className="flex flex-wrap items-center gap-2">
-          {page > 1 && <RetryButton onClick={() => setPage(page - 1)}>Previous rows</RetryButton>}
-          <span role="status">Page {page}</span>
-          {nextPage !== undefined && (
-            <RetryButton onClick={() => setPage(nextPage)}>Next rows</RetryButton>
-          )}
-        </nav>
-      )}
+      {(hasReport || hasPagination) && <nav aria-label="Report pages" className="flex flex-wrap items-center gap-2">
+        <Button type="button" variant="outline" className="min-h-11 aria-disabled:opacity-50" aria-disabled={unavailable || page === 1}
+          onClick={() => navigate(page > 1 ? page - 1 : undefined, false)}>Previous rows</Button>
+        <h4 ref={heading} tabIndex={-1} className={focusClass}>Page {page}</h4>
+        <Button ref={nextButton} type="button" variant="outline" className="min-h-11 aria-disabled:opacity-50" aria-disabled={unavailable || nextPage === undefined}
+          onClick={() => navigate(nextPage, true)}>Next rows</Button>
+      </nav>}
     </div>
   );
 }
@@ -314,12 +336,12 @@ export function AdminCommandResult({ kind, part, active, scope }: {
   const terminal = !!receipt && receipt.status !== "uncertain";
   const pending = part.state === "input-available" && !!(bashInput ?? memoryInput);
   const canReadStatus = !!scope?.access && (pending || receipt?.status === "uncertain");
-  const { data, error, loading, manual, polling, retry, check } = useOperationRead(canReadStatus && scope ? operationUrl(scope) : undefined, true, scope?.onAccessLost);
+  const { data, error, loading, manual, polling, terminal: readTerminal, retry, check } = useOperationRead(canReadStatus && scope ? operationUrl(scope) : undefined, true, scope?.onAccessLost);
   const operation = data?.operation;
   const working = active || !!scope?.reconnecting;
   const preparing = (part.state === "input-streaming" && working) || (pending && (working || loading));
   const status = terminal ? receipt.status
-    : operation?.status ?? receipt?.status ?? (preparing ? "queued" : pending ? "uncertain" : "failed");
+    : operation?.status ?? receipt?.status ?? (readTerminal && pending ? "uncertain" : preparing ? "queued" : pending ? "uncertain" : "failed");
 
   let statusLabel: string;
   switch (status) {

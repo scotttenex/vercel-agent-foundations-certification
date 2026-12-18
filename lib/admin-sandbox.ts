@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { getContext, getVercelOidcToken } from "@vercel/oidc";
-import { APIError, Sandbox, Snapshot, type Command, type Session } from "@vercel/sandbox";
+import { APIError, Command, Sandbox, Snapshot, type SerializedCommand, type Session } from "@vercel/sandbox";
 import { readAdminIdentity } from "./admin-auth";
 import { getAdminAnalysisHelperSource, parseAdminAnalysisReport } from "./admin-analysis";
 import {
@@ -18,7 +18,7 @@ import {
 import {
   digest, operationIdFor, readReceiptBook, readWorkspace, setReceipt, workspaceCas, workspaceNamespace, WorkspaceCorruptionError, WorkspaceError,
   type AdminWorkspaceContext, type AdminWorkspaceOwner, type ArtifactRecord, type Claim, type Receipt, type ReceiptInput,
-  type Workspace, type WorkspaceNamespace, type WorkspaceOutcome,
+  type NameAcknowledgment, type NameRetry, type Workspace, type WorkspaceNamespace, type WorkspaceOutcome,
 } from "./admin-workspace-store";
 import { createSandboxTransport } from "./admin-sandbox-transport";
 
@@ -37,6 +37,8 @@ const unavailable = "The shared Sandbox is unavailable. Saved memory and prior r
 const uncertain = "The Sandbox outcome could not be confirmed. Check this operation before making a new request.";
 const busy = "The shared Sandbox is busy. Try again in a moment.";
 const unexpected = "The Sandbox response could not be verified.";
+const outputLimit = "Sandbox output was cut off at its collection limit.";
+const logsUnavailable = "Sandbox logs could not be collected completely.";
 const byteSize = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
   signal.throwIfAborted();
@@ -75,6 +77,12 @@ async function configuration() {
 
 function operationReference(op: Receipt) {
   return { operationId: op.operationId, assistantId: op.owner.assistantId, toolCallId: op.toolCallId };
+}
+
+function sameOperation(left: Receipt, right: Receipt) {
+  return left.operationId === right.operationId && left.inputDigest === right.inputDigest &&
+    left.kind === right.kind && left.toolCallId === right.toolCallId &&
+    operationIdFor(left.owner, left.toolCallId) === right.operationId;
 }
 
 function blankCommand(op: Receipt, status: AdminOperationStatus["status"], message?: string): AdminOperationStatus {
@@ -131,21 +139,117 @@ function saved(op: Receipt & { kind: "save" }, revision: number): WorkspaceOutco
 
 const terminalSession = (status: Session["status"]) => status === "stopped" || status === "failed" || status === "aborted";
 
-function rateLimitedName(active: Claim) {
+const workflowSerialize = Symbol.for("workflow-serialize");
+
+function matchesCommand(command: Command, sessionId: string, commandId: string) {
+  // SDK 5.2.0 uses the requested session for its wrapper and exposes the provider payload as serialized cmd.
+  const sdkCommand = Command as typeof Command & { [workflowSerialize]?: (command: Command) => SerializedCommand };
+  const data = sdkCommand[workflowSerialize]?.(command)?.cmd;
+  return data?.sessionId === sessionId && data.id === commandId;
+}
+
+function validNameRetry(retry: Omit<NameRetry, "prior">, active: Claim) {
+  return typeof retry.attemptId === "string" && !!retry.attemptId &&
+    typeof retry.batchId === "string" && !!retry.batchId && typeof retry.token === "string" && !!retry.token &&
+    Number.isSafeInteger(retry.generation) && retry.generation > 0 && retry.generation <= active.generation &&
+    (retry.generation === active.generation ? retry.token === active.token : !!active.receiver) &&
+    Number.isInteger(retry.ordinal) && retry.ordinal >= 1 && retry.ordinal <= 3;
+}
+
+function hasRateLimit(retry: Omit<NameRetry, "prior">) {
+  return retry.status === "rate-limited" && Number.isSafeInteger(retry.retryAt) && retry.retryAt! >= 0;
+}
+
+function nameGrant(active: Claim) {
   const intent = active.checkpoint.intent;
   const retry = intent?.retry;
-  if (!intent || !retry) return undefined;
-  return retry.status === "rate-limited" && retry.attemptId === intent.effect &&
-    active.effects[intent.effect] === retry.token && retry.generation <= active.generation &&
-    Number.isInteger(retry.ordinal) && retry.ordinal >= 1 && retry.ordinal <= 3 &&
-    Number.isSafeInteger(retry.retryAt) ? retry : undefined;
+  if (intent && retry && validNameRetry(retry, active) && retry.attemptId === intent.effect &&
+      active.effects[intent.effect] === retry.token) return retry;
+}
+
+function rateLimitedName(active: Claim) {
+  const retry = nameGrant(active);
+  return retry && hasRateLimit(retry) ? retry : undefined;
+}
+
+function initialNameEffect(active: Claim, effect: string) {
+  const { intent, phase } = active.checkpoint;
+  return intent?.kind === "create" ? phase === "bootstrap" && effect === "bootstrap-create" :
+    (phase === "work" || phase === "verify") && effect.startsWith(`${phase}-resume-`);
+}
+
+function priorRateLimit(active: Claim, retry: NameRetry) {
+  const prior = retry.prior;
+  if (!prior || !validNameRetry(prior, active) || !hasRateLimit(prior) ||
+      prior.attemptId === retry.attemptId || prior.generation > retry.generation ||
+      prior.generation === retry.generation && prior.token !== retry.token ||
+      !prior.attemptId.startsWith("name-") && (prior.ordinal !== 1 || !initialNameEffect(active, prior.attemptId)) ||
+      active.effects[prior.attemptId] && active.effects[prior.attemptId] !== prior.token ||
+      active.unsentEffects?.[prior.attemptId] ||
+      (retry.ordinal === 1 ? prior.ordinal !== 3 || prior.batchId === retry.batchId :
+        prior.ordinal !== retry.ordinal - 1 || prior.batchId !== retry.batchId)) return undefined;
+  return prior;
+}
+
+function sameSession(left: NameAcknowledgment["session"], right: NameAcknowledgment["session"]) {
+  return left.id === right.id && left.parent === right.parent;
+}
+
+function sameAcknowledgment(left: NameAcknowledgment | undefined, right: NameAcknowledgment) {
+  return !!left && left.attemptId === right.attemptId && left.token === right.token &&
+    left.generation === right.generation && sameSession(left.session, right.session);
+}
+
+function classifyName(active: Claim) {
+  const { intent, session, nameAcknowledgment: acknowledgment, phase } = active.checkpoint;
+  const unresolved = () => { throw new WorkspaceError("Sandbox name-based dispatch remains unresolved."); };
+  if (!intent) {
+    if (session || acknowledgment) return unresolved();
+    return "unsent";
+  }
+  const grant = nameGrant(active);
+  if (typeof intent.effect !== "string" ||
+      (intent.kind === "create" ? phase !== "bootstrap" : intent.kind !== "resume" || phase === "bootstrap" || !intent.parent)) {
+    return unresolved();
+  }
+  const initial = initialNameEffect(active, intent.effect);
+  const replacement = intent.effect.startsWith("name-");
+  const sent = active.effects[intent.effect];
+  const unsent = active.unsentEffects?.[intent.effect];
+  if (intent.retry !== undefined && !grant || !initial && !replacement ||
+      !grant && sent && sent !== active.token && !active.receiver ||
+      initial && grant && (grant.ordinal !== 1 || grant.prior) ||
+      replacement && grant?.prior && !priorRateLimit(active, grant) ||
+      unsent && unsent !== sent) return unresolved();
+  if (acknowledgment) {
+    if (!grant || grant.status !== undefined || grant.retryAt !== undefined || unsent ||
+        replacement && !priorRateLimit(active, grant) ||
+        acknowledgment.attemptId !== grant.attemptId || acknowledgment.token !== grant.token ||
+        acknowledgment.generation !== grant.generation || !acknowledgment.session?.id ||
+        acknowledgment.session.parent !== (intent.kind === "resume" ? intent.parent : undefined) ||
+        intent.kind === "resume" && (acknowledgment.session.id === intent.previousSessionId ||
+          intent.baseline?.includes(acknowledgment.session.id)) ||
+        session && !sameSession(session, acknowledgment.session)) return unresolved();
+    return "acknowledged";
+  }
+  if (grant?.status !== undefined || grant?.retryAt !== undefined) {
+    if (unsent || !rateLimitedName(active)) return unresolved();
+    // Restoring a compact prior may drop its own prior. Its 429 still belongs to this grant.
+    return "rate-limited";
+  }
+  if (replacement) {
+    if (grant && unsent && priorRateLimit(active, grant)) return "replacement-unsent";
+    return unresolved();
+  }
+  // Pre-retry records can only prove a single request if no replacement grant survives.
+  if (!grant && sent && Object.keys(active.effects).some(effect => effect.startsWith("name-"))) return unresolved();
+  return !sent || unsent ? "unsent" : "single";
 }
 
 function reconcileUnsentName(active: Claim): Claim {
-  const intent = active.checkpoint.intent;
-  const prior = intent?.retry?.prior;
-  if (!intent || !prior || !active.effects[intent.effect] ||
-      active.unsentEffects?.[intent.effect] !== active.effects[intent.effect]) return active;
+  if (classifyName(active) !== "replacement-unsent") return active;
+  const intent = active.checkpoint.intent!;
+  const prior = intent.retry!.prior!;
   // Proof that the latest attempt was unsent says nothing about an older 429.
   // Restore that bounded observation before inspecting provider lineage.
   const restored = {
@@ -155,7 +259,6 @@ function reconcileUnsentName(active: Claim): Claim {
   };
   delete restored.effects[intent.effect];
   delete restored.unsentEffects[intent.effect];
-  if (!rateLimitedName(restored)) throw new WorkspaceError("Prior Sandbox rate-limit evidence could not be confirmed.");
   return restored;
 }
 
@@ -288,6 +391,32 @@ class Attempt {
     return session;
   }
 
+  private async acknowledgeName(attemptId: string, session: Session) {
+    const { active } = await this.claim();
+    const proof: NameAcknowledgment = {
+      attemptId, token: this.token, generation: active.generation,
+      session: { id: session.sessionId, parent: session.sourceSnapshotId },
+    };
+    const verify = (current: Claim) => classifyName(current) === "acknowledged" &&
+      sameAcknowledgment(current.checkpoint.nameAcknowledgment, proof);
+    try {
+      await this.update((_workspace, current) => {
+        const grant = nameGrant(current);
+        if (grant?.attemptId !== attemptId || grant.token !== this.token || grant.generation !== proof.generation ||
+            current.checkpoint.session || current.checkpoint.nameAcknowledgment) throw new WorkspaceError(uncertain);
+        current.checkpoint.nameAcknowledgment = proof;
+        if (!verify(current)) throw new WorkspaceError(uncertain);
+      });
+    } catch (error) {
+      if (!verify((await this.claim()).active)) throw error;
+    }
+    await this.update((_workspace, current) => {
+      if (!verify(current)) throw new WorkspaceError(uncertain);
+      current.checkpoint.session = proof.session;
+    });
+    return session;
+  }
+
   private async create(workspace: Workspace) {
     const effect = "bootstrap-create";
     await this.update((_workspace, active) => { active.checkpoint.intent = { kind: "create", effect }; });
@@ -299,7 +428,8 @@ class Attempt {
       const { active } = await this.claim();
       const intent = active.checkpoint.intent;
       if (!intent) throw new WorkspaceError("Sandbox name intent is missing.");
-      const limited = rateLimitedName(active);
+      const state = classifyName(active);
+      const limited = state === "rate-limited" ? rateLimitedName(active)! : undefined;
       if (limited) {
         // A late successor takes precedence over the POC retry assumption.
         const recovered = await this.bindRecovered(workspace, active);
@@ -314,7 +444,7 @@ class Attempt {
           // cooldown and late provider candidates before granting a dispatch.
           continue;
         }
-      } else if (active.effects[intent.effect]) {
+      } else if (state !== "unsent" || active.effects[intent.effect]) {
         throw new WorkspaceError("Sandbox name dispatch remains uncertain.");
       }
       const attemptId = limited ? `name-${randomUUID()}` : intent.effect;
@@ -371,9 +501,10 @@ class Attempt {
         if (intent.kind === "resume" && session.sessionId === intent.previousSessionId) {
           throw new WorkspaceError("Sandbox resume did not establish a new session.");
         }
-        return this.bind(session);
+        return await this.acknowledgeName(attemptId, session);
       } catch (error) {
-        const observed = rateLimitedName((await this.claim()).active);
+        const { active: current } = await this.claim();
+        const observed = classifyName(current) === "rate-limited" ? rateLimitedName(current) : undefined;
         if (!observed || observed.attemptId !== attemptId) throw error;
         if (observed.ordinal === 3) throw new WorkspaceError("Sandbox rate limited after three attempts. The outcome is uncertain; recovery retains this operation.");
       }
@@ -490,12 +621,13 @@ class Attempt {
     });
   }
 
-  async admit(): Promise<{ type: "own" } | { type: "wait" } | { type: "recover" } | { type: "done"; outcome: WorkspaceOutcome }> {
+  async admit(): Promise<{ type: "own" } | { type: "wait" } | { type: "recover" } |
+    { type: "blocked"; message: string; missing: boolean } | { type: "done"; outcome: WorkspaceOutcome }> {
     for (let retry = 0; retry < 6; retry++) {
       const { raw, workspace: existing } = await readWorkspace(this.ns, this.signal);
       const { raw: before, book } = await readReceiptBook(this.ns, this.request.owner, this.request.owner.assistantId, this.signal);
       const prior = book.receipts.find(op => op.toolCallId === this.request.toolCallId);
-      if (prior && (prior.operationId !== this.request.operationId || prior.inputDigest !== this.request.inputDigest)) {
+      if (prior && !sameOperation(prior, this.request)) {
         return { type: "done", outcome: failure(this.request, "failed", "This tool call already has different input or ownership.") };
       }
       if (prior?.state === "terminal" && prior.outcome) return { type: "done", outcome: prior.outcome };
@@ -512,14 +644,21 @@ class Attempt {
       };
       const active = workspace.active;
       if (active) {
-        if (active.blocked) return { type: "done", outcome: failure(this.request, "uncertain", active.blocked) };
+        const matching = active.op.operationId === this.request.operationId;
+        if (matching && !sameOperation(active.op, this.request)) {
+          return { type: "done", outcome: failure(this.request, "failed", "This tool call already has different input or ownership.") };
+        }
+        if (active.blocked) return { type: "blocked", message: active.blocked, missing: !prior && !matching };
         if (!prior) {
-          setReceipt(book, this.request);
+          setReceipt(book, matching ? { ...active.op, admission: "claimed" } : { ...this.request, admission: "waiting" });
           if (!await workspaceCas(this.ns, raw, workspace, this.signal, { before, book, owner: this.request.owner })) continue;
         }
         return { type: active.yielded || active.usableUntil <= Date.now() ? "recover" : "wait" };
       }
-      const op = prior ?? this.request;
+      if (prior && (prior.admission === "claimed" || prior.state !== "queued")) {
+        return { type: "done", outcome: failure(this.request, "uncertain", uncertain) };
+      }
+      const op: Receipt = { ...(prior ?? this.request), admission: "claimed" };
       workspace.active = {
         op, token: this.token, generation: ++workspace.generation, usableUntil: Date.now() + claimTimeout,
         effects: {}, checkpoint: { phase: workspace.initialized ? "work" : "bootstrap" },
@@ -551,12 +690,25 @@ class Attempt {
   }
 
   private async bindRecovered(workspace: Workspace, active: Claim) {
+    const state = classifyName(active);
     const { checkpoint } = active;
-    if (checkpoint.session) return checkpoint.session;
     const intent = checkpoint.intent;
     if (!intent) return undefined;
-    if (!active.effects[intent.effect] || active.unsentEffects?.[intent.effect] === active.effects[intent.effect]) {
-      if (checkpoint.phase !== "verify" || intent.kind !== "resume") return undefined;
+    const matchStored = (session: NameAcknowledgment["session"]) => {
+      if (checkpoint.session && !sameSession(checkpoint.session, session)) throw new WorkspaceError(uncertain);
+      return session;
+    };
+    if (state === "acknowledged") {
+      const { id, parent } = checkpoint.nameAcknowledgment!.session;
+      this.exactSession(await this.inspectBox(workspace), parent, id);
+      return checkpoint.nameAcknowledgment!.session;
+    }
+    if (state === "replacement-unsent") throw new WorkspaceError(uncertain);
+    if (state === "unsent") {
+      if (checkpoint.phase !== "verify" || intent.kind !== "resume") {
+        if (checkpoint.session) throw new WorkspaceError(uncertain);
+        return undefined;
+      }
       // The write checkpoint already became the provider's current pointer.
       // Losing authority before verification dispatch must not discard it.
       const box = await this.inspectBox(workspace);
@@ -566,12 +718,13 @@ class Attempt {
           await this.successor(box, source.sessionId, source.sourceSnapshotId) !== intent.parent) {
         throw new WorkspaceError("The undispatched verification checkpoint could not be confirmed.");
       }
-      return { id: source.sessionId, parent: source.sourceSnapshotId };
+      return matchStored({ id: source.sessionId, parent: source.sourceSnapshotId });
     }
     let box: Sandbox;
     try { box = await this.inspectBox(workspace); }
     catch (error) {
-      if (intent.kind === "create" && rateLimitedName(active) && error instanceof APIError && error.response.status === 404) return undefined;
+      if (!checkpoint.session && intent.kind === "create" && state === "rate-limited" &&
+          error instanceof APIError && error.response.status === 404) return undefined;
       throw error;
     }
     const parent = intent.kind === "resume" ? intent.parent : undefined;
@@ -585,7 +738,7 @@ class Attempt {
       }
     }
     const candidates = await this.sessions(box, previousSessionId);
-    if (!candidates.length && rateLimitedName(active) && intent.kind === "resume" &&
+    if (!checkpoint.session && !candidates.length && state === "rate-limited" && intent.kind === "resume" &&
         box.currentSession().sessionId === previousSessionId && box.currentSnapshotId === intent.parent &&
         await this.successor(box, previousSessionId!, box.currentSession().sourceSnapshotId) === intent.parent) return undefined;
     const candidate = candidates[0];
@@ -595,7 +748,7 @@ class Attempt {
       throw new WorkspaceError("Sandbox name-based dispatch remains unresolved.");
     }
     this.exactSession(box, parent, candidate.id);
-    return { id: candidate.id, parent };
+    return matchStored({ id: candidate.id, parent });
   }
 
   async recover() {
@@ -604,6 +757,10 @@ class Attempt {
     const retained = workspace?.active;
     if (!workspace || !retained || retained.blocked || !retained.yielded && retained.usableUntil > Date.now()) return false;
     const previous = reconcileUnsentName(retained);
+    if (previous !== retained) {
+      workspace.active = previous;
+      return workspaceCas(this.ns, raw, workspace, this.signal);
+    }
     // Read-only inspection is safe before rotating the token. A consumed name
     // intent must bind to an exact session first, even when its claim expired.
     let sessionRef = await this.bindRecovered(workspace, previous);
@@ -624,15 +781,19 @@ class Attempt {
 
     const box = await this.inspectBox(workspace);
     const session = this.exactSession(box, sessionRef.parent, sessionRef.id);
-    if (previous.commandId && session.status === "running" && !previous.checkpoint.witness) {
-      try {
-        const command = await session.getCommand(previous.commandId, { signal: this.signal });
-        if (command.exitCode === null && !previous.effects["command-kill"]) {
-          await this.effect("command-kill", () => command.kill("SIGKILL", {
-            abortSignal: AbortSignal.any([this.signal, AbortSignal.timeout(5000)]),
-          }), true);
-        }
-      } catch { /* Stopping the exact pinned session settles the execution boundary. */ }
+    const missingCommandExit = previous.commandOutputFailure &&
+      previous.outcome?.kind === "bash" && previous.outcome.detail.exitCode === null;
+    if (previous.commandId && previous.checkpoint.phase === "work" && !previous.checkpoint.witness &&
+        (session.status === "running" || missingCommandExit)) {
+      const exitCode = await this.commandExit(session, previous.commandId, session.status === "running");
+      if (exitCode === null) throw new WorkspaceError(uncertain);
+      if (previous.commandOutputFailure && previous.outcome?.kind === "bash" && previous.outcome.detail.exitCode === null) {
+        const detail: AdminOperationStatus = { ...previous.outcome.detail, status: "failed", exitCode,
+          message: previous.commandOutputFailure === "limit" ? outputLimit : logsUnavailable };
+        const recovered = { kind: "bash", detail, output: compactCommand(detail) } as const;
+        await this.update((_workspace, active) => { active.outcome = recovered; });
+        previous.outcome = recovered;
+      }
     }
     const snapshotId = terminalSession(session.status)
       ? await this.successor(box, session.sessionId, session.sourceSnapshotId) : await this.pinnedStop(session);
@@ -739,8 +900,10 @@ class Attempt {
     const output = { stdout: "", stderr: "", truncated: false };
     const controller = new AbortController();
     const signal = AbortSignal.any([this.signal, AbortSignal.timeout(commandTimeout + 5000), controller.signal]);
-    const stream = command.logs({ signal });
+    let stream: ReturnType<Command["logs"]> | undefined;
+    let logFailed = false;
     try {
+      stream = command.logs({ signal });
       for await (const { stream: name, data } of stream) {
         const remaining = 16 * 1024 - Buffer.byteLength(output[name]);
         const bytes = Buffer.from(data);
@@ -751,12 +914,30 @@ class Attempt {
         }
       }
     } catch {
-      output.truncated = true;
+      logFailed = true;
     } finally {
       controller.abort();
-      stream.close();
+      stream?.close();
     }
-    return output;
+    output.truncated ||= this.transport.limited;
+    const collectionFailure: Claim["commandOutputFailure"] = output.truncated ? "limit" : logFailed ? "logs" : undefined;
+    return { output, collectionFailure };
+  }
+
+  private async commandExit(session: Session, commandId: string, cancelLive: boolean) {
+    const signal = AbortSignal.any([this.signal, AbortSignal.timeout(5000)]);
+    try {
+      const pinned = await session.getCommand(commandId, { signal });
+      if (!matchesCommand(pinned, session.sessionId, commandId)) return null;
+      if (pinned.exitCode !== null) return pinned.exitCode;
+      if (cancelLive) {
+        await this.effect("command-kill", () => pinned.kill("SIGKILL", {
+          abortSignal: AbortSignal.any([this.signal, AbortSignal.timeout(5000)]),
+        }), true).catch(() => {});
+      }
+      const ended = await pinned.wait({ signal: AbortSignal.any([this.signal, AbortSignal.timeout(5000)]) });
+      return matchesCommand(ended, session.sessionId, commandId) ? ended.exitCode : null;
+    } catch { return null; }
   }
 
   private async execute(session: Session, op: Receipt & { kind: "bash" }): Promise<WorkspaceOutcome> {
@@ -817,44 +998,39 @@ class Attempt {
       cwd: "/", sudo: true, detached: true, timeoutMs: commandTimeout, signal: this.signal,
     }));
     await this.recordRunning(command.cmdId);
-    const output = await this.collect(command);
-    let exitCode: number | null;
-    if (output.truncated || this.transport.limited) {
-      await this.effect("command-kill", () => command.kill("SIGKILL", {
-        abortSignal: AbortSignal.any([this.signal, AbortSignal.timeout(5000)]),
-      }), true).catch(() => {});
-    }
-    try {
-      const pinned = await session.getCommand(command.cmdId, { signal: this.signal });
-      exitCode = (await pinned.wait({ signal: AbortSignal.any([this.signal, AbortSignal.timeout(5000)]) })).exitCode;
-    } catch { exitCode = null; }
+    const { output, collectionFailure } = await this.collect(command);
+    const exitCode = await this.commandExit(session, command.cmdId, !!collectionFailure);
+    const collectionMessage = collectionFailure === "limit" ? outputLimit : collectionFailure === "logs" ? logsUnavailable : undefined;
 
     // The command namespace's init must be terminal before its jail is removed.
     if (exitCode === null) {
-      const detail: AdminOperationStatus = { ...blankCommand(op, "uncertain", output.truncated
-        ? "Output was cut off and the Sandbox exit could not be confirmed." : uncertain), ...output };
+      const detail: AdminOperationStatus = { ...blankCommand(op, "uncertain", collectionMessage
+        ? `${collectionMessage} The Sandbox exit could not be confirmed.` : uncertain), ...output };
       await this.update((_workspace, active) => {
+        active.commandOutputFailure = collectionFailure;
         active.outcome = { kind: "bash", detail, output: compactCommand(detail) };
       });
       throw new WorkspaceError(uncertain);
     }
-    await this.trusted(session, "command-cleanup", 'rm -rf -- "$1"; [ ! -e "$1" ]', [run], true);
     const durationMs = Date.now() - started;
     let detail: AdminOperationStatus = { ...blankCommand(op, exitCode === 0 ? "completed" : "failed"),
       command: op.input.mode === "report" ? "/usr/local/bin/node /inputs/helper.mjs /inputs/manifest.json" : "/usr/bin/bash --noprofile --norc -c [script shown above]",
       ...output, exitCode, durationMs,
     };
-    if (!output.truncated && exitCode !== 0 && durationMs >= commandInnerDeadline * 1000) {
+    if (!collectionFailure && exitCode !== 0 && durationMs >= commandInnerDeadline * 1000) {
       detail.message = "The Sandbox command reached its execution deadline.";
     }
-    if (output.truncated) detail = { ...detail, status: "failed", message: "Sandbox output was cut off at its collection limit." };
+    if (collectionMessage) detail = { ...detail, status: "failed", message: collectionMessage };
     else if (manifest && exitCode === 0) {
       try { detail.report = parseAdminAnalysisReport(output.stdout, manifest); detail.stdout = ""; }
       catch { detail = { ...detail, status: "failed", message: "The report output could not be verified." }; }
     }
     const compact = compactCommand(detail);
     if (detail.report && !compact.verified) detail = { ...detail, status: compact.status, report: undefined, message: compact.message };
-    return { kind: "bash", detail, output: compact };
+    const outcome = { kind: "bash", detail, output: compact } as const;
+    if (collectionFailure) await this.update((_workspace, active) => { active.outcome = outcome; });
+    await this.trusted(session, "command-cleanup", 'rm -rf -- "$1"; [ ! -e "$1" ]', [run], true);
+    return outcome;
   }
 
   async run(content?: Buffer) {
@@ -900,19 +1076,35 @@ class Attempt {
     return this.commit(await this.pinnedStop(session), expected, outcome);
   }
 
-  async finishWaiting() {
-    for (let retry = 0; retry < 3; retry++) {
-      const { raw, workspace } = await readWorkspace(this.ns, this.signal);
-      const op = this.request;
-      const { raw: before, book } = await readReceiptBook(this.ns, op.owner, op.owner.assistantId, this.signal);
-      const queued = book.receipts.find(receipt => receipt.operationId === op.operationId);
-      if (queued?.state === "terminal" && queued.outcome) return queued.outcome;
-      if (!workspace || workspace.active?.op.operationId === op.operationId || queued?.state !== "queued") break;
-      const outcome = failure(op, "failed", busy);
-      setReceipt(book, { ...queued, state: "terminal", outcome });
-      if (await workspaceCas(this.ns, raw, workspace, this.signal, { before, book, owner: op.owner })) return outcome;
+  async finishWaiting(message: string, missingAtBlockedAdmission = false) {
+    const op = this.request;
+    const signal = AbortSignal.timeout(8000);
+    for (let retry = 0; retry < 6; retry++) {
+      const { raw, workspace } = await readWorkspace(this.ns, signal);
+      const { raw: before, book } = await readReceiptBook(this.ns, op.owner, op.owner.assistantId, signal);
+      const prior = book.receipts.find(receipt => receipt.toolCallId === op.toolCallId);
+      if (prior && !sameOperation(prior, op)) break;
+      if (prior?.state === "terminal" && prior.outcome) return prior.outcome;
+      const active = workspace?.active;
+      if (active?.op.operationId === op.operationId) {
+        if (sameOperation(active.op, op) && active.outcome?.kind === "bash" && active.outcome.output.status === "uncertain") {
+          return active.outcome;
+        }
+        break;
+      }
+      const waiting = prior?.state === "queued" && prior.admission === "waiting";
+      const blockedBeforeAdmission = !prior && missingAtBlockedAdmission && active?.blocked;
+      if (!workspace || !waiting && !blockedBeforeAdmission) break;
+      const outcome = failure(op, "failed", message);
+      setReceipt(book, { ...(prior ?? op), admission: "waiting", state: "terminal", outcome });
+      try {
+        if (await workspaceCas(this.ns, raw, workspace, signal, { before, book, owner: op.owner })) return outcome;
+      } catch {
+        // A lost CAS reply can race a redelivery or already contain the failure.
+        // Only a fresh pair of reads can distinguish those outcomes.
+      }
     }
-    return failure(this.request, "uncertain", busy);
+    return failure(op, "uncertain", message);
   }
 
   async yield(blocked?: string) {
@@ -920,13 +1112,18 @@ class Attempt {
     try {
       const { workspace, active } = await this.claim(signal);
       if (blocked) await this.update((_workspace, current) => { current.blocked = blocked; }, signal);
-      if (active.checkpoint.session && !active.checkpoint.stopEffect && !this.signal.aborted) {
+      const commandExitUnknown = active.commandId && active.checkpoint.phase === "work" &&
+        (active.outcome?.kind !== "bash" || active.outcome.detail.exitCode === null);
+      if (active.checkpoint.session && !active.checkpoint.stopEffect && !this.signal.aborted && !commandExitUnknown) {
         // If still pinned and unambiguous, use this attempt's one recorded stop
         // even after logout. Recovery may later verify its captured contents.
         try {
-          const box = await this.inspectBox(workspace);
-          const session = this.exactSession(box, active.checkpoint.session.parent, active.checkpoint.session.id);
-          await this.pinnedStop(session);
+          const recovered = await this.bindRecovered(workspace, active);
+          if (recovered) {
+            const box = await this.inspectBox(workspace);
+            const session = this.exactSession(box, recovered.parent, recovered.id);
+            await this.pinnedStop(session);
+          }
         } catch { /* Provider timeout or the next authorized recovery settles it. */ }
       }
       await this.update((_workspace, current) => { current.yielded = true; }, signal);
@@ -975,9 +1172,14 @@ async function perform(op: Receipt, content?: Buffer) {
         await attempt.authorize();
         return result;
       }
+      if (admission.type === "blocked") {
+        const result = await attempt.finishWaiting(admission.message, admission.missing);
+        await attempt.authorize();
+        return result;
+      }
       if (admission.type === "recover" && await attempt.recover()) continue;
       if (Date.now() >= waitUntil) {
-        const result = await attempt.finishWaiting();
+        const result = await attempt.finishWaiting(busy);
         await attempt.authorize();
         return result;
       }
@@ -987,19 +1189,13 @@ async function perform(op: Receipt, content?: Buffer) {
     await attempt?.yield(error instanceof WorkspaceCorruptionError ? error.message : undefined);
     await readAdminIdentity(op.owner.authId, op.owner.ownerHash, AbortSignal.timeout(10_000));
     let recovered: WorkspaceOutcome | undefined;
+    const message = error instanceof WorkspaceError ? error.message : uncertain;
     if (attempt) {
-      try {
-        const { book } = await readReceiptBook(attempt.ns, op.owner, op.owner.assistantId, AbortSignal.timeout(8000));
-        const receipt = book.receipts.find(item => item.operationId === op.operationId && item.inputDigest === op.inputDigest);
-        if (receipt?.state === "terminal" && receipt.outcome) recovered = receipt.outcome;
-        const { workspace } = await readWorkspace(attempt.ns, AbortSignal.timeout(8000));
-        const active = workspace?.active;
-        if (active?.op.operationId === op.operationId && active.op.inputDigest === op.inputDigest &&
-            active.outcome?.kind === "bash" && active.outcome.output.status === "uncertain") recovered ??= active.outcome;
-      } catch { /* The protected file and active claim remain the recovery authority. */ }
+      try { recovered = await attempt.finishWaiting(message); }
+      catch { /* The protected file and active claim remain the recovery authority. */ }
     }
     await readAdminIdentity(op.owner.authId, op.owner.ownerHash, AbortSignal.timeout(10_000));
-    return recovered ?? failure(op, "uncertain", error instanceof WorkspaceError ? error.message : uncertain);
+    return recovered ?? failure(op, "uncertain", message);
   }
 }
 
@@ -1076,24 +1272,37 @@ export async function getAdminArtifactHandles(context: AdminWorkspaceContext, ar
   return selectStagedArtifacts(receipts, context.runId, artifactIds);
 }
 
-export async function getAdminOperationRead(owner: LookupContext, assistantId: string, toolCallId: string): Promise<{ operation: AdminOperationStatus; terminal: boolean } | undefined> {
+export async function getAdminOperationRead(
+  owner: LookupContext, assistantId: string, toolCallId: string, canonicalTerminal = false,
+): Promise<{ operation: AdminOperationStatus; terminal: boolean; activeClaim: boolean } | undefined> {
   const { ns, receipts, signal } = await ownedReceipts(owner, assistantId);
   const op = receipts.find(receipt => receipt.toolCallId === toolCallId);
   if (!op || op.kind !== "bash" && op.kind !== "save") return undefined;
-  const result = (operation: AdminOperationStatus) => ({ operation, terminal: op.state === "terminal" });
-  if (op.outcome?.kind === "bash") return result(op.outcome.detail);
-  if (op.outcome?.kind === "save") {
-    const { status, message } = op.outcome.output;
-    return result(blankCommand(op, status === "saved" ? "completed" : status, message));
+  const result = (operation: AdminOperationStatus, terminal = op.state === "terminal", activeClaim = false) =>
+    ({ operation, terminal, activeClaim });
+  if (op.state === "terminal") {
+    if (op.outcome?.kind === "bash") return result(op.outcome.detail);
+    if (op.outcome?.kind === "save") {
+      const { status, message } = op.outcome.output;
+      return result(blankCommand(op, status === "saved" ? "completed" : status, message));
+    }
+    return result(blankCommand(op, "uncertain", uncertain));
   }
   const { workspace } = await readWorkspace(ns, signal);
   const active = workspace?.active;
-  if (active?.blocked) return result(blankCommand(op, "uncertain", active.blocked));
-  if (active?.op.operationId === op.operationId && (active.receiver || active.yielded || active.usableUntil <= Date.now())) {
-    if (active.outcome?.kind === "bash" && active.outcome.output.status === "uncertain") return result(active.outcome.detail);
-    return result(blankCommand(op, "uncertain", uncertain));
+  if (active && sameOperation(active.op, op)) {
+    if (active.blocked || active.receiver || active.yielded || active.usableUntil <= Date.now()) {
+      if (active.outcome?.kind === "bash" && active.outcome.output.status === "uncertain") {
+        return result(active.outcome.detail, false, true);
+      }
+      return result(blankCommand(op, "uncertain", active.blocked ?? uncertain), false, true);
+    }
+    return result(blankCommand(op, "running"), false, true);
   }
-  return result(blankCommand(op, op.state === "terminal" ? "uncertain" : op.state));
+  if (canonicalTerminal && op.state === "queued") {
+    return result(blankCommand(op, "uncertain", uncertain), true);
+  }
+  return result(blankCommand(op, op.state));
 }
 
 export async function getAdminOperation(owner: LookupContext, assistantId: string, toolCallId: string): Promise<AdminOperationStatus | undefined> {

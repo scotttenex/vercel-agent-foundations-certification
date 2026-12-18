@@ -16,6 +16,7 @@ registerHooks({
       const source = `
         export const useState = (...args) => globalThis.operationHooks.useState(...args);
         export const useEffect = (...args) => globalThis.operationHooks.useEffect(...args);
+        export const useRef = (...args) => globalThis.operationHooks.useRef(...args);
       `;
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
     }
@@ -140,6 +141,37 @@ test("a pending uncertain receipt keeps polling past 65 seconds without a manual
   await mounted.advance(1000);
   assert.equal(mounted.fetch.mock.callCount(), 23);
   assert.ok(!button(mounted.render(props), "Check status"));
+});
+
+test("terminal absence stops polling and a manual late check can recover a receipt", async t => {
+  let result;
+  const mounted = mountPollingResult(t, async () => operationResponse(result ?? null, "terminal"));
+  mounted.render();
+  await mounted.advance(75000);
+  assert.equal(mounted.fetch.mock.callCount(), 1);
+  const tree = mounted.render();
+  assert.match(renderToStaticMarkup(tree), /Calculation outcome uncertain/);
+  assert.ok(button(tree, "Check status"), "terminal absence must remain manually repairable");
+  result = operation;
+  button(tree, "Check status").props.onClick();
+  mounted.render();
+  await mounted.advance(75000);
+  assert.equal(mounted.fetch.mock.callCount(), 2);
+  assert.ok(findElement(mounted.render(), node => node.props?.role === "status" && node.props.children === "Calculation completed"));
+});
+
+test("active absence continues polling until the canonical lifecycle ends", async t => {
+  let lifecycle = "pending";
+  const mounted = mountPollingResult(t, async () => operationResponse(null, lifecycle));
+  mounted.render();
+  await mounted.advance(0);
+  for (let tick = 0; tick < 25; tick++) await mounted.advance(3000);
+  assert.equal(mounted.fetch.mock.callCount(), 26);
+  lifecycle = "terminal";
+  await mounted.advance(3000);
+  await mounted.advance(75000);
+  assert.equal(mounted.fetch.mock.callCount(), 27);
+  assert.ok(button(mounted.render(), "Check status"));
 });
 
 test("a pending uncertain receipt polls until terminal uncertainty, then checks are one-shot", async t => {
@@ -371,4 +403,20 @@ test("an unavailable historical page explains the size limit", () => {
     output: { status: "unavailable", message: "A report row exceeds the size limit.", page: 1, nextPage: 2 },
   }));
   assert.match(html, /report row exceeds the size limit/i);
+});
+
+test("new historical reports explain a suppressed ranking while old report versions remain readable", () => {
+  const { selection: _selection, measure: _measure, outcome: _outcome, ...base } = report;
+  const unavailable = {
+    ...base, request: { kind: "low-stock-top-sellers", topN: 1 }, helperVersion: "low-stock-top-sellers@2",
+    coverage: { state: "partial", reasons: ["conflicting_sales", "sales_ranking_unavailable"] },
+    sources: [report.sources[0], { ...report.sources[1], sourceKind: "inventory", responseWindow: null }],
+    rows: [], counts: {}, totalRowCount: 0, shownRowCount: 0, availableRowCount: 0,
+  };
+  const html = renderToStaticMarkup(createElement(AdminHistoricalAnalysisResult, {
+    output: { operationId: "op-1", assistantId, toolCallId, status: "historical", report: unavailable, page: 1 },
+  }));
+  assert.match(html, /ranking is unavailable because sales records conflict/);
+  assert.match(html, /0 shown · 0 report rows/);
+  assert.doesNotMatch(html, /Sales rank 1/);
 });

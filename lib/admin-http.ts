@@ -35,7 +35,12 @@ export function createAdminReplayStream(...[run, assistantId, startIndex = 0, st
   return createShoppingUIStream(run, strict).pipeThrough(new TransformStream<UIMessageChunk, UIMessageChunk>({
     transform(chunk, controller) {
       let safe: UIMessageChunk = chunk.type === "start" ? { ...chunk, messageId: assistantId } : chunk;
+      if (chunk.type === "start-step" || chunk.type === "finish-step" || chunk.type === "reset-step") toolNames.clear();
       if (chunk.type === "tool-input-start") toolNames.set(chunk.toolCallId, chunk.toolName);
+      if (chunk.type === "tool-input-available" || chunk.type === "tool-input-error" ||
+          chunk.type === "tool-output-available" || chunk.type === "tool-output-error" || chunk.type === "tool-output-denied") {
+        toolNames.delete(chunk.toolCallId);
+      }
       if (chunk.type === "tool-input-delta" &&
           (!toolNames.has(chunk.toolCallId) || toolNames.get(chunk.toolCallId) === "saveMemory")) {
         safe = { ...chunk, inputTextDelta: "" };

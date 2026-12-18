@@ -64,6 +64,49 @@ test("raw log budget is shared between multiple reads within a command attempt",
   await assert.rejects((await transport.fetch(url)).text(), SandboxOutputLimit);
 });
 
+test("log HTTP and stream failures within the byte budget do not flag raw overflow", async () => {
+  const url = "https://api.vercel.com/v2/sandboxes/sessions/s1/cmd/c1/logs";
+  const outage = createSandboxTransport(async () => new Response("Unavailable", { status: 503 }));
+  assert.equal((await outage.fetch(url)).status, 503);
+  assert.equal(outage.limited, false);
+  const interrupted = createSandboxTransport(async () => new Response(new ReadableStream({
+    pull(controller) { controller.error(new Error("Interrupted log body")); },
+  })));
+  await assert.rejects((await interrupted.fetch(url)).text(), /Interrupted log body/);
+  assert.equal(interrupted.limited, false);
+});
+
+test("a large log 503 body is bounded without using the raw log budget", async () => {
+  const url = "https://api.vercel.com/v2/sandboxes/sessions/s1/cmd/c1/logs";
+  let cancelled = false;
+  const responses = [
+    new Response("a".repeat(65 * 1024), { status: 503 }),
+    new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new Uint8Array(300 * 1024).fill(97)); },
+      cancel() { cancelled = true; },
+    }), { status: 503 }),
+    new Response("a".repeat(64 * 1024), { headers: { "content-type": "application/x-ndjson" } }),
+  ];
+  const transport = createSandboxTransport(async () => responses.shift());
+  const readable = await transport.fetch(url);
+  assert.equal(readable.status, 503);
+  assert.equal((await readable.arrayBuffer()).byteLength, 65 * 1024);
+  const failure = await transport.fetch(url);
+  assert.equal(failure.status, 503);
+  await assert.rejects(failure.text(), /Sandbox response exceeded its limit/);
+  assert.equal(cancelled, true);
+  assert.equal(transport.limited, false);
+  assert.equal((await (await transport.fetch(url)).arrayBuffer()).byteLength, 64 * 1024);
+  assert.equal(transport.limited, false);
+});
+
+test("ordinary command responses are bounded without counting as log output", async () => {
+  const url = "https://api.vercel.com/v2/sandboxes/sessions/s1/cmd/c1?wait=true";
+  const transport = createSandboxTransport(async () => new Response("x".repeat(300 * 1024)));
+  await assert.rejects((await transport.fetch(url)).text(), /Sandbox response exceeded its limit/);
+  assert.equal(transport.limited, false);
+});
+
 
 test("unsent evidence is emitted once only when no request started", async () => {
   const url = "https://api.vercel.com/v2/sandboxes/example?resume=true";
@@ -120,15 +163,16 @@ test("a complete named 429 records one observation across cached SDK retries", a
 });
 
 test("other effects, incomplete bodies and other statuses cannot record a name retry", async () => {
-  for (const [url, status, broken] of [
-    ["https://api.vercel.com/v2/sandboxes/sessions/pinned/cmd", 429],
-    ["https://api.vercel.com/v2/sandboxes/example?resume=true", 503],
-    ["https://elsewhere.invalid/v3/sandboxes", 429],
-    ["https://api.vercel.com/v3/sandboxes", 429, true],
+  for (const [url, method, status, broken] of [
+    ["https://api.vercel.com/v2/sandboxes/sessions/pinned/cmd", "POST", 429],
+    ["https://api.vercel.com/v2/sandboxes/example?resume=true", "GET", 503],
+    ["https://elsewhere.invalid/v3/sandboxes", "POST", 429],
+    ["https://api.vercel.com/v3/sandboxes", "POST", 429, true],
+    ["https://api.vercel.com/v2/sandboxes/example?resume=true", "GET", 429, true],
   ]) {
     let observed = 0;
     const transport = createSandboxTransport(async () => new Response(broken ? new ReadableStream({ start(controller) { controller.error(Error("lost body")); } }) : "{}", { status }));
-    const run = () => transport.effect(() => transport.fetch(url, { method: "POST" }), undefined, undefined, async () => { observed++; });
+    const run = () => transport.effect(() => transport.fetch(url, { method }), undefined, undefined, async () => { observed++; });
     if (broken) await assert.rejects(run()); else await run();
     assert.equal(observed, 0);
   }

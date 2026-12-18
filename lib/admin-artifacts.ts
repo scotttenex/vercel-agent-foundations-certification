@@ -6,7 +6,7 @@ import {
   type InventoryStockInput, type InventoryStockOutput,
 } from "./admin-contract";
 import type { AdminAnalysisInput } from "./admin-analysis";
-import { ADMIN_ANALYSIS_LIMITS } from "./admin-analysis-contract";
+import { ADMIN_ANALYSIS_LIMITS, readInventoryAnalysisPage } from "./admin-analysis-contract";
 import { readAdminIdentity } from "./admin-auth";
 import type { AdminWorkspaceContext } from "./admin-sandbox";
 
@@ -43,6 +43,9 @@ async function prepare(context: AdminWorkspaceContext, toolCallId: string, fetch
   }
   const { artifact, preview } = result.prepared;
   const staged = await stageArtifactStep(context, toolCallId, artifact);
+  const notice = (omittedCount: number) => "Source-backed calculation preview." +
+    ("artifactId" in staged && omittedCount > 0 ? " The omitted rows remain in the workspace." : "") +
+    (artifact.sourceKind === "inventory" ? " Stock was observed at lookup time." : "");
   const output: Preview = {
     analysis: {
       sourceKind: artifact.sourceKind, fetchedCount: artifact.coverage.fetchedCount,
@@ -52,13 +55,14 @@ async function prepare(context: AdminWorkspaceContext, toolCallId: string, fetch
       ...(artifact.sourceKind === "sales" ? { sourceCurrency: artifact.sourceCurrency } : {}),
       ...("artifactId" in staged ? { artifactId: staged.artifactId } : { artifactUnavailable: staged.error }),
     },
-    data: [], notice: "Source-backed calculation input. Preview only; omitted rows remain in the workspace. Stock observations are current, not a historical snapshot.",
+    data: [], notice: notice(artifact.rows.length),
   };
   // Bound the WHOLE result, including coverage and ownership handle. Keep rows
   // intact: never silently truncate a field or alter a calculation input.
   for (const row of preview.rows.slice(0, 3)) {
+    const omittedCount = artifact.rows.length - output.data.length - 1;
     const candidate = { ...output, analysis: { ...output.analysis, shownCount: output.data.length + 1,
-      omittedCount: artifact.rows.length - output.data.length - 1 }, data: [...output.data, row] };
+      omittedCount }, data: [...output.data, row], notice: notice(omittedCount) };
     if (!adminAnalysisPreviewSchema.safeParse(candidate).success) break;
     Object.assign(output, candidate);
   }
@@ -80,24 +84,22 @@ export function prepareSalesAnalysis(context: AdminWorkspaceContext, toolCallId:
 export async function prepareInventoryAnalysis(context: AdminWorkspaceContext, toolCallId: string, input: InventoryStockInput,
   first: Observed<InventoryStockOutput>, load: (input: InventoryStockInput) => Promise<Observed<InventoryStockOutput>>) {
   const { analysis: _analysis, ...requestedFilters } = input;
-  const pages = [{ requestedFilters, result: first }];
-  const seen = new Set<number>();
-  let current = first;
-  let rows = first.data.length;
-  while (current.meta?.pagination.hasNextPage && pages.length < ADMIN_ANALYSIS_LIMITS.inventoryPages && rows < ADMIN_ANALYSIS_LIMITS.inventoryRows) {
-    const pagination = current.meta.pagination;
-    if (seen.has(pagination.page) || pagination.page !== (pages.at(-1)!.requestedFilters.page ?? 1)) break;
-    seen.add(pagination.page);
-    const nextFilters = { ...requestedFilters, page: pagination.page + 1 };
-    const next = await load({ ...nextFilters, analysis: true });
-    pages.push({ requestedFilters: nextFilters, result: next });
-    rows += next.data.length;
-    current = next;
-    if (!next.meta || next.meta.pagination.page !== nextFilters.page) break;
+  const pages: { requestedFilters: InventoryStockInput; result: InventoryStockOutput }[] = [];
+  let filters = requestedFilters;
+  let observation = first;
+  let previous: NonNullable<InventoryStockOutput["meta"]>["pagination"] | undefined;
+  let rows = 0;
+  while (pages.length < ADMIN_ANALYSIS_LIMITS.inventoryPages) {
+    const { analysisFetchedAt: _time, ...result } = observation;
+    pages.push({ requestedFilters: filters, result });
+    const checked = readInventoryAnalysisPage(result, filters.page ?? 1, filters.limit ?? 50, previous);
+    if (checked.reason) break;
+    const { data, pagination } = checked;
+    rows += data.length;
+    if (!pagination.hasNextPage || pages.length === ADMIN_ANALYSIS_LIMITS.inventoryPages || rows >= ADMIN_ANALYSIS_LIMITS.inventoryRows) break;
+    previous = pagination;
+    filters = { ...requestedFilters, page: pagination.page + 1 };
+    observation = await load({ ...filters, analysis: true });
   }
-  return prepare(context, toolCallId, first.analysisFetchedAt, { sourceKind: "inventory", requestedFilters,
-    pages: pages.map(page => {
-      const { analysisFetchedAt: _time, ...records } = page.result;
-      return { requestedFilters: page.requestedFilters, result: records };
-    }) });
+  return prepare(context, toolCallId, first.analysisFetchedAt, { sourceKind: "inventory", requestedFilters, pages });
 }

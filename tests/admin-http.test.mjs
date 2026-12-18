@@ -47,6 +47,31 @@ test("a known non-memory tool retains its streamed input",async()=>{
   assert.ok(chunks.some(chunk=>chunk.type==="tool-input-delta" && chunk.inputTextDelta===JSON.stringify(input)));
 });
 
+for (const boundary of ["tool-input-available", "tool-input-error", "tool-output-error", "finish-step", "start-step", "reset-step"]) {
+  test(`an orphan delta cannot inherit a call ID after ${boundary}, including on reconnect`, async () => {
+    const id = "reused-call";
+    const earlier = { toolCallId: id, toolName: "searchProducts", input: { query: "hats" } };
+    const settlement = boundary.startsWith("tool-") ? {
+      type: boundary === "tool-output-error" ? "tool-error" : "tool-call",
+      ...earlier, invalid: boundary === "tool-input-error", error: "Invalid input",
+    } : { type: boundary };
+    const frames = [
+      { type: "tool-input-start", id, toolName: earlier.toolName },
+      { type: "tool-input-delta", id, delta: JSON.stringify(earlier.input) },
+      settlement,
+      { type: "tool-input-delta", id, delta: JSON.stringify(input) },
+      { type: "tool-call", toolCallId: id, toolName: "saveMemory", input },
+    ];
+    const initial = await read(0, frames);
+    const deltas = initial.filter(chunk => chunk.type === "tool-input-delta");
+    assert.deepEqual(deltas.map(chunk => chunk.inputTextDelta), [JSON.stringify(earlier.input), ""]);
+    assert.doesNotMatch(JSON.stringify(initial), /customer@example\.invalid/);
+    for (let cursor = 0; cursor <= initial.length; cursor++) {
+      assert.deepEqual(await read(cursor, frames), initial.slice(cursor));
+    }
+  });
+}
+
 test("an advertised admin prefix has a five-second total read deadline", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   let source;

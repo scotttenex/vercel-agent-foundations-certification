@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test, { beforeEach } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { WorkflowAgent } from "@ai-sdk/workflow";
 import { stepCountIs, tool } from "ai";
 import { MockLanguageModelV4, convertArrayToReadableStream } from "ai/test";
@@ -8,7 +9,28 @@ import { z } from "zod";
 
 const lib = new URL("../lib/", import.meta.url);
 registerHooks({ resolve(specifier, context, next) {
-  if (context.parentURL?.startsWith(lib.href) && specifier.startsWith(".")) {
+  if (!context.parentURL?.startsWith(lib.href)) return next(specifier, context);
+  const stub = code => ({ url: `data:text/javascript,${encodeURIComponent(code)}`, shortCircuit: true });
+  if (specifier === "server-only") return stub("");
+  if (specifier === "@vercel/oidc") return stub(`export const getContext = () => ({ headers: {
+    "x-vercel-oidc-token": globalThis.adminBudgetFixture.oidcHeader,
+  } });`);
+  if (specifier === "./admin-auth") return stub(`
+    export class AdminAuthError extends Error {}
+    export const readAdminIdentity = async () => {};
+  `);
+  if (specifier === "./admin-sandbox") return stub(`
+    export async function saveAdminMemory(context, toolCallId, input) {
+      const fixture = globalThis.adminBudgetFixture;
+      fixture.saves++;
+      await fixture.afterSave?.();
+      return { operationId: fixture.operationIdFor(context, toolCallId), assistantId: context.assistantId,
+        toolCallId, status: "saved", revision: 1, key: input.key };
+    }
+    export async function loadAdminMemory() { return { status: "unavailable", context: "" }; }
+    export async function stageAdminArtifact() { throw Error("unexpected artifact staging"); }
+  `);
+  if (specifier.startsWith(".") && !specifier.endsWith(".mjs")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -18,8 +40,11 @@ const {
   createAdminConversation, reserveAdminTurn, readAdminSession, finishAdminTurn, ADMIN_ANALYSIS_MESSAGE_BYTES,
 } = await import("../lib/admin-session.ts");
 const {
-  acceptAdminToolInput, reserveAdminToolOutput, recordAdminToolOutput, projectAdminToolTurn, AdminToolBudgetError,
+  acceptAdminToolInput, reserveAdminToolOutput, recordAdminToolOutput, projectAdminToolTurn, AdminToolBudgetError, digestAdminToolValue,
 } = await import("../lib/admin-tool-budget.ts");
+const { createAdminTools } = await import("../lib/admin-tools.ts");
+const { operationIdFor } = await import("../lib/admin-workspace-store.ts");
+const fixture = globalThis.adminBudgetFixture = { operationIdFor };
 
 const records = new Map();
 const memoryInput = { key: "period", kind: "preference", text: "Use calendar weeks." };
@@ -29,7 +54,10 @@ const bytes = value => Buffer.byteLength(JSON.stringify(value));
 
 process.env.KV_REST_API_URL = "https://redis.invalid";
 process.env.KV_REST_API_TOKEN = "offline";
-beforeEach(() => { records.clear(); });
+beforeEach(() => {
+  records.clear();
+  Object.assign(fixture, { saves: 0, oidcHeader: undefined, afterSave: undefined });
+});
 globalThis.fetch = async (url, init) => {
   assert.equal(url, process.env.KV_REST_API_URL);
   const [command, , keyCount, key, previous, next] = JSON.parse(init.body);
@@ -53,6 +81,166 @@ async function finish(context, raw) {
   return finishAdminTurn(context, raw, "completed", budget =>
     projectAdminToolTurn(context.assistantId, budget, raw, "completed"));
 }
+
+const memoryTools = context => createAdminTools({ id: context.authId, ownerHash: context.ownerHash }, context).saveMemory;
+
+test("a rejected OIDC input stays redacted across request rotation and budget redelivery", async () => {
+  const context = await turn();
+  const intakeToken = "synthetic-oidc-intake-value";
+  const input = { ...memoryInput, text: `Remember ${intakeToken}` };
+  const options = { toolCallId: "save", messages: [] };
+  fixture.oidcHeader = intakeToken;
+  await memoryTools(context).onInputAvailable({ ...options, input });
+  const [admission] = (await readAdminSession(context)).toolBudget.calls;
+  assert.equal(admission.inputDigest, digestAdminToolValue(input));
+  assert.equal(admission.input.key, "rejected-memory");
+  assert.ok([...records.values()].every(record => !record.includes(intakeToken)));
+
+  fixture.oidcHeader = "synthetic-oidc-execute-value";
+  const output = await memoryTools(context).execute(input, options);
+  assert.equal(fixture.saves, 0);
+  assert.equal(output.status, "failed");
+  const [beforeRedelivery] = records.values();
+
+  fixture.oidcHeader = "synthetic-oidc-redelivery-value";
+  const redelivery = memoryTools(context);
+  await redelivery.onInputAvailable({ ...options, input });
+  assert.deepEqual(await redelivery.execute(input, options), output);
+  assert.equal(fixture.saves, 0);
+  assert.deepEqual([...records.values()], [beforeRedelivery]);
+
+  const raw = assistant(context, [{ type: "tool-saveMemory", toolCallId: "save", state: "output-available", input, output }]);
+  const apparentReceipt = { ...raw.parts[0], output: { ...output, ...savedOutput, key: intakeToken } };
+  const { toolBudget } = await readAdminSession(context);
+  const projected = projectAdminToolTurn(context.assistantId, toolBudget, raw, "completed", [apparentReceipt]);
+  assert.deepEqual(projected.message.parts[0], { ...raw.parts[0], input: admission.input });
+
+  const final = await finish(context, raw);
+  assert.deepEqual(final.messages.at(-1).parts[0], { ...raw.parts[0], input: admission.input });
+  assert.ok(!JSON.stringify([output, final]).includes(intakeToken));
+  assert.ok([...records.values()].every(record => !record.includes(intakeToken)));
+});
+
+test("memory execution requires a matching admitted tool call and input digest", async () => {
+  const context = await turn();
+  const memory = memoryTools(context);
+  const options = { toolCallId: "save", messages: [] };
+  await memory.onInputAvailable({ ...options, input: memoryInput });
+  assert.equal((await memory.execute(memoryInput, { ...options, toolCallId: "missing" })).status, "failed");
+  assert.equal((await memory.execute({ ...memoryInput, text: "Use ISO weeks." }, options)).status, "failed");
+  await acceptAdminToolInput(context, "bash", "other-tool", memoryInput);
+  assert.equal((await memory.execute(memoryInput, { ...options, toolCallId: "other-tool" })).status, "failed");
+  assert.equal(fixture.saves, 0);
+  assert.ok((await readAdminSession(context)).toolBudget.calls.every(call => !call.reserved && !call.result));
+  assert.equal((await memory.execute(memoryInput, options)).status, "saved");
+  assert.equal(fixture.saves, 1);
+});
+
+test("credentials detected by the execution recheck are redacted durably before any save", async () => {
+  const context = await turn();
+  const token = "synthetic-oidc-execution-only-value";
+  const input = { ...memoryInput, text: `Remember ${token}` };
+  const options = { toolCallId: "save", messages: [] };
+  await memoryTools(context).onInputAvailable({ ...options, input });
+  fixture.oidcHeader = token;
+  const output = await memoryTools(context).execute(input, options);
+  assert.equal(output.status, "failed");
+  assert.ok([...records.values()].every(record => !record.includes(token)));
+
+  fixture.oidcHeader = "synthetic-oidc-replacement-value";
+  assert.deepEqual(await memoryTools(context).execute(input, options), output);
+  assert.equal(fixture.saves, 0);
+});
+
+for (const redeliveryIntake of [false, true]) {
+test(`credential rotation redacts a previously saved key and history (intake=${redeliveryIntake})`, async () => {
+  const context = await turn();
+  const token = "synthetic-later-oidc-key";
+  const input = { ...memoryInput, key: token };
+  const options = { toolCallId: "save", messages: [] };
+  const tools = memoryTools(context);
+  await tools.onInputAvailable({ ...options, input });
+  const output = await tools.execute(input, options);
+  assert.equal(output.status, "saved");
+  assert.equal(fixture.saves, 1);
+
+  fixture.oidcHeader = token;
+  if (redeliveryIntake) await tools.onInputAvailable({ ...options, input });
+  await tools.execute(input, options);
+  assert.equal(fixture.saves, 1);
+  const { toolBudget } = await readAdminSession(context);
+  const retained = toolBudget.calls[0].result.output;
+  assert.equal(retained.status, "saved");
+  assert.equal(retained.revision, 1);
+  assert.ok(!JSON.stringify(toolBudget).includes(token));
+  const raw = assistant(context, [{ type: "tool-saveMemory", toolCallId: "save", state: "output-available", input, output }]);
+  const projected = projectAdminToolTurn(context.assistantId, toolBudget, raw, "completed", raw.parts);
+  assert.equal(projected.message.parts[0].output.status, "saved");
+  assert.equal(projected.message.parts[0].output.revision, 1);
+  assert.ok(!JSON.stringify(projected).includes(token));
+  const final = await finish(context, raw);
+  assert.ok(!JSON.stringify(final).includes(token));
+  assert.ok([...records.values()].every(record => !record.includes(token)));
+});
+}
+
+for (const rejectionFirst of [false, true]) {
+test(`overlapping redelivery preserves the redacted save (rejectionFirst=${rejectionFirst})`, async () => {
+  const context = await turn();
+  const token = "synthetic-overlapping-oidc-key";
+  const input = { ...memoryInput, key: token };
+  const options = { toolCallId: "save", messages: [] };
+  const tools = memoryTools(context);
+  let release;
+  fixture.afterSave = () => new Promise(resolve => { release = resolve; });
+  await tools.onInputAvailable({ ...options, input });
+  const pending = tools.execute(input, options);
+  while (!release) await setImmediate();
+  fixture.oidcHeader = token;
+  try {
+    await tools.onInputAvailable({ ...options, input });
+    if (rejectionFirst) await tools.execute(input, options);
+  }
+  finally { release(); }
+  const output = await pending;
+  assert.equal(output.status, "saved");
+  assert.equal(output.revision, 1);
+  assert.ok(!JSON.stringify(output).includes(token));
+  assert.equal(fixture.saves, 1);
+  const { toolBudget } = await readAdminSession(context);
+  assert.ok(!JSON.stringify(toolBudget).includes(token));
+  const final = await finish(context, assistant(context, [{
+    type: "tool-saveMemory", toolCallId: "save", state: "output-available", input, output,
+  }]));
+  assert.equal(final.messages.at(-1).parts[0].output.status, "saved");
+  assert.ok(!JSON.stringify(final).includes(token));
+});
+}
+
+test("legacy redacted saves stay sanitized during tool redelivery after credential rotation", async () => {
+  const context = await turn();
+  const token = "synthetic-legacy-oidc-key";
+  const input = { ...memoryInput, key: token };
+  const options = { toolCallId: "save", messages: [] };
+  const tools = memoryTools(context);
+  await tools.onInputAvailable({ ...options, input });
+  assert.equal((await tools.execute(input, options)).status, "saved");
+  const [key, raw] = [...records].find(([, raw]) => JSON.parse(raw).id === context.id);
+  const legacy = JSON.parse(raw);
+  legacy.toolBudget.calls[0].input = { key: "rejected-memory", kind: "context", text: "Sensitive content was not saved." };
+  records.set(key, JSON.stringify(legacy));
+  fixture.oidcHeader = "synthetic-rotated-oidc-value";
+  const output = await tools.execute(input, options);
+  assert.equal(output.status, "saved");
+  assert.equal(output.revision, 1);
+  assert.equal(output.key, "[redacted]");
+  assert.equal(fixture.saves, 1);
+  assert.ok(!JSON.stringify(await readAdminSession(context)).includes(token));
+  const final = await finish(context, assistant(context, [{
+    type: "tool-saveMemory", toolCallId: "save", state: "output-available", input, output,
+  }]));
+  assert.ok(!JSON.stringify(final).includes(token));
+});
 
 function modelFromCalls(calls) {
   return new MockLanguageModelV4({
@@ -234,7 +422,8 @@ test("a rejected sensitive operation retains only its safe placeholder in canoni
   const retainedInput={key:"rejected-memory",kind:"context",text:"Sensitive content was not saved."};
   await acceptAdminToolInput(context,"saveMemory","save",input,{retainedInput});
   await reserve(context,"save");
-  const output={status:"failed",message:"Sensitive content was not saved."};
+  const output={operationId:operationIdFor(context,"save"),assistantId:context.assistantId,toolCallId:"save",
+    status:"failed",message:"Sensitive content was not saved."};
   await recordAdminToolOutput(context,"save",output);
   const raw=assistant(context,[{type:"tool-saveMemory",toolCallId:"save",state:"output-available",input,output}]);
   const result=await finish(context,raw);

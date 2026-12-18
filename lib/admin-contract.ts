@@ -14,11 +14,12 @@ const dateRange = { from: date.optional(), to: date.optional() };
 function ordered({ from, to }: { from?: string; to?: string }) {
   if (!from || !to) return true;
   const start = Date.parse(from);
-  const end = Date.parse(to);
+  const dateOnlyEnd = to.length === 10;
+  const end = Date.parse(to) + (dateOnlyEnd ? 86_399_999 : 0);
   if (start !== end) return start < end;
   // Date.parse truncates ISO fractions after milliseconds.
   const a = from.match(/\.(\d+)/)?.[1] ?? "";
-  const b = to.match(/\.(\d+)/)?.[1] ?? "";
+  const b = dateOnlyEnd ? "999" : to.match(/\.(\d+)/)?.[1] ?? "";
   return a.padEnd(b.length, "0") <= b.padEnd(a.length, "0");
 }
 const rangeError = { message: "The start date must be on or before the end date.", path: ["to"] };

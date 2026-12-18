@@ -31,7 +31,8 @@ export async function GET(request: Request) {
       id: session.id, authId: session.authId, ownerHash: session.ownerHash,
       messageId: turn.messageId, assistantId: turn.assistantId, runId: turn.runId,
     };
-    const read = context.runId ? await getAdminOperationRead(context, assistantId, toolCallId) : undefined;
+    const canonicalTerminal = turn.state === "completed" || turn.state === "failed";
+    const read = context.runId ? await getAdminOperationRead(context, assistantId, toolCallId, canonicalTerminal) : undefined;
     const record = read?.operation;
     const operation = record ? publicOperationSchema.parse(record.report ? { ...record, stdout: "" } : record) : null;
     if (operation && (operation.assistantId !== assistantId || operation.toolCallId !== toolCallId)) {
@@ -50,7 +51,9 @@ export async function GET(request: Request) {
 
     await revalidateAdminIdentity(owner);
     const headers = new Headers({ "Cache-Control": "no-store" });
-    if (read) headers.set("X-Admin-Operation-Lifecycle", read.terminal ? "terminal" : "pending");
+    // Absence is conclusive only after the owned ledger read succeeds. A receipt or
+    // matching unresolved claim takes precedence over the canonical turn state.
+    headers.set("X-Admin-Operation-Lifecycle", (read?.terminal ?? canonicalTerminal) ? "terminal" : "pending");
     return Response.json({ operation, analysis }, { headers });
   } catch (error) {
     return adminError(error);

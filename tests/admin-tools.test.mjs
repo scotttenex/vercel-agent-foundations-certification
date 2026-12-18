@@ -166,6 +166,17 @@ test("reversed response windows are failures rather than successful empty record
   }
 });
 
+test("date-only response ends remain inclusive through actual store tools", async () => {
+  const range = { from: "2026-12-15T23:59:59.999Z", to: "2026-12-15" };
+  for (const name of ["getReturnsHistory", "getSalesAnalytics"]) {
+    const { row, meta } = cases[name];
+    const value = { data: [row], meta: { ...meta, ...range } };
+    respond = () => success(value);
+    assert.deepEqual(await execute(name, range), value);
+    assert.equal(requests.at(-1).query.to, range.to);
+  }
+});
+
 test("returns preserve absent order, nullable refund, notes and undecided status", async () => {
   const { order, ...row } = cases.getReturnsHistory.row;
   const value = { data: [{ ...row, status: "pending", processedAt: null, decision: null, notes: null, refundAmount: null }], meta: range };

@@ -1,8 +1,9 @@
 import { getToolName, isToolUIPart } from "ai";
 import type { AdminUIMessage } from "./admin-agent";
 import { adminToolNames } from "./admin-contract";
+import { saveMemoryOutputSchema } from "./admin-sandbox-contract";
 import {
-  ADMIN_ANALYSIS_MESSAGE_BYTES, ADMIN_OPERATION_RECEIPT_BYTES, updateAdminToolBudget, type AdminRunContext,
+  ADMIN_ANALYSIS_MESSAGE_BYTES, ADMIN_OPERATION_RECEIPT_BYTES, matchingSavedMemoryRevision, updateAdminToolBudget, type AdminRunContext,
 } from "./admin-session";
 import { hash } from "./shopping-session";
 
@@ -51,6 +52,44 @@ export function digestAdminToolValue(value: unknown) {
       : entry) ?? "null");
 }
 
+export const adminRejectedMemoryInput = {
+  key: "rejected-memory", kind: "context", text: "Sensitive content was not saved.",
+} as const;
+export const adminRejectedMemoryMessage = "Save a business preference or context without credentials or customer details.";
+
+export function redactedMemoryOutput(value: unknown) {
+  const parsed = saveMemoryOutputSchema.safeParse(value);
+  if (!parsed.success) return;
+  // Preserve the confirmed outcome while removing values copied from input.
+  const { operationId, assistantId, toolCallId, status, revision, key, message } = parsed.data;
+  return {
+    operationId, assistantId, toolCallId, status,
+    ...(revision !== undefined && { revision }),
+    ...(key !== undefined && { key: "[redacted]" }),
+    ...(message !== undefined && { message: status === "failed" ? adminRejectedMemoryMessage : "Sensitive memory details omitted." }),
+  };
+}
+
+function redactMemoryCall(call: ToolCall) {
+  call.input = adminRejectedMemoryInput;
+  if (!call.result) return;
+  const output = redactedMemoryOutput(call.result.output);
+  if (!output) { delete call.result; return; }
+  call.result.output = output;
+  call.result.digest = digestAdminToolValue(output);
+  call.result.bytes = Buffer.byteLength(json(output));
+}
+
+export function hasOriginalMemoryInput(call: ToolCall) {
+  if (call.input === undefined) return false;
+  const retainedDigest = digestAdminToolValue(call.input);
+  return retainedDigest === call.inputDigest && retainedDigest !== digestAdminToolValue(adminRejectedMemoryInput);
+}
+
+function matchesMemoryCall(call: ToolCall, inputDigest: string) {
+  return call.name === "saveMemory" && call.inputDigest === inputDigest;
+}
+
 function operation(name: string) {
   return name === "bash" || name === "saveMemory";
 }
@@ -90,6 +129,9 @@ export async function acceptAdminToolInput(context: AdminRunContext, name: strin
     const previous = budget.calls.find(call => call.id === toolCallId);
     if (previous) {
       if (name !== previous.name || inputDigest !== previous.inputDigest) budget.denied = true;
+      else if (name === "saveMemory" && (options?.retainedInput !== undefined || !hasOriginalMemoryInput(previous))) {
+        redactMemoryCall(previous);
+      }
       return;
     }
     if (!toolCallId || toolCallId.length > 256 || budget.calls.length > TOOL_PARTS ||
@@ -110,13 +152,17 @@ export async function acceptAdminToolInput(context: AdminRunContext, name: strin
   });
 }
 
-export async function reserveAdminToolOutput(context: AdminRunContext, toolCallId: string, maximumBytes: number) {
+export async function reserveAdminToolOutput(context: AdminRunContext, toolCallId: string, maximumBytes: number,
+  memory?: { input: unknown; sensitive: boolean }) {
   if (!Number.isSafeInteger(maximumBytes) || maximumBytes < MIN_RESULT_BYTES || maximumBytes > LOOKUP_BYTES) {
     throw new AdminToolBudgetError();
   }
+  const inputDigest = memory && digestAdminToolValue(memory.input);
   const saved = await updateAdminToolBudget(context, budget => {
     const call = budget.calls.find(call => call.id === toolCallId);
-    if (budget.denied || !call) return;
+    if (!call || (inputDigest !== undefined && !matchesMemoryCall(call, inputDigest))) return;
+    if (memory?.sensitive || call.name === "saveMemory" && !hasOriginalMemoryInput(call)) redactMemoryCall(call);
+    if (budget.denied) return;
     // Read-only lookups can be sized after fetching. Reserve full coverage for
     // bounded tools and use the precharged notice slot for ordinary reads.
     const reserved = Math.min(call.limit ?? MIN_RESULT_BYTES, maximumBytes);
@@ -133,31 +179,49 @@ export async function reserveAdminToolOutput(context: AdminRunContext, toolCallI
     }
   });
   const budget = saved.toolBudget!;
-  if (budget.denied || !budget.calls.find(call => call.id === toolCallId)?.reserved) throw new AdminToolBudgetError();
+  const call = budget.calls.find(call => call.id === toolCallId);
+  if (budget.denied || !call?.reserved || (inputDigest !== undefined && !matchesMemoryCall(call, inputDigest))) {
+    throw new AdminToolBudgetError();
+  }
+  // Redelivery must honor a prior redaction even after the credential rotates.
+  return !memory || hasOriginalMemoryInput(call);
 }
 
 export async function recordAdminToolOutput(context: AdminRunContext, toolCallId: string, output: unknown) {
-  const bytes = Buffer.byteLength(json(output));
-  const digest = digestAdminToolValue(output);
   const saved = await updateAdminToolBudget(context, budget => {
     const call = budget.calls.find(call => call.id === toolCallId);
-    if (!call?.reserved || call.omitted || call.result) return;
+    if (!call?.reserved || call.omitted) return;
+    const redacted = call.name === "saveMemory" && !hasOriginalMemoryInput(call);
+    if (redacted) redactMemoryCall(call);
+    const retained = redacted ? redactedMemoryOutput(output) : output;
+    if (retained === undefined) return;
+    // A rejection on redelivery says nothing about the first worker's save.
+    if (call.result && !(redacted && matchingSavedMemoryRevision(context, toolCallId, retained) &&
+        !matchingSavedMemoryRevision(context, toolCallId, call.result.output))) return;
+    const bytes = Buffer.byteLength(json(retained));
     if (bytes > Math.min(call.limit ?? LOOKUP_BYTES, call.maximumBytes!)) {
       call.omitted = true;
       if (budget.analysis) budget.denied = true;
       return;
     }
-    call.result = { digest, bytes, ...(operation(call.name) && { output }) };
+    call.result = { digest: digestAdminToolValue(retained), bytes, ...(operation(call.name) && { output: retained }) };
     if (budget.analysis && !fits(budget)) {
       delete call.result;
       call.omitted = true;
       budget.denied = true;
     }
   });
-  const result = saved.toolBudget!.calls.find(call => call.id === toolCallId)?.result;
-  if (!result || result.digest !== digest) {
+  const call = saved.toolBudget!.calls.find(call => call.id === toolCallId);
+  const result = call?.result;
+  const redacted = call?.name === "saveMemory" && !hasOriginalMemoryInput(call);
+  const retained = redacted ? redactedMemoryOutput(output) : output;
+  const confirmed = redacted && matchingSavedMemoryRevision(context, toolCallId, result?.output);
+  const incoming = redacted && matchingSavedMemoryRevision(context, toolCallId, retained);
+  if (!call || !result || retained === undefined || result.digest !== digestAdminToolValue(retained) &&
+      !(confirmed && (!incoming || incoming === confirmed))) {
     throw new AdminToolBudgetError("This result could not fit in the analysis response. Request it in a separate lookup.");
   }
+  return operation(call.name) ? result.output : output;
 }
 
 type AssistantPart = AdminUIMessage["parts"][number];
@@ -173,6 +237,7 @@ function toolPart(call: ToolCall, input: unknown, result?: { output?: unknown })
 export function projectAdminToolTurn(
   assistantId: string, budget: AdminToolTurnBudget, raw: AdminUIMessage | undefined, state: "completed" | "failed",
   ledgerParts: readonly AssistantPart[] = [],
+  context?: AdminRunContext,
 ): { message?: AdminUIMessage; state: "completed" | "failed" } {
   let incomplete = budget.denied === true || state === "failed";
   const rawTools = new Map<string, AssistantPart>();
@@ -187,10 +252,16 @@ export function projectAdminToolTurn(
   for (const call of budget.calls) {
     if (operation(call.name) && call.reserved) {
       const reserved = call.reserved;
+      const redacted = call.name === "saveMemory" && !hasOriginalMemoryInput(call);
       const receipt = ledgerParts.find(part => isToolUIPart(part) && part.state === "output-available" &&
-        part.type === `tool-${call.name}` && part.toolCallId === call.id &&
-        digestAdminToolValue(part.input) === call.inputDigest && Buffer.byteLength(json(part.output)) <= reserved);
-      const part = receipt ?? toolPart(call, call.input, call.result);
+          part.type === `tool-${call.name}` && part.toolCallId === call.id &&
+          digestAdminToolValue(part.input) === call.inputDigest && Buffer.byteLength(json(part.output)) <= reserved &&
+          (!redacted || context && matchingSavedMemoryRevision(context, call.id, part.output)));
+      const retained = redacted && call.result ? redactedMemoryOutput(call.result.output) : undefined;
+      const part = receipt && redacted && isToolUIPart(receipt) && receipt.state === "output-available"
+        ? toolPart(call, adminRejectedMemoryInput, { output: redactedMemoryOutput(receipt.output) })
+        : receipt ?? toolPart(call, redacted ? adminRejectedMemoryInput : call.input,
+          redacted ? retained && { output: retained } : call.result);
       trusted.set(call.id, { part, operation: true });
       if (!(isToolUIPart(part) && part.state === "output-available") ||
           (part.output && typeof part.output === "object" && "status" in part.output && part.output.status === "uncertain")) {

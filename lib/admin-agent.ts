@@ -2,7 +2,7 @@ import { WorkflowAgent, type InferWorkflowAgentUIMessage } from "@ai-sdk/workflo
 import { isStepCount } from "ai";
 import { FatalError } from "workflow";
 import { AdminAuthError, readAdminIdentity } from "./admin-auth";
-import { readAdminConversationMemory, type AdminOwner, type AdminConversationMemory } from "./admin-session";
+import { readAdminRunMemory, type AdminOwner, type AdminConversationMemory } from "./admin-session";
 import type { AdminWorkspaceContext } from "./admin-sandbox";
 import { createAdminTools } from "./admin-tools";
 import { AdminModel } from "./admin-model";
@@ -21,7 +21,7 @@ async function authorizeModelStep(owner: AdminOwner) {
 async function currentMemoryStep(context: AdminWorkspaceContext) {
   "use step";
   await readAdminIdentity(context.authId, context.ownerHash);
-  return readAdminConversationMemory(context);
+  return readAdminRunMemory(context);
 }
 
 function memoryInstructions(memory?: AdminConversationMemory) {
@@ -54,9 +54,9 @@ Empty memory means no saved context; unavailable/uncertain does not mean empty o
     stopWhen: isStepCount(ADMIN_MAX_STEPS),
     toolCallConcurrency: 1,
     // Keep authorization in its own durable step before each new model call.
-    prepareStep: async () => {
+    prepareStep: async ({ stepNumber }) => {
       await authorizeModelStep(owner);
-      const latest = workspace ? await currentMemoryStep(workspace) : memory;
+      const latest = workspace && stepNumber > 0 ? await currentMemoryStep(workspace) : undefined;
       return { instructions: instructions + memoryInstructions(latest ?? memory) };
     },
     instructions: instructions + memoryInstructions(memory),

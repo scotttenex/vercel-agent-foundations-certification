@@ -66,24 +66,56 @@ test("inventory traversal preserves false filters and source pagination across a
   assert.equal(artifact.rows.length,2);
   assert.equal(artifact.requestedFilters.analysis,undefined);
   assert.equal(artifact.sourceMetadata.pages.length,2);
+  assert.equal(artifact.sourceMetadata.validatedPrefix,true);
   assert.equal(result.analysis.fetchedCount,2);
+  assert.doesNotMatch(result.notice,/omitted rows remain/);
 });
 
 test("a repeated inventory page stops traversal and retains partial coverage",async()=>{
   let calls=0;
   const result=await prepareInventoryAnalysis(context,"inventory",{analysis:true,limit:1},page(1,[stock("a")],true),async()=>{
-    calls++; return page(1,[stock("a")],true);
+    calls++; return page(1,[stock("bad-page-only")],true);
   });
   assert.equal(calls,1);
   assert.equal(result.analysis.coverage.state,"partial");
+  assert.ok(result.analysis.coverage.reasons.includes("inventory_pagination_inconsistent"));
+  assert.deepEqual(globalThis.artifactFixture.staged[0].artifact.rows.map(row=>row.productId),["a"]);
+  assert.deepEqual(result.data.map(row=>row.productId),["a"]);
+});
+
+test("invalid first inventory page cannot stage rows or trigger traversal",async()=>{
+  const first=page(1,[stock("a")],true,1);
+  const result=await prepareInventoryAnalysis(context,"inventory",{analysis:true,limit:1},first,async()=>assert.fail("invalid pagination"));
+  assert.equal(globalThis.artifactFixture.staged.length,0);
+  assert.ok(result.analysis.artifactUnavailable);
+  assert.deepEqual(result.data,[]);
+});
+
+test("ordinary pagination inconsistencies stop before fetching the next page",async()=>{
+  const result=await prepareInventoryAnalysis(context,"inventory",{analysis:true,limit:1},page(1,[stock("a")],true,3),async filters=>{
+    assert.equal(filters.page,2);
+    return page(2,[stock("bad-page-only")],true,4);
+  });
+  assert.ok(result.analysis.coverage.reasons.includes("inventory_pagination_inconsistent"));
+  assert.deepEqual(result.data.map(row=>row.productId),["a"]);
 });
 
 test("staging failure preserves source preview but cannot supply a usable handle",async()=>{
   globalThis.artifactFixture.stageError=true;
-  const result=await prepareInventoryAnalysis(context,"inventory",{analysis:true},page(1,[stock("a")],false,1),async()=>assert.fail());
+  const rows=["a","b","c","d"].map(id=>stock(id));
+  const first={...page(1,rows,false,1),meta:{pagination:{page:1,limit:50,total:4,totalPages:1,hasNextPage:false,hasPreviousPage:false}}};
+  const result=await prepareInventoryAnalysis(context,"inventory",{analysis:true},first,async()=>assert.fail());
   assert.equal(result.analysis.artifactId,undefined);
   assert.match(result.analysis.artifactUnavailable,/unavailable/);
   assert.equal(result.data[0].productId,"a");
+  assert.equal(result.analysis.omittedCount,1);
+  assert.doesNotMatch(result.notice,/omitted rows remain/);
+
+  globalThis.artifactFixture.stageError=false;
+  const staged=await prepareInventoryAnalysis(context,"inventory",{analysis:true},first,async()=>assert.fail());
+  assert.ok(staged.analysis.artifactId);
+  assert.equal(staged.analysis.omittedCount,1);
+  assert.match(staged.notice,/omitted rows remain/);
 });
 
 test("revoked authorization and missing observation stop before staging",async()=>{

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { beforeEach } from "node:test";
 import { safeValidateUIMessages } from "ai";
 
@@ -8,13 +11,17 @@ const stub=code=>({url:`data:text/javascript,${encodeURIComponent(code)}`,shortC
 const fixture=globalThis.adminExecutionFixture={events:[],staged:[],executions:0,deny:false};
 registerHooks({resolve(specifier,context,next){
   if(!context.parentURL?.startsWith(lib.href))return next(specifier,context);
+  if(specifier==="server-only")return stub("");
+  if(specifier==="@vercel/oidc")return stub(`export const getContext=()=>({headers:{"x-vercel-oidc-token":globalThis.adminExecutionFixture.oidcHeader}});`);
   if(specifier==="workflow")return stub(`export class FatalError extends Error{}; export class RetryableError extends Error{}; export const getStepMetadata=()=>({attempt:1,maxAttempts:3});`);
   if(specifier==="./admin-auth")return stub(`export class AdminAuthError extends Error{}; export async function readAdminIdentity(id,ownerHash){globalThis.adminExecutionFixture.events.push("auth");return{id,ownerHash,expiresAt:Date.now()+60000};}`);
   if(specifier==="./admin-tool-budget")return stub(`
     export class AdminToolBudgetError extends Error{};
+    export const adminRejectedMemoryInput={key:"rejected-memory",kind:"context",text:"Sensitive content was not saved."};
+    export const adminRejectedMemoryMessage="Save a business preference or context without credentials or customer details.";
     export async function acceptAdminToolInput(_c,name,id,input,options){globalThis.adminExecutionFixture.events.push(["input",name,id,input,options]);}
-    export async function reserveAdminToolOutput(_c,id,bytes){const f=globalThis.adminExecutionFixture;f.events.push(["reserve",id,bytes]);if(f.deny)throw new AdminToolBudgetError();}
-    export async function recordAdminToolOutput(_c,id,output){globalThis.adminExecutionFixture.events.push(["output",id,output]);}
+    export async function reserveAdminToolOutput(_c,id,bytes,memory){const f=globalThis.adminExecutionFixture;f.events.push(["reserve",id,bytes]);if(f.deny)throw new AdminToolBudgetError();return !memory?.sensitive;}
+    export async function recordAdminToolOutput(_c,id,output){globalThis.adminExecutionFixture.events.push(["output",id,output]);return output;}
   `);
   if(specifier==="./admin-sandbox")return stub(`
     export async function executeAdminBash(context,id){const f=globalThis.adminExecutionFixture;f.executions++;f.events.push("execute");return{operationId:"operation",assistantId:context.assistantId,toolCallId:id,status:"completed",exitCode:0,stdout:"3",stderr:"",truncated:false,verified:false};}
@@ -23,7 +30,7 @@ registerHooks({resolve(specifier,context,next){
     export async function stageAdminArtifact(_c,_id,artifact){globalThis.adminExecutionFixture.staged.push(artifact);return{artifactId:artifact.artifactId};}
     export async function getAnalysisResult(){return{status:"unavailable",message:"Not found."};}
   `);
-  if(specifier==="./admin-session")return stub(`export async function updateAdminConversationMemory(_context,value){globalThis.adminExecutionFixture.privateMemory=value;return value;}`);
+  if(specifier==="./admin-session")return stub(`export async function recordAdminMemorySave(context,id,receipt,loaded){globalThis.adminExecutionFixture.savedMemory={context,id,receipt,loaded};}`);
   if(specifier==="./api")return stub(`
     export class ApiRequestError extends Error{};
     const unavailable=async()=>{throw Error("unexpected store read")};
@@ -40,7 +47,7 @@ const {createAdminTools}=await import("../lib/admin-tools.ts");
 const context={id:"conversation",authId:"login",ownerHash:"owner",messageId:"request",assistantId:"assistant",runId:"run"};
 const owner={id:context.authId,ownerHash:context.ownerHash};
 let tools;
-beforeEach(()=>{Object.assign(fixture,{events:[],staged:[],executions:0,deny:false,memoryLoad:undefined,privateMemory:undefined,refreshId:undefined,fail:false});tools=createAdminTools(owner,context);});
+beforeEach(()=>{Object.assign(fixture,{events:[],staged:[],executions:0,deny:false,memoryLoad:undefined,savedMemory:undefined,refreshId:undefined,fail:false});tools=createAdminTools(owner,context);});
 const options={toolCallId:"call",messages:[]};
 async function invoke(name,input){await tools[name].onInputAvailable({...options,input});return tools[name].execute(input,options);}
 
@@ -72,7 +79,7 @@ test("memory rejects credentials and customer details without echoing them",asyn
   assert.equal(result.status,"saved");
   assert.equal(fixture.executions,1);
   assert.equal(fixture.refreshId,"$memory-refresh:call");
-  assert.deepEqual(fixture.privateMemory,{status:"loaded",context:"updated preferences",revision:1});
+  assert.deepEqual(fixture.savedMemory,{context,id:"call",receipt:result,loaded:{status:"loaded",context:"updated preferences",revision:1}});
 });
 
 test("analysis preparation is removed from API filters and only source records are staged",async()=>{
@@ -100,13 +107,13 @@ test("schema-only tool registries cannot execute Sandbox operations without cano
 });
 
 
-test("a committed correction cannot leave stale context when its refresh is unavailable",async()=>{
+test("an unavailable refresh is recorded alongside the confirmed save",async()=>{
   fixture.memoryLoad={status:"unavailable",context:"",notice:"The workspace is busy."};
   const result=await invoke("saveMemory",{key:"reporting",kind:"correction",text:"Use ISO weeks."});
   assert.equal(result.status,"saved");
-  assert.equal(fixture.privateMemory.status,"unavailable");
-  assert.equal(fixture.privateMemory.context,"");
-  assert.equal(fixture.privateMemory.revision,1);
+  assert.deepEqual(fixture.savedMemory.receipt, result);
+  assert.equal(fixture.savedMemory.receipt.revision, 1);
+  assert.deepEqual(fixture.savedMemory.loaded, fixture.memoryLoad);
 });
 
 
@@ -128,4 +135,34 @@ test("sensitive memory is redacted before the budget retains operation input",as
   await invoke("saveMemory",{key:"customer",kind:"context",text:"customer@example.invalid"});
   const accepted=fixture.events.find(event=>Array.isArray(event)&&event[0]==="input");
   assert.deepEqual(accepted[4],{retainedInput:{key:"rejected-memory",kind:"context",text:"Sensitive content was not saved."}});
+});
+
+test("configured Sandbox and request OIDC credentials never reach retained input or a save", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "admin-memory-credential-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const tokenFile = join(directory, "oidc");
+  const fileValue = "fixture-oidc-file-value";
+  await writeFile(tokenFile, `${fileValue}\n`);
+  const configured = {
+    VERCEL_TOKEN: "fixture-sandbox-token-value",
+    VERCEL_OIDC_TOKEN: "fixture-oidc-environment-value",
+    VERCEL_OIDC_TOKEN_FILE: tokenFile,
+  };
+  for (const [name, value] of Object.entries(configured)) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => { if (previous === undefined) delete process.env[name]; else process.env[name] = previous; });
+  }
+  fixture.oidcHeader = "fixture-oidc-request-value";
+  t.after(() => { delete fixture.oidcHeader; });
+  for (const value of [configured.VERCEL_TOKEN, configured.VERCEL_OIDC_TOKEN, fixture.oidcHeader, fileValue]) {
+    for (const field of ["key", "text"]) {
+      const result = await invoke("saveMemory", { key: "period", kind: "context", text: "Use calendar weeks.", [field]: value });
+      const accepted = fixture.events.findLast(event => Array.isArray(event) && event[0] === "input");
+      assert.deepEqual(accepted[4]?.retainedInput, { key: "rejected-memory", kind: "context", text: "Sensitive content was not saved." });
+      assert.equal(result.status, "failed");
+      assert.ok(!JSON.stringify(result).includes(value));
+    }
+  }
+  assert.equal(fixture.executions, 0);
 });

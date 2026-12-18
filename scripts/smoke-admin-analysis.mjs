@@ -50,7 +50,7 @@ const analysis = await send(`For ${from} through ${to} UTC, identify the five be
 const calculation = analysis.parts.find(part => part.type === "tool-bash" && part.state === "output-available");
 assert.equal(calculation?.output.status, "completed", calculation?.output.message ?? "Expected a completed Sandbox report.");
 assert.equal(calculation.output.verified, true);
-assert.equal(calculation.output.report.helperVersion, "low-stock-top-sellers@1");
+assert.equal(calculation.output.report.helperVersion, "low-stock-top-sellers@2");
 const statusQuery = new URLSearchParams({ id: session.id, assistantId: analysis.id, toolCallId: calculation.toolCallId, page: "1" });
 const status = await request(`/api/admin/chat/operations?${statusQuery}`);
 assert.equal(status.status, 200);
@@ -62,7 +62,7 @@ const rates = await send(`For the same ${from} through ${to} UTC, fetch complete
 const rateCalculation = rates.parts.find(part => part.type === "tool-bash" && part.state === "output-available");
 assert.equal(rateCalculation?.output.status, "completed", rateCalculation?.output.message ?? "Expected a completed return-rate report.");
 assert.equal(rateCalculation.output.verified, true);
-assert.equal(rateCalculation.output.report.helperVersion, "return-rate@1");
+assert.equal(rateCalculation.output.report.helperVersion, "return-rate@2");
 const saved = await send("Please remember this employee reporting preference for future conversations: use ISO weeks. Save it under key certification-reporting.");
 const receipt = saved.parts.find(part => part.type === "tool-saveMemory" && part.state === "output-available");
 assert.equal(receipt?.output.status, "saved", receipt?.output.message ?? "Expected a checkpointed save.");

@@ -46,6 +46,7 @@ export type WorkspaceOutcome =
 export type Receipt = ReceiptInput & {
   owner: AdminWorkspaceContext; operationId: string; toolCallId: string; inputDigest: string;
   state: "queued" | "running" | "terminal" | "uncertain"; createdAt: number; outcome?: WorkspaceOutcome;
+  admission?: "waiting" | "claimed";
   evidence?: CheckpointEvidence;
   providerCommandId?: string;
 };
@@ -64,10 +65,14 @@ type CheckpointEvidence = {
   snapshotId: string; sessionId: string; parentSnapshotId?: string;
   writeSnapshotId?: string; writeSessionId?: string; memory: MemoryState;
 };
+export type NameAcknowledgment = {
+  attemptId: string; token: string; generation: number; session: { id: string; parent?: string };
+};
 export type Checkpoint = {
   phase: "bootstrap" | "work" | "verify";
   intent?: NameIntent;
   session?: { id: string; parent?: string };
+  nameAcknowledgment?: NameAcknowledgment;
   stopEffect?: string;
   witness?: MemoryState;
   startedFrom?: string;
@@ -77,6 +82,7 @@ export type Claim = {
   op: Receipt; token: string; generation: number; usableUntil: number; yielded?: boolean; blocked?: string;
   effects: Record<string, string>; unsentEffects?: Record<string, string>; checkpoint: Checkpoint; receiver?: AdminWorkspaceContext;
   commandId?: string;
+  commandOutputFailure?: "limit" | "logs";
   expectedSave?: { state: MemoryState; entry: MemoryEntry };
   outcome?: WorkspaceOutcome;
 };

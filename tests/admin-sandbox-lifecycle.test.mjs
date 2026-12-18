@@ -16,7 +16,7 @@ const hook = registerHooks({ resolve(specifier, context, next) {
 } });
 const { loadAdminMemory, saveAdminMemory, executeAdminBash, getAdminOperation, getAdminOperationRead, listAdminOperationReceipts } =
   await import("../lib/admin-sandbox.ts");
-const { workspaceNamespace } = await import("../lib/admin-workspace-store.ts");
+const { operationIdFor, workspaceNamespace } = await import("../lib/admin-workspace-store.ts");
 hook.deregister();
 
 const records = new Map();
@@ -38,12 +38,18 @@ let loseRateEvidence;
 let onRateResponse;
 let failRetryGrant;
 let loseRetryGrant;
+let successCas;
+let beforeCas;
+let logMode;
+let commandMode;
+let reportLog;
 const now = () => Date.now();
 const identity = (authId = randomUUID()) => ({
   id: randomUUID(), authId, ownerHash: (authId[0] ?? "a").repeat(64), assistantId: randomUUID(),
   messageId: randomUUID(), runId: randomUUID(),
 });
 const preference = (key, text) => ({ kind: "preference", key, text });
+const calculation = { mode: "script", description: "Isolated calculation", artifactIds: [], script: "echo 42" };
 const ns = () => workspaceNamespace(process.env.VERCEL_PROJECT_ID);
 const workspace = () => JSON.parse(records.get(ns().key));
 const current = () => provider.sessions.at(-1);
@@ -68,6 +74,11 @@ beforeEach(() => {
   onRateResponse = undefined;
   failRetryGrant = false;
   loseRetryGrant = false;
+  successCas = undefined;
+  beforeCas = undefined;
+  logMode = "healthy";
+  commandMode = "terminal";
+  reportLog = undefined;
   // Both the implementation and the installed SDK use their public fetch hook.
   globalThis.revokedSandboxLogins = new Set();
   process.env.KV_REST_API_URL = "https://redis.invalid";
@@ -129,6 +140,17 @@ function commandState(session, body, id, exitCode) {
   return { sessionId: session.id, id, exitCode, name: body.command, args: body.args, cwd: body.cwd, startedAt: now() };
 }
 
+function rateResponse() {
+  onRateResponse?.();
+  const options = { status: 429, headers: { "Retry-After": throttle.retryAfter } };
+  if (throttle.truncated) {
+    return new Response(new ReadableStream({
+      pull(controller) { controller.error(new Error("429 body interrupted")); },
+    }), options);
+  }
+  return Response.json({ error: { code: "rate_limited" } }, options);
+}
+
 globalThis.fetch = async (input, init) => {
   const url = new URL(input);
   if (url.hostname === "redis.invalid") {
@@ -143,6 +165,7 @@ globalThis.fetch = async (input, init) => {
       return Response.json({ result: records.get(key) ?? "" });
     }
     assert.match(script, /redis.call\('SET', KEYS\[1\], ARGV\[3\]\)/);
+    await beforeCas?.({ key, bookKey, previous, previousBook, next, nextBook });
     if ((records.get(key) ?? "") !== previous || (records.get(bookKey) ?? "") !== previousBook) return Response.json({ result: 0 });
     const effectsBefore = previous && JSON.parse(previous)?.active?.effects;
     const effectsAfter = next && JSON.parse(next)?.active?.effects;
@@ -155,9 +178,14 @@ globalThis.fetch = async (input, init) => {
     if (failUnsentEvidence && next && JSON.parse(next).active?.unsentEffects) throw Error("unsent evidence CAS unavailable");
     const rateEvidence = next && JSON.parse(next).active?.checkpoint.intent?.retry?.status === "rate-limited";
     if (failRateEvidence && rateEvidence) throw Error("429 observation CAS unavailable");
+    const proof = next && JSON.parse(next).active?.checkpoint.nameAcknowledgment;
+    const priorProof = previous && JSON.parse(previous).active?.checkpoint.nameAcknowledgment;
+    const proofFault = !priorProof && proof && successCas?.(JSON.parse(next));
+    if (proofFault === "before") throw Error("Success observation CAS unavailable");
     records.set(key, next);
     if (nextBook) records.set(bookKey, nextBook);
     onMutation?.(JSON.parse(next));
+    if (proofFault === "after") throw Error("Success observation stored, reply lost");
     if (loseRetryGrant && retryGrant) {
       loseRetryGrant = false;
       refundGrantReadback = true;
@@ -175,12 +203,7 @@ globalThis.fetch = async (input, init) => {
   const path = url.pathname;
   if (path === "/v3/sandboxes") {
     providerCounts.createWire = (providerCounts.createWire ?? 0) + 1;
-    if (throttle.create-- > 0) {
-      onRateResponse?.();
-      return Response.json({ error: { code: "rate_limited" } }, {
-        status: 429, headers: { "Retry-After": throttle.retryAfter },
-      });
-    }
+    if (throttle.create-- > 0) return rateResponse();
     const body = JSON.parse(init.body);
     assert.equal(body.persistent, true);
     assert.deepEqual(body.networkPolicy, { mode: "deny-all" });
@@ -212,18 +235,18 @@ globalThis.fetch = async (input, init) => {
     if (url.searchParams.get("resume") === "true") {
       providerCounts.resumeWire = (providerCounts.resumeWire ?? 0) + 1;
       const phase = workspace().active.checkpoint.phase;
-      if (throttle[phase === "verify" ? "verify" : "resume"]-- > 0) return Response.json({ error: { code: "rate_limited" } }, {
-        status: 429, headers: { "Retry-After": throttle.retryAfter },
-      });
+      if (throttle[phase === "verify" ? "verify" : "resume"]-- > 0) return rateResponse();
       assert.equal(current().status, "stopped");
-      begin(provider.snapshots.at(-1).id);
+      const parent = provider.snapshots.at(-1).id;
+      if (pauseNamed) await pauseNamed();
+      begin(parent);
       return answer("resume", { sandbox: box(), session: current(), routes: [], resumed: true });
     }
     return Response.json({ sandbox: box(), session: current(), routes: [] });
   }
   const [, sessionId, action, cmdId, sub] = /^\/v2\/sandboxes\/sessions\/([^/]+)\/([^/]+)(?:\/([^/]+))?(?:\/([^/]+))?$/.exec(path) ?? [];
   assert.ok(sessionId, path);
-  if (action === "cmd" && init.method === "POST" && pausePinned) await pausePinned();
+  if (action === "cmd" && init.method === "POST" && !cmdId && pausePinned) await pausePinned();
   assert.equal(sessionId, current().id, "A provider effect must be pinned to the current bound session here");
   if (action === "stop") {
     providerCounts.stopWire = (providerCounts.stopWire ?? 0) + 1;
@@ -231,16 +254,18 @@ globalThis.fetch = async (input, init) => {
     const snapshot = end();
     return answer("stop", { sandbox: box(), session: current(), snapshot });
   }
-  if (action === "cmd" && init.method === "POST") {
+  if (action === "cmd" && init.method === "POST" && !cmdId) {
     const body = JSON.parse(init.body);
     assert.equal(current().status, "running");
     if (!body.wait) {
-      const command = commandState(current(), body, "detached", 0);
+      const exitCode = commandMode === "terminal" || commandMode === "foreign-terminal" ? 0 : null;
+      const command = commandState(current(), body, "detached", exitCode);
       provider.commands.set(command.id, command);
       return answer("launch", { command: { ...command, exitCode: null } });
     }
     let stdout = "";
     const script = body.args[3];
+    if (script.startsWith('rm -rf -- "$1"')) providerCounts.cleanup = (providerCounts.cleanup ?? 0) + 1;
     if (failAfterCommand && script.includes("printf 'present:") && workspace().active?.effects["command-cleanup"]) {
       failAfterCommand = false;
       throw new Error("Transient protected read failure");
@@ -256,8 +281,36 @@ globalThis.fetch = async (input, init) => {
       JSON.stringify({ command }), "",
     ].join("\n"), { headers: { "content-type": "application/x-ndjson" } });
   }
-  if (sub === "logs") return new Response('{"stream":"stdout","data":"42\\n"}\n', { headers: { "content-type": "application/x-ndjson" } });
-  return Response.json({ command: provider.commands.get(cmdId) });
+  if (sub === "logs") {
+    if (logMode === "outage") return new Response("Unavailable", { status: 503 });
+    if (logMode === "large-outage") return new Response("x".repeat(300 * 1024), { status: 503 });
+    const headers = { "content-type": "application/x-ndjson" };
+    if (logMode === "raw-limit") return new Response("x".repeat(66 * 1024), { headers });
+    if (logMode === "retained-limit") return new Response(JSON.stringify({ stream: "stdout", data: "x".repeat(17 * 1024) }) + "\n", { headers });
+    if (reportLog) {
+      const lines = [{ stream: "stdout", data: reportLog }];
+      if (logMode === "interrupted") lines.push({ stream: "error", data: { code: "interrupted", message: "Log stream failed" } });
+      return new Response(lines.map(line => JSON.stringify(line)).join("\n") + "\n", { headers });
+    }
+    return new Response('{"stream":"stdout","data":"42\\n"}\n', { headers });
+  }
+  if (sub === "kill") {
+    assert.ok(providerCounts.commandReads > 0, "Kill requires a fresh pinned command read");
+    providerCounts.kill = (providerCounts.kill ?? 0) + 1;
+    provider.commands.get(cmdId).exitCode = 137;
+    return Response.json({ command: provider.commands.get(cmdId) });
+  }
+  providerCounts.commandReads = (providerCounts.commandReads ?? 0) + 1;
+  if (commandMode === "unknown") return new Response("Unavailable", { status: 503 });
+  const command = { ...provider.commands.get(cmdId) };
+  if (commandMode === "mismatched") command.id = "other";
+  if (commandMode === "foreign-live" || commandMode === "foreign-terminal") command.sessionId = "other-session";
+  if (url.searchParams.get("wait") === "true") {
+    providerCounts.commandWaits = (providerCounts.commandWaits ?? 0) + 1;
+    if (commandMode === "foreign-wait") command.sessionId = "other-session";
+    if (logMode === "healthy" && (commandMode === "live" || commandMode === "foreign-wait")) command.exitCode = 0;
+  }
+  return Response.json({ command });
 };
 
 test("accepted create with a lost response and a timed-out initial VM is adopted only once through its exact tagged lineage", async () => {
@@ -266,6 +319,9 @@ test("accepted create with a lost response and a timed-out initial VM is adopted
   assert.equal((await loadAdminMemory(first)).status, "unavailable");
   assert.equal(workspace().initialized, false);
   assert.equal(providerCounts.create, 1);
+  const legacy = workspace();
+  delete legacy.active.checkpoint.intent.retry;
+  records.set(ns().key, JSON.stringify(legacy));
   globalThis.revokedSandboxLogins.add(first.authId);
   end();
   const fresh = identity();
@@ -289,6 +345,7 @@ test("lost resume does not retry across Workflow deliveries and fresh authorized
   // Earlier intent records omitted this denormalized ID. The application must
   // verify the same predecessor through the retained parent snapshot.
   const older = workspace();
+  delete older.active.checkpoint.intent.retry;
   older.active.checkpoint.intent.baseline = provider.sessions.slice(0, -1).map(session => session.id);
   delete older.active.checkpoint.intent.previousSessionId;
   records.set(ns().key, JSON.stringify(older));
@@ -435,7 +492,7 @@ test("a missing committed memory file quarantines the lineage and repeated reque
   assert.match(load.notice, /differs from the committed/);
   const before = { ...providerCounts };
   assert.equal((await loadAdminMemory(identity())).status, "unavailable");
-  assert.equal((await saveAdminMemory(identity(), "new", preference("Week", "another value"))).status, "uncertain");
+  assert.equal((await saveAdminMemory(identity(), "new", preference("Week", "another value"))).status, "failed");
   assert.deepEqual(providerCounts, before);
   assert.equal(workspace().committed.memory.revision, 1);
   assert.match(workspace().active.blocked, /differs from the committed/);
@@ -751,7 +808,7 @@ test("an unsent retry restores prior 429 evidence and adopts its late session", 
   assert.equal(providerCounts.createWire, 1);
 });
 
-test("a lost retry-grant acknowledgement retains the original claim and adopts a late session", async () => {
+test("a lost retry-grant acknowledgement without readback or unsent proof holds even with a late session", async () => {
   const owner = identity();
   throttle.create = 1;
   onRateResponse = () => { onRateResponse = undefined; loseRetryGrant = true; };
@@ -761,9 +818,10 @@ test("a lost retry-grant acknowledgement retains the original claim and adopts a
   assert.equal(w.active.checkpoint.intent.retry.prior.status, "rate-limited");
   provider = { name: w.name, tags: { "shipshop-creation": w.creationMarker }, sessions: [], snapshots: [], commands: new Map() };
   begin(); end();
-  assert.equal((await loadAdminMemory(owner)).status, "empty");
+  assert.equal((await loadAdminMemory(owner)).status, "unavailable");
   assert.equal(providerCounts.createWire, 1);
-  assert.equal(receiptBook().find(receipt => receipt.operationId === original).outcome.output.status, "empty");
+  assert.equal(receiptBook().find(receipt => receipt.operationId === original).state, "queued");
+  assert.deepEqual(workspace(), w);
 });
 
 test("the workflow owns a 20-second 429 cooldown without duplicate SDK waits", { timeout: 2000 }, async t => {
@@ -800,4 +858,504 @@ test("an early timer wake rechecks the persisted cooldown instead of abandoning 
   await setImmediate();
   assert.equal((await loading).status, "empty");
   assert.equal(providerCounts.createWire, 2);
+});
+
+test("success is recorded under the exact grant before binding, including a lost CAS reply", async () => {
+  throttle.create = 1;
+  throttle.resume = 1;
+  const seen = [];
+  successCas = ({ active }) => {
+    const { intent, nameAcknowledgment, session } = active.checkpoint;
+    assert.equal(session, undefined);
+    assert.equal(nameAcknowledgment.attemptId, intent.effect);
+    assert.equal(nameAcknowledgment.token, active.effects[intent.effect]);
+    assert.equal(nameAcknowledgment.generation, active.generation);
+    assert.equal(nameAcknowledgment.session.id, current().id);
+    assert.equal(nameAcknowledgment.session.parent, current().sourceSnapshotId);
+    seen.push(intent.kind);
+    return "after";
+  };
+  onMutation = ({ active }) => {
+    if (active?.checkpoint.session && active.checkpoint.intent) {
+      assert.deepEqual(active.checkpoint.nameAcknowledgment?.session, active.checkpoint.session);
+    }
+  };
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.deepEqual(seen, ["create", "resume"]);
+  assert.equal(providerCounts.createWire, 2);
+  assert.equal(providerCounts.resumeWire, 2);
+});
+
+test("a successful replacement with no durable success acknowledgment cannot bind or recover", async () => {
+  throttle.create = 1;
+  successCas = () => "before";
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  const retained = workspace();
+  assert.equal(retained.active.checkpoint.nameAcknowledgment, undefined);
+  assert.equal(retained.active.checkpoint.session, undefined);
+  assert.equal(current().status, "running");
+  successCas = undefined;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 2);
+  assert.equal(providerCounts.stopWire, undefined);
+  assert.deepEqual(workspace(), retained);
+});
+
+for (const provenance of ["stored-session", "missing-prior", "missing-retry", "wrong-attempt", "wrong-grant", "wrong-generation", "wrong-session"]) {
+  test(`recovery holds a replacement with ${provenance} provenance`, async () => {
+    throttle.create = 1;
+    successCas = () => "before";
+    assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+    const retained = workspace();
+    const checkpoint = retained.active.checkpoint;
+    const { intent } = checkpoint;
+    checkpoint.session = { id: current().id };
+    if (provenance === "missing-prior") delete intent.retry.prior;
+    if (provenance === "missing-retry") delete intent.retry;
+    if (provenance.startsWith("wrong-")) {
+      checkpoint.nameAcknowledgment = {
+        attemptId: provenance === "wrong-attempt" ? "bootstrap-create" : intent.effect,
+        token: provenance === "wrong-grant" ? randomUUID() : retained.active.token,
+        generation: provenance === "wrong-generation" ? retained.generation - 1 : retained.generation,
+        session: { id: provenance === "wrong-session" ? "other-session" : current().id },
+      };
+    }
+    records.set(ns().key, JSON.stringify(retained));
+    assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+    assert.equal(providerCounts.createWire, 2);
+    assert.equal(providerCounts.stopWire, undefined);
+    assert.deepEqual(workspace(), retained);
+  });
+}
+
+test("two delayed verification successors cannot release the pending write across rollover", async () => {
+  const owner = identity();
+  throttle.verify = 3;
+  assert.equal((await saveAdminMemory(owner, "save", preference("Week", "ISO weeks"))).status, "uncertain");
+  const original = workspace().active;
+  const parent = original.checkpoint.intent.parent;
+  const gate = pausedAtWire(value => { pauseNamed = value; });
+  const replacement = loadAdminMemory(identity());
+  await gate.reached;
+  const retry = workspace().active.checkpoint.intent.retry;
+  assert.equal(retry.ordinal, 1);
+  assert.equal(retry.prior.ordinal, 3);
+  assert.notEqual(retry.batchId, retry.prior.batchId);
+  begin(parent);
+  end();
+  expireClaim();
+  const retained = workspace();
+  const counts = { ...providerCounts };
+  fail.resume = providerCounts.resume + 1;
+  try {
+    assert.equal((await executeAdminBash(identity(), "other", calculation)).status, "failed");
+    assert.deepEqual(providerCounts, counts);
+    assert.deepEqual(workspace(), retained);
+  } finally { gate.release(); }
+  assert.equal((await replacement).status, "unavailable");
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(workspace().generation, retained.generation);
+  assert.deepEqual(workspace().active.expectedSave, original.expectedSave);
+  assert.deepEqual(workspace().active.checkpoint, retained.active.checkpoint);
+  assert.equal(receiptBook().find(receipt => receipt.toolCallId === "save").state, "queued");
+  assert.equal(providerCounts.resumeWire, counts.resumeWire);
+  assert.equal(providerCounts.write, 1);
+});
+
+test("a proven-unsent replacement restores the prior absolute 429 deadline", async () => {
+  const owner = identity();
+  throttle.create = 1;
+  let prior;
+  onMutation = ({ active }) => {
+    const retry = active?.checkpoint.intent?.retry;
+    if (retry?.prior && !retry.status) {
+      onMutation = undefined;
+      prior = retry.prior;
+      globalThis.revokedSandboxLogins.add(owner.authId);
+    }
+  };
+  await assert.rejects(loadAdminMemory(owner), /sign-in/);
+  const original = workspace();
+  const laterDeadline = Date.now() + 21_000;
+  original.active.checkpoint.intent.retry.prior.retryAt = laterDeadline;
+  records.set(ns().key, JSON.stringify(original));
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.deepEqual(workspace().active.checkpoint.intent.retry, { ...prior, retryAt: laterDeadline });
+  assert.equal(providerCounts.createWire, 1);
+});
+
+test("quarantine records a failed caller receipt while retaining the original claim", async () => {
+  await saveAdminMemory(identity(), "save", preference("Week", "ISO weeks"));
+  provider.snapshots.at(-1).file = null;
+  await loadAdminMemory(identity());
+  const retained = workspace();
+  const owner = identity();
+  assert.equal((await executeAdminBash(owner, "blocked", calculation)).status, "failed");
+  const read = await getAdminOperationRead(owner, owner.assistantId, "blocked");
+  assert.equal(read.operation.status, "failed");
+  assert.equal(read.terminal, true);
+  assert.equal(read.activeClaim, false);
+  assert.deepEqual(workspace(), retained);
+  assert.equal(providerCounts.launch, undefined);
+});
+
+test("legacy queued status projects only with a terminal hint and no matching claim", async () => {
+  const owner = identity();
+  fail.create = 1;
+  assert.equal((await executeAdminBash(owner, "old", calculation)).status, "uncertain");
+  const matching = await getAdminOperationRead(owner, owner.assistantId, "old", true);
+  assert.equal(matching.terminal, false);
+  assert.equal(matching.activeClaim, true);
+  assert.equal(matching.operation.status, "uncertain");
+  const stored = workspace();
+  delete stored.active;
+  records.set(ns().key, JSON.stringify(stored));
+  const bookKey = [...records.keys()].find(key => key.includes(":turn:"));
+  const legacy = JSON.parse(records.get(bookKey));
+  delete legacy.receipts[0].admission;
+  records.set(bookKey, JSON.stringify(legacy));
+  const before = records.get(bookKey);
+  assert.equal((await getAdminOperationRead(owner, owner.assistantId, "old")).operation.status, "queued");
+  const orphaned = await getAdminOperationRead(owner, owner.assistantId, "old", true);
+  assert.equal(orphaned.terminal, true);
+  assert.equal(orphaned.activeClaim, false);
+  assert.equal(orphaned.operation.status, "uncertain");
+  assert.equal(records.get(bookKey), before);
+  assert.equal(await getAdminOperationRead(owner, owner.assistantId, "missing", true), undefined);
+});
+
+for (const [logs, state, status, kills, cleanups] of [
+  ["healthy", "terminal", "completed", 0, 1],
+  ["healthy", "live", "completed", 0, 1],
+  ["outage", "terminal", "failed", 0, 1],
+  ["large-outage", "terminal", "failed", 0, 1],
+  ["raw-limit", "terminal", "failed", 0, 1],
+  ["retained-limit", "terminal", "failed", 0, 1],
+  ["outage", "live", "failed", 1, 1],
+  ["raw-limit", "live", "failed", 1, 1],
+  ["outage", "unknown", "uncertain", 0, 0],
+  ["raw-limit", "unknown", "uncertain", 0, 0],
+  ["outage", "mismatched", "uncertain", 0, 0],
+  ["outage", "foreign-live", "uncertain", 0, 0],
+  ["healthy", "foreign-terminal", "uncertain", 0, 0],
+  ["healthy", "foreign-wait", "uncertain", 0, 0],
+]) {
+  test(`command log collection handles ${logs} with a ${state} pinned command`, async () => {
+    const owner = identity();
+    await loadAdminMemory(owner);
+    const stops = providerCounts.stopWire;
+    commandMode = state;
+    logMode = logs;
+    const result = await executeAdminBash(owner, "command", calculation);
+    assert.equal(providerCounts.kill ?? 0, kills);
+    assert.equal(providerCounts.cleanup ?? 0, cleanups);
+    if (state.startsWith("foreign")) {
+      assert.equal(providerCounts.commandWaits ?? 0, state === "foreign-wait" ? 1 : 0);
+    }
+    assert.equal(result.status, status, result.message);
+    assert.equal(result.verified, false);
+    assert.ok(providerCounts.commandReads > 0);
+    const read = await getAdminOperationRead(owner, owner.assistantId, "command");
+    assert.equal(read.terminal, status !== "uncertain");
+    assert.equal(read.operation.truncated, logs.endsWith("-limit"));
+    if (logs.endsWith("outage")) assert.match(result.message, /logs could not be collected/i);
+    if (logs === "large-outage") {
+      assert.equal(result.truncated, false);
+      assert.equal(read.operation.stdout, "");
+      assert.equal(read.operation.stderr, "");
+      assert.equal(read.operation.report, undefined);
+    }
+    if (logs.endsWith("-limit")) assert.match(result.message, /collection limit/i);
+    if (state === "terminal") assert.equal(read.operation.exitCode, 0);
+    if (status === "uncertain") {
+      assert.equal(read.operation.exitCode, null);
+      assert.equal(providerCounts.stopWire, stops);
+    }
+    assert.ok(Buffer.byteLength(read.operation.stdout) <= 16 * 1024);
+  });
+}
+
+test("a durable replacement acknowledgment survives missing immediate readback and enables exact takeover", async () => {
+  throttle.create = 1;
+  successCas = ({ active }) => {
+    assert.equal(active.checkpoint.session, undefined);
+    refundGrantReadback = true;
+    return "after";
+  };
+  const owner = identity();
+  assert.equal((await loadAdminMemory(owner)).status, "unavailable");
+  const retained = workspace().active;
+  assert.equal(retained.checkpoint.session, undefined);
+  assert.equal(retained.checkpoint.nameAcknowledgment.session.id, current().id);
+  assert.equal(providerCounts.createWire, 2);
+  successCas = undefined;
+  // Even a well-formed proof cannot bind a different current session.
+  const acknowledged = current();
+  end();
+  begin();
+  const count = providerCounts.stopWire;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(workspace().active.generation, retained.generation);
+  assert.equal(providerCounts.stopWire, count);
+  provider.sessions.pop();
+  assert.equal(current(), acknowledged);
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.createWire, 2);
+});
+
+for (const race of ["admission", "input", "operation-id", "lost-ack"]) {
+  test(`caller settlement rereads a concurrent ${race} at the receipt CAS`, async () => {
+    throttle.create = 1;
+    onRateResponse = () => { onRateResponse = undefined; loseRetryGrant = true; };
+    await loadAdminMemory(identity());
+    const retained = workspace();
+    const owner = identity();
+    let attempts = 0;
+    beforeCas = ({ key, bookKey, previous, previousBook, nextBook }) => {
+      if (!nextBook || !JSON.parse(nextBook).receipts.some(receipt => receipt.state === "terminal")) return;
+      const waiting = JSON.parse(previousBook);
+      const op = waiting.receipts[0];
+      assert.equal(op.owner.id, owner.id);
+      assert.equal(op.admission, "waiting");
+      attempts++;
+      if (race === "lost-ack") {
+        records.set(bookKey, nextBook);
+        throw Error("Receipt CAS stored but its reply was lost");
+      }
+      if (race === "admission") {
+        const admitted = JSON.parse(previous);
+        op.admission = "claimed";
+        admitted.active = { ...admitted.active, op, token: randomUUID(), generation: ++admitted.generation,
+          yielded: false, effects: {}, checkpoint: { phase: "bootstrap" } };
+        records.set(key, JSON.stringify(admitted));
+      } else if (race === "input") {
+        op.inputDigest = "f".repeat(64);
+      } else {
+        op.operationId = "f".repeat(64);
+      }
+      records.set(bookKey, JSON.stringify(waiting));
+    };
+    const result = await executeAdminBash(owner, "waiting", calculation);
+    assert.equal(result.status, race === "lost-ack" ? "failed" : "uncertain");
+    assert.equal(attempts, 1);
+    const receipt = receiptBook().find(row => row.toolCallId === "waiting");
+    assert.equal(receipt.state, race === "lost-ack" ? "terminal" : "queued");
+    if (race === "admission") {
+      const read = await getAdminOperationRead(owner, owner.assistantId, "waiting", true);
+      assert.equal(read.activeClaim, true);
+      assert.equal(read.terminal, false);
+      assert.equal(read.operation.status, "running");
+    } else {
+      assert.deepEqual(workspace(), retained);
+    }
+    assert.equal(providerCounts.launch, undefined);
+  });
+}
+
+test("wait expiry terminally fails only the positively unadmitted caller", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const gate = pausedAtWire(value => { pauseNamed = value; });
+  const first = loadAdminMemory(identity());
+  await gate.reached;
+  const retained = workspace();
+  const owner = identity();
+  onRead = key => {
+    if (key.includes(":turn:")) {
+      onRead = undefined;
+      t.mock.timers.tick(60_001);
+    }
+  };
+  try {
+    const result = await executeAdminBash(owner, "waiting", calculation);
+    assert.equal(result.status, "failed");
+    assert.match(result.message, /busy/);
+    assert.equal((await getAdminOperationRead(owner, owner.assistantId, "waiting")).terminal, true);
+    assert.equal(providerCounts.launch, undefined);
+    assert.deepEqual(workspace(), retained);
+  } finally { gate.release(); }
+  assert.equal((await first).status, "empty");
+});
+
+test("a legacy queued receipt without non-admission proof is left intact on exit", async () => {
+  throttle.create = 1;
+  onRateResponse = () => { onRateResponse = undefined; loseRetryGrant = true; };
+  await loadAdminMemory(identity());
+  const owner = identity();
+  onMutation = () => {
+    const found = [...records.entries()].find(([, value]) =>
+      JSON.parse(value).receipts?.some(receipt => receipt.toolCallId === "legacy"));
+    if (found) {
+      onMutation = undefined;
+      const [key, raw] = found;
+      const book = JSON.parse(raw);
+      delete book.receipts[0].admission;
+      records.set(key, JSON.stringify(book));
+    }
+  };
+  assert.equal((await executeAdminBash(owner, "legacy", calculation)).status, "uncertain");
+  const legacy = receiptBook().find(receipt => receipt.toolCallId === "legacy");
+  assert.equal(legacy.state, "queued");
+  assert.equal(legacy.outcome, undefined);
+  assert.equal((await getAdminOperationRead(owner, owner.assistantId, "legacy", true)).terminal, true);
+});
+
+test("a log outage retains uncertain evidence until the pinned command exit can be read", async () => {
+  const owner = identity();
+  await loadAdminMemory(owner);
+  commandMode = "unknown";
+  logMode = "outage";
+  const result = await executeAdminBash(owner, "command", calculation);
+  assert.equal(result.status, "uncertain");
+  const before = providerCounts.stopWire;
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.stopWire, before);
+  assert.equal(providerCounts.kill, undefined);
+  commandMode = "foreign-live";
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.stopWire, before);
+  assert.equal(providerCounts.kill, undefined);
+  commandMode = "terminal";
+  provider.commands.get("detached").exitCode = 0;
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  const read = await getAdminOperationRead(owner, owner.assistantId, "command");
+  assert.equal(read.terminal, true);
+  assert.equal(read.operation.status, "failed");
+  assert.equal(read.operation.exitCode, 0);
+  assert.match(read.operation.message, /logs could not be collected/i);
+  assert.equal(providerCounts.kill, undefined);
+});
+
+test("a stopped session still supplies the exact command exit after a log outage", async () => {
+  const owner = identity();
+  await loadAdminMemory(owner);
+  commandMode = "unknown";
+  logMode = "outage";
+  assert.equal((await executeAdminBash(owner, "command", calculation)).status, "uncertain");
+  end();
+  commandMode = "terminal";
+  provider.commands.get("detached").exitCode = 0;
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  const read = await getAdminOperationRead(owner, owner.assistantId, "command");
+  assert.equal(read.terminal, true);
+  assert.equal(read.operation.status, "failed");
+  assert.equal(read.operation.exitCode, 0);
+  assert.match(read.operation.message, /logs could not be collected/i);
+  assert.equal(providerCounts.kill, undefined);
+});
+
+test("healthy logs and a stopped session recover without an available command exit", async () => {
+  const owner = identity();
+  await loadAdminMemory(owner);
+  commandMode = "unknown";
+  assert.equal((await executeAdminBash(owner, "command", calculation)).status, "uncertain");
+  end();
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  const read = await getAdminOperationRead(owner, owner.assistantId, "command");
+  assert.equal(read.terminal, true);
+  assert.equal(read.operation.status, "uncertain");
+  assert.equal(read.operation.exitCode, null);
+  assert.equal(read.operation.stdout, "42\n");
+  assert.equal(providerCounts.kill, undefined);
+  assert.equal(workspace().active, undefined);
+});
+
+test("an interrupted stream retains bounded output and cannot verify a complete-looking report", async () => {
+  const owner = identity();
+  await loadAdminMemory(owner);
+  const [key, raw] = [...records.entries()].find(([key]) => key.includes(":turn:"));
+  const book = JSON.parse(raw);
+  const artifacts = ["returns", "sales"].map((sourceKind, index) => ({
+    sourceKind, artifactId: `analysis_${String(index).repeat(64)}`, digest: String(index).repeat(64),
+  }));
+  for (const artifact of artifacts) {
+    const toolCallId = artifact.sourceKind;
+    book.receipts.push({ kind: "stage", owner, toolCallId, operationId: operationIdFor(owner, toolCallId),
+      inputDigest: artifact.digest, state: "terminal", createdAt: now(),
+      input: { ...artifact, bytes: 1, expiresAt: now() + 60_000 },
+      outcome: { kind: "stage", output: { artifactId: artifact.artifactId } },
+    });
+  }
+  records.set(key, JSON.stringify(book));
+  const request = { kind: "return-rate" };
+  const report = {
+    schemaVersion: 1, request, helperVersion: "return-rate@1", sourceCurrency: "USD", totalRowCount: 0,
+    sources: artifacts.map(artifact => ({ ...artifact, responseWindow: null,
+      coverage: { fetchedCount: 0, state: "complete", reasons: [] } })),
+    coverage: { state: "complete", reasons: [] },
+    selection: { status: "completed", decision: "approved", timestamp: "createdAt" },
+    measure: "Return units per unit sold in the reporting window", outcome: "calculated", counts: {}, rows: [],
+  };
+  reportLog = JSON.stringify(report);
+  const input = { mode: "report", reportKind: request.kind, description: "Return rate",
+    artifactIds: artifacts.map(artifact => artifact.artifactId) };
+  const complete = await executeAdminBash(owner, "complete-report", input);
+  assert.equal(complete.status, "completed", complete.message);
+  assert.equal(complete.verified, true);
+  logMode = "interrupted";
+  const failed = await executeAdminBash(owner, "interrupted-report", input);
+  assert.equal(failed.status, "failed", failed.message);
+  const read = await getAdminOperationRead(owner, owner.assistantId, "interrupted-report");
+  assert.equal(read.terminal, true);
+  assert.equal(read.operation.exitCode, 0);
+  assert.equal(read.operation.report, undefined);
+  assert.equal(read.operation.stdout, reportLog);
+  assert.equal(read.operation.truncated, false);
+  assert.match(read.operation.message, /logs could not be collected/i);
+  assert.equal(providerCounts.kill, undefined);
+});
+
+test("an incomplete replacement 429 cannot authorize the third named dispatch", async () => {
+  throttle.create = 2;
+  onRateResponse = () => { throttle.truncated = providerCounts.createWire === 2; };
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  const retained = workspace();
+  const retry = retained.active.checkpoint.intent.retry;
+  assert.equal(retry.ordinal, 2);
+  assert.equal(retry.status, undefined);
+  assert.equal(retry.prior.status, "rate-limited");
+  provider = { name: retained.name, tags: { "shipshop-creation": retained.creationMarker }, sessions: [], snapshots: [], commands: new Map() };
+  begin();
+  end();
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 2);
+  assert.deepEqual(workspace(), retained);
+});
+
+test("a durable 429 waits for a fresh operation budget before another dispatch", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  throttle.create = 1;
+  onRateResponse = () => {
+    onRateResponse = undefined;
+    t.mock.timers.tick(175_500);
+  };
+  assert.equal((await loadAdminMemory(identity())).status, "unavailable");
+  assert.equal(providerCounts.createWire, 1);
+  const retry = workspace().active.checkpoint.intent.retry;
+  assert.equal(retry.retryAt, Date.now() + 1);
+  t.mock.timers.tick(1);
+  assert.equal((await loadAdminMemory(identity())).status, "empty");
+  assert.equal(providerCounts.createWire, 2);
+});
+
+test("a legacy receipt disappearing during quarantine does not become proof of non-admission", async () => {
+  await saveAdminMemory(identity(), "save", preference("Week", "ISO weeks"));
+  provider.snapshots.at(-1).file = null;
+  await loadAdminMemory(identity());
+  const owner = identity();
+  assert.equal((await executeAdminBash(owner, "legacy", calculation)).status, "failed");
+  const [key, raw] = [...records.entries()].find(([, value]) =>
+    JSON.parse(value).receipts?.some(receipt => receipt.toolCallId === "legacy"));
+  const book = JSON.parse(raw);
+  book.receipts[0].state = "queued";
+  delete book.receipts[0].admission;
+  delete book.receipts[0].outcome;
+  records.set(key, JSON.stringify(book));
+  let reads = 0;
+  onRead = reading => {
+    if (reading === key && ++reads === 2) records.delete(key);
+  };
+  assert.equal((await executeAdminBash(owner, "legacy", calculation)).status, "uncertain");
+  assert.equal(records.has(key), false);
+  assert.equal(providerCounts.launch, undefined);
 });

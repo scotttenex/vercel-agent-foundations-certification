@@ -20,10 +20,8 @@ registerHooks({ resolve(specifier, context, next) {
     export const getWritable = () => r.modelWritable;
     export const getWorkflowMetadata = () => ({ workflowRunId: r.modelRunId });
   `);
-  if (specifier === "./admin-model" && context.parentURL === new URL("lib/admin-agent.ts", root).href) return source(`
-    export class AdminModel {
-      constructor() { return globalThis.adminRecoveryFixture.model; }
-    }
+  if (specifier === "ai" && context.parentURL === new URL("lib/admin-model.ts", root).href) return source(`
+    export const gateway = () => globalThis.adminRecoveryFixture.model;
   `);
   if (specifier === "workflow/api") return source(`
     const r = globalThis.adminRecoveryFixture;
@@ -208,6 +206,83 @@ test("a committed ledger receipt survives a missing stream tail and reload is id
   assert.equal(runtime.starts.length, 1);
 });
 
+for (const ledger of ["restored receipt", "empty", "uncertain recorded result"]) {
+  test(`a missing stream tail waits for the ledger before finalizing with ${ledger}`, async () => {
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const { context, receipt } = await startMemoryTurn(session, ref, 2);
+    const old = { status: "loaded", context: "Use fiscal weeks.", revision: 1 };
+    await sessions.checkpointAdminConversationMemory(context, old);
+    if (ledger !== "empty") runtime.receipts.set(context.assistantId, [receipt]);
+    if (ledger === "uncertain recorded result") {
+      await recordAdminToolOutput(context, "save", { ...receipt.output, status: "uncertain", revision: undefined });
+    }
+    runtime.tail = 0;
+    runtime.receiptFailure = true;
+    await denied(await request(sessionPath(session.id)), 503);
+    const active = await sessions.readAdminSession(ref);
+    assert.equal(active.activeMessageId, context.messageId);
+    assert.equal(active.turns[context.messageId].state, "running");
+    assert.equal(active.messages.length, 1);
+    await assert.rejects(sessions.reserveAdminTurn(ref, active.revision, user("follow")), { status: 409 });
+
+    runtime.receiptFailure = false;
+    runtime.beforeConversationCompare = async proposed => {
+      if (!proposed.activeMessageId && ledger !== "empty") {
+        assert.equal(proposed.memoryRequiredRevision, receipt.output.revision);
+        assert.deepEqual(proposed.messages.at(-1).parts[0].output, receipt.output);
+      }
+    };
+    const saved = await restore(session);
+    runtime.beforeConversationCompare = undefined;
+    assert.equal(saved.activeTurn, undefined);
+    assert.equal(saved.lastTurnState, "failed");
+    if (ledger === "empty") {
+      assert.equal(saved.messages.at(-1).parts[0].state, "input-available");
+      runtime.receipts.set(context.assistantId, [receipt]);
+    }
+    const repaired = await restore(session);
+    assert.equal(repaired.messages.at(-1).id, context.assistantId);
+    assert.deepEqual(repaired.messages.at(-1).parts[0].output, receipt.output);
+    const canonical = await sessions.readAdminSession(ref);
+    assert.equal(canonical.memoryRequiredRevision, 2);
+    const follow = await sessions.reserveAdminTurn(ref, canonical.revision, user("follow"));
+    assert.equal(follow.turns.follow.memoryRequiredRevision, 2);
+    runtime.tail = undefined;
+    const fresh = { status: "loaded", context: "Use calendar weeks.", revision: 2 };
+    runtime.loadMemory = async () => fresh;
+    const prompts = await runModelTurn(follow, "follow", [modelReply("Done.")]);
+    assert.deepEqual(promptMemory(prompts[0]), fresh);
+  });
+}
+
+test("a truncated reply can keep a recorded command result during a ledger outage", async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  runtime.parts = [];
+  runtime.state = "failed";
+  const reserved = await sessions.reserveAdminTurn(ref, session.revision, user());
+  const run = await ensureAdminRun(reserved, reserved.turns.ask);
+  const context = { ...runtime.starts.at(-1).context, runId: run.runId };
+  const input = { mode: "script", description: "Fixture", artifactIds: [], script: "printf 3" };
+  const output = { operationId: operationIdFor(context, "bash"), assistantId: context.assistantId, toolCallId: "bash",
+    status: "completed", exitCode: 0, stdout: "3", stderr: "", truncated: false, verified: false };
+  await acceptAdminToolInput(context, "bash", "bash", input);
+  await reserveAdminToolOutput(context, "bash", 3072);
+  runtime.tail = 0;
+  runtime.receiptFailure = true;
+  await denied(await request(sessionPath(session.id)), 503);
+
+  await recordAdminToolOutput(context, "bash", output);
+  const saved = await restore(session);
+  assert.equal(saved.activeTurn, undefined);
+  assert.deepEqual(saved.messages.at(-1).parts[0], {
+    type: "tool-bash", toolCallId: "bash", input, state: "output-available", output,
+  });
+});
+
 for (const ledger of ["bound receipt", "empty", "invalid receipts", "unavailable"]) {
   test(`a terminal advertised-prefix timeout handles a ledger read with ${ledger}`, { timeout: 2000 }, async t => {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
@@ -249,6 +324,67 @@ for (const ledger of ["bound receipt", "empty", "invalid receipts", "unavailable
     assert.deepEqual(repaired.interruptedAssistantIds, [context.assistantId]);
     assert.equal(runtime.starts.length, 1);
   });
+}
+
+for (const legacy of [false, true]) {
+test(`timeout recovery preserves a confirmed redacted save receipt and revision (legacy=${legacy})`, { timeout: 2000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref);
+  await recordAdminToolOutput(context, "save", receipt.output);
+  if (legacy) {
+    const [key, raw] = [...records].find(([, raw]) => JSON.parse(raw).id === session.id);
+    const stored = JSON.parse(raw);
+    stored.toolBudget.calls[0].input = { key: "rejected-memory", kind: "context", text: "Sensitive content was not saved." };
+    records.set(key, JSON.stringify(stored));
+  } else {
+    await reserveAdminToolOutput(context, "save", 1024, { input: receipt.input, sensitive: true });
+    runtime.receipts.set(context.assistantId, [receipt]);
+  }
+  runtime.open = true;
+  runtime.tail = 0;
+  const pending = request(sessionPath(session.id));
+  await setImmediate();
+  t.mock.timers.tick(5000);
+  const saved = await json(await pending);
+  const part = saved.messages.at(-1).parts[0];
+  assert.equal(part.state, "output-available");
+  assert.equal(part.output.status, "saved");
+  assert.equal(part.output.revision, 1);
+  assert.equal(part.output.key, "[redacted]");
+  assert.equal(part.input.key, "rejected-memory");
+  assert.equal((await sessions.readAdminSession(ref)).memoryRequiredRevision, 1);
+  assert.deepEqual(await restore(session), saved);
+});
+}
+
+for (const late of [false, true]) {
+test(`confirmed ledger saves supersede redacted rejection without disclosing input (late=${late})`, async () => {
+  const session = await create();
+  const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+  const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+  const { context, receipt } = await startMemoryTurn(session, ref);
+  await reserveAdminToolOutput(context, "save", 1024, { input: receipt.input, sensitive: true });
+  await recordAdminToolOutput(context, "save", { ...receipt.output, status: "failed", revision: undefined,
+    key: undefined, message: "Save rejected on redelivery." });
+  runtime.tail = 0;
+  if (!late) runtime.receipts.set(context.assistantId, [receipt]);
+  const initial = await restore(session);
+  assert.equal(initial.messages.at(-1).parts[0].output.status, late ? "failed" : "saved");
+  runtime.receipts.set(context.assistantId, [receipt]);
+  const saved = await restore(session);
+  const part = saved.messages.at(-1).parts[0];
+  assert.equal(part.state, "output-available");
+  assert.equal(part.output.status, "saved");
+  assert.equal(part.output.revision, 1);
+  assert.equal(part.output.key, "[redacted]");
+  assert.equal(part.input.key, "rejected-memory");
+  assert.equal((await sessions.readAdminSession(ref)).memoryRequiredRevision, 1);
+  assert.deepEqual(await restore(session), saved);
+  assert.equal(runtime.starts.length, 1);
+});
 }
 
 test("a running workflow needs explicit producer completion before timeout salvage", { timeout: 2000 }, async t => {
@@ -528,6 +664,76 @@ test("a redelivered unavailable preload stays pinned until the next turn retries
   assert.deepEqual(promptMemory(followPrompts[0]), empty);
   assert.deepEqual(loads, ["run-1", "run-2"]);
 });
+
+for (const [refresh, redelivered] of [["same run", false], ["foreign revision", true], ["unavailable refresh", true]]) {
+  test(`the first Gateway prompt stays pinned through ${redelivered ? "redelivery" : "initial delivery"} with a ${refresh} save refresh`, async () => {
+    const session = await create();
+    const owner = await auth.requireAdminSession(new Request(base, { headers: { cookie: "admin_auth=" + token } }));
+    const ref = { id: session.id, authId: owner.id, ownerHash: owner.ownerHash };
+    const { context: prior, receipt: priorReceipt } = await startMemoryTurn(session, ref, 2);
+    const selected = { status: "loaded", context: "Use fiscal weeks.", revision: 1 };
+    await sessions.checkpointAdminConversationMemory(prior, selected);
+    await finalizeAdminTurn(prior, true);
+    const saved = await sessions.readAdminSession(ref);
+    const next = await sessions.reserveAdminTurn(ref, saved.revision, user("next", "Remember to use calendar weeks."));
+    const delayed = { status: "loaded", context: "Avoid monthly rollups.", revision: 2 };
+    const confirmed = { status: "loaded", context: "Use calendar weeks.", revision: 3 };
+    const foreign = { status: "loaded", context: "Use a quarter-to-date view.", revision: 4 };
+    const loaded = refresh === "same run" ? confirmed : foreign;
+    runtime.saveMemory = async (context, toolCallId, input) => ({
+      operationId: operationIdFor(context, toolCallId), assistantId: context.assistantId, toolCallId,
+      status: "saved", revision: confirmed.revision, key: input.key,
+    });
+    runtime.loadMemory = async (_context, refreshId) => {
+      assert.equal(refreshId, "$memory-refresh:save");
+      if (refresh === "unavailable refresh") throw new Error("Receipt refresh temporarily unavailable.");
+      return loaded;
+    };
+    let advanced = false;
+    const advancePriorRefresh = async () => {
+      runtime.receipts.set(prior.assistantId, [priorReceipt]);
+      await sessions.recordAdminMemorySave(prior, "save", priorReceipt.output, delayed);
+      advanced = true;
+    };
+    const prompts = await runModelTurn(next, "next", [[{
+      type: "tool-call", toolCallId: "save", toolName: "saveMemory",
+      input: JSON.stringify({ key: "period", kind: "correction", text: confirmed.context }),
+    }], modelReply("Saved.")], {
+      async beforeFlow(context) {
+        if (redelivered) {
+          assert.deepEqual(await sessions.checkpointAdminConversationMemory(context), selected);
+          await advancePriorRefresh();
+          assert.deepEqual(await sessions.checkpointAdminConversationMemory(context), selected);
+        } else {
+          runtime.onAuthReply = async () => {
+            const snapshot = await sessions.readAdminSession(ref);
+            if (!snapshot.turns.next.preloadMemory) return;
+            runtime.onAuthReply = undefined;
+            await advancePriorRefresh();
+          };
+        }
+      },
+    });
+    assert.equal(advanced, true);
+    assert.deepEqual(promptMemory(prompts[0]), selected);
+    const correction = promptMemory(prompts[1]);
+    if (refresh === "same run") assert.deepEqual(correction, confirmed);
+    else {
+      assert.equal(correction.status, "unavailable");
+      assert.equal(correction.revision, confirmed.revision);
+      assert.equal(correction.context, "");
+    }
+    const final = await sessions.readAdminSession(ref);
+    const future = refresh === "unavailable refresh" ? confirmed : loaded;
+    if (refresh === "unavailable refresh") {
+      assert.deepEqual(final.memory, correction);
+      runtime.loadMemory = async () => future;
+    } else assert.deepEqual(final.memory, future);
+    const follow = await sessions.reserveAdminTurn(ref, final.revision, user("follow"));
+    const followPrompts = await runModelTurn(follow, "follow", [modelReply("Done.")]);
+    assert.deepEqual(promptMemory(followPrompts[0]), future);
+  });
+}
 
 function modelReply(text) {
   return [

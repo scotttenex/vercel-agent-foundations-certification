@@ -12,7 +12,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier === "server-only") return source("");
   if (specifier === "next/headers") return source("export function cookies(){ throw Error('unexpected cookie read') }");
   if ((context.parentURL === flowURL || context.parentURL === agentURL) && specifier.endsWith("admin-session")) return source(`
-    export async function readAdminConversationMemory() { return globalThis.adminFlowFixture.memory; }
+    export async function readAdminRunMemory() { return globalThis.adminFlowFixture.correction; }
     export async function checkpointAdminConversationMemory(context, value) {
       const r = globalThis.adminFlowFixture;
       r.preloads.push({ context, value });
@@ -35,7 +35,7 @@ registerHooks({ resolve(specifier, context, next) {
   `);
   if (specifier === "./admin-tool-budget") return source(`
     export class AdminToolBudgetError extends Error {}
-    export const acceptAdminToolInput=async()=>{}, reserveAdminToolOutput=async()=>{}, recordAdminToolOutput=async()=>{};
+    export const acceptAdminToolInput=async()=>{}, reserveAdminToolOutput=async()=>{}, recordAdminToolOutput=async(_c,_id,output)=>output;
   `);
   if (context.parentURL === flowURL) {
     if (specifier === "workflow") return source(`
@@ -86,7 +86,7 @@ beforeEach(() => {
     result: { messages: [], steps: Array(2), finishReason: "stop" },
     metadataError: false, events: [],
     models: 0, storeReads: 0, revoked: false, revokeAfter: Infinity, outage: false,
-    memory: undefined, memoryLoads: 0, preloads: [], loadedMemory: {status:"empty",context:""},
+    memory: undefined, correction: undefined, memoryLoads: 0, preloads: [], loadedMemory: {status:"empty",context:""},
     async stream(input) {
       this.input = input;
       for (let step = 0; step < 2; step++) {
@@ -128,12 +128,12 @@ test("the admin-only registry is serialized and bounded to twelve steps with mem
   assert.equal(input.writable, runtime.writable);
   assert.ok(!JSON.stringify([settings.instructions, input.messages]).includes(context.ownerHash));
   assert.ok(!JSON.stringify([settings.instructions, input.messages]).includes(context.authId));
-  assert.deepEqual([runtime.authReads, runtime.models, runtime.storeReads], [8, 2, 1]);
+  assert.deepEqual([runtime.authReads, runtime.models, runtime.storeReads], [7, 2, 1]);
   assert.deepEqual(runtime.writes, [{ context: turn, failed: false }]);
 });
 
 for (const [point, authReads, models, storeReads] of [
-  ["before the first model", 0, 0, 0], ["before a tool", 3, 1, 0], ["between model calls", 6, 1, 1],
+  ["before the first model", 0, 0, 0], ["before a tool", 2, 1, 0], ["between model calls", 5, 1, 1],
 ]) {
   test(`logout ${point} stops execution and finalizes once`, async () => {
     runtime.revokeAfter = authReads;

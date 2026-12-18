@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 const rawLogLimit = 64 * 1024;
-const effectResponseLimit = 256 * 1024;
+const responseLimit = 256 * 1024;
 
 export class SandboxOutputLimit extends Error {
   constructor() { super("Sandbox log limit reached."); }
@@ -73,7 +73,7 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
         let bytes = 0;
         const bounded = original.body && boundedBody(original.body, size => {
           bytes += size;
-          if (bytes > effectResponseLimit) throw new Error("Sandbox effect response exceeded its limit.");
+          if (bytes > responseLimit) throw new Error("Sandbox effect response exceeded its limit.");
         });
         const responseBody = bounded && await responseWithBody(original, bounded).arrayBuffer();
         // This is a retry assumption matching the SDK, not proof of no effect.
@@ -91,7 +91,14 @@ export function createSandboxTransport(send: typeof fetch = globalThis.fetch) {
       return responseWithBody(response.original, response.body);
     }
     const response = await dispatch();
-    if (!response.body || !url.pathname.endsWith("/logs")) return response;
+    if (!response.body) return response;
+    if (!response.ok || !url.pathname.endsWith("/logs")) {
+      let bytes = 0;
+      return responseWithBody(response, boundedBody(response.body, size => {
+        bytes += size;
+        if (bytes > responseLimit) throw new Error("Sandbox response exceeded its limit.");
+      }));
+    }
     return responseWithBody(response, boundedBody(response.body, size => {
       rawBytes += size;
       if (rawBytes > rawLogLimit) {

@@ -125,3 +125,10 @@ If the checkout has a `node_modules` symlink into another checkout, replace that
 - Complete the AI SDK, Workflow Foundations and Sandbox Academy courses, then submit from the certification project page. These account steps are separate from engineering verification.
 
 Rolling back code does not roll back persistent memory or completed return effects. Preserve the named workspace and its lineage; do not combine a code rollback with deletion or replacement of its Redis coordination records.
+
+
+## PR #7 regression checks
+
+Run `node scripts/check-admin-results-browser.mjs` for the local Chromium fixture (Google Chrome required). It bundles the actual result component with the already installed Next compiler, uses synthetic HTTP responses, and checks report keyboard navigation and operation polling. It does not contact store or model services.
+
+Run `node --env-file=.env.local scripts/smoke-admin-memory-recovery.mjs` for a separate, randomly named Development fixture. Stop any other Next development server in this checkout first. This uses the linked project's real Gateway, Workflow, Redis and Sandbox services, so service usage applies. It writes one synthetic preference in its isolated workspace, disconnects/reconnects the same run, and checks new-conversation recall. Store calls are routed to a local fixture and counted; successful execution requires zero store reads or writes. It never selects the application's normal memory workspace or resets existing state. Refresh local OIDC with `vercel env pull .env.local` before running if needed. The script prints sanitized evidence and leaves its disposable checkpoint for inspection.

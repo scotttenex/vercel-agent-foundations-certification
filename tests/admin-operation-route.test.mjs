@@ -43,8 +43,8 @@ beforeEach(async () => {
   records.clear();
   calls.length = 0;
   globalThis.adminOperationTest = {
-    readOperation(context, assistantId, call) {
-      calls.push(["operation", context, assistantId, call]);
+    readOperation(context, assistantId, call, canonicalTerminal) {
+      calls.push(["operation", context, assistantId, call, canonicalTerminal]);
       const detail = operation(context, assistantId, call);
       return detail && { operation: detail, terminal: terminal(assistantId) };
     },
@@ -106,7 +106,7 @@ test("status authorizes the request and uses the matching canonical historical t
   assert.deepEqual(calls[2], ["operation", {
     id: conversation.id, authId: owner.id, ownerHash: owner.ownerHash,
     messageId: oldTurn.messageId, assistantId: oldTurn.assistantId, runId: oldTurn.runId,
-  }, oldTurn.assistantId, toolCallId]);
+  }, oldTurn.assistantId, toolCallId, true]);
   const second = await route.GET(request({ assistantId: currentTurn.assistantId }));
   assert.equal(lifecycle(second), "pending");
   const { operation: next } = await second.json();
@@ -162,16 +162,33 @@ test("missing auth, cross-origin requests and foreign conversations or assistant
   assert.ok(calls.every(([kind]) => kind === "auth" || kind === "session"));
 });
 
-test("missing or unadmitted operations remain preparing without asking for execution", async () => {
+test("missing receipts follow their exact canonical turn lifecycle without asking for execution", async () => {
   const provisional = await route.GET(request({ assistantId: provisionalTurn.assistantId }));
-  assert.equal(lifecycle(provisional), null);
+  assert.equal(lifecycle(provisional), "pending");
   assert.deepEqual(await provisional.json(), { operation: null });
   assert.deepEqual(calls.map(([kind]) => kind), ["auth", "session", "auth"]);
   operation = () => undefined;
-  const pending = await route.GET(request());
-  assert.equal(lifecycle(pending), null);
-  assert.deepEqual(await pending.json(), { operation: null });
+  const completed = await route.GET(request());
+  assert.equal(lifecycle(completed), "terminal");
+  assert.deepEqual(await completed.json(), { operation: null });
   assert.deepEqual(calls.slice(3).map(([kind]) => kind), ["auth", "session", "operation", "auth"]);
+  const pending = await route.GET(request({ assistantId: currentTurn.assistantId }));
+  assert.equal(lifecycle(pending), "pending");
+  assert.deepEqual(await pending.json(), { operation: null });
+  records.set(adminSessionKey(conversation), JSON.stringify({ ...conversation,
+    turns: { ...conversation.turns, current: { ...currentTurn, state: "failed" } } }));
+  const failed = await route.GET(request({ assistantId: currentTurn.assistantId }));
+  assert.equal(lifecycle(failed), "terminal");
+  assert.deepEqual(await failed.json(), { operation: null });
+});
+
+test("a ledger outage remains retryable and cannot imply terminal absence", async () => {
+  operation = () => { throw new Error("offline ledger"); };
+  const response = await route.GET(request());
+  assert.equal(response.status, 503);
+  assert.equal(lifecycle(response), null);
+  noStore(response);
+  assert.doesNotMatch(await response.text(), /offline ledger/);
 });
 
 test("mismatched receipts and over-limit logs fail closed", async () => {

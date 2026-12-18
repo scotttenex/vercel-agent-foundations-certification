@@ -98,6 +98,21 @@ function report(request, ...prepared) {
   return computeAdminAnalysisReport(request, prepared.map(value => value.artifact));
 }
 
+function reportFromManifest(request, ...artifacts) {
+  const files = new Map();
+  const references = artifacts.map(artifact => {
+    const { artifactId, sourceKind } = artifact;
+    const path = `/inputs/${artifactId}.json`;
+    const bytes = Buffer.from(JSON.stringify(artifact));
+    files.set(path, bytes);
+    return { artifactId, sourceKind, digest: digest(bytes), path };
+  });
+  const manifest = { schemaVersion: 1, request, artifacts: references };
+  const result = runAdminAnalysisManifest(manifest, path => files.get(path));
+  assert.deepEqual(result.sources.map(source => source.digest), references.map(reference => reference.digest));
+  return parseAdminAnalysisReport(JSON.stringify(result), manifest);
+}
+
 function rowById(report, productId) {
   return report.rows.find(row => row.productId === productId);
 }
@@ -137,15 +152,32 @@ function historicalReportReader(t, report) {
   return input => getAnalysisResult(owner, { assistantId: owner.assistantId, toolCallId, ...input });
 }
 
-test("historical pagination greedily packs full byte-bounded responses and visits each retained row once", async t => {
-  const rows = Array.from({ length: 6 }, (_, index) => sale(`p${index}`, "🌱".repeat(160), 10));
-  const completed = report(rate, artifact("returns", range, returns([])), artifact("sales", range, sold(rows)));
-  assert.equal(completed.rows.length, 6);
+test("stored @1 reports page through each retained row once without recalculating it", async t => {
+  const completed = {
+    schemaVersion: 1,
+    request: rate,
+    helperVersion: "return-rate@1",
+    sources: [["returns", "a", 1], ["sales", "b", 6]].map(([sourceKind, hex, fetchedCount]) => ({
+      sourceKind, artifactId: `analysis_${hex.repeat(64)}`, digest: hex.repeat(64),
+      responseWindow: range, coverage: { fetchedCount, state: "complete", reasons: [] },
+    })),
+    coverage: { state: "complete", reasons: [] },
+    sourceCurrency: "USD",
+    outcome: "calculated",
+    selection: { status: "completed", decision: "approved", timestamp: "createdAt" },
+    measure: "Return units per unit sold in the reporting window",
+    counts: { ranked: 6 },
+    totalRowCount: 6,
+    rows: Array.from({ length: 6 }, (_, index) => ({ productId: `p${index}`, productName: "🌱".repeat(160),
+      salesCurrency: "USD", status: "ranked", soldUnits: 10, returnedUnits: index === 0 ? 31 : 0, percent: index === 0 ? 310 : 0 })),
+  };
+  assert.equal(previewAdminAnalysisReport(completed).rows[0].percent, 310);
   const read = historicalReportReader(t, completed);
   const pages = [];
   for (let page = 1; page !== undefined;) {
     const result = await read({ page });
     assert.equal(result.status, "historical");
+    assert.equal(result.report.helperVersion, "return-rate@1");
     assert.equal(result.page, page);
     assert.equal(result.report.rows.length, 2);
     assert.ok(Buffer.byteLength(JSON.stringify(result)) <= ADMIN_ANALYSIS_LIMITS.reportPreviewBytes);
@@ -269,7 +301,7 @@ test("computes the documented period proxy from eligible units and preserves den
   const r = artifact("returns", range, returns(returnsData));
   const s = artifact("sales", range, sold([...bestsellerSales, sale("sticker", "Sticker", 2)]));
   const result = report(rate, s, r);
-  assert.equal(result.helperVersion, "return-rate@1");
+  assert.equal(result.helperVersion, "return-rate@2");
   assert.equal(result.measure, "Return units per unit sold in the reporting window");
   assert.deepEqual(result.selection, { status: "completed", decision: "approved", timestamp: "createdAt" });
   assert.deepEqual(result.rows.map(row => [row.productId, row.returnedUnits, row.soldUnits, row.percent, row.status]), [
@@ -303,6 +335,85 @@ test("compares actual windows at equivalent offsets and rejects unequal sub-mill
   assert.ok(result.rows.every(row => row.percent === null));
   assert.ok(result.coverage.reasons.includes("actual_windows_differ"));
   assert.ok(result.coverage.reasons.includes("requested_window_differs"));
+});
+
+test("strictly checks eligible timestamps with inclusive offset and full fractional bounds", () => {
+  const actual = { from: "2026-12-01T00:00:00.1234567891Z", to: "2026-12-15T23:59:59.9991234567Z" };
+  const timestamps = [
+    ["valid", "2026-11-30T19:00:00.12345678910-05:00"],
+    ["valid", "2026-12-16T00:59:59.999123456700+01:00"],
+    ["before", "2026-12-01T00:00:00.12345678909Z"],
+    ["after", "2026-12-15T23:59:59.99912345671Z"],
+    ["invalid-calendar", "2026-11-31T19:00:00.12345678910-05:00"],
+    ["invalid-offset", "2026-12-08T12:30:00+0500"],
+    ["invalid-time", "2026-12-08T24:00:00Z"],
+    ["invalid-text", "yesterday"],
+    ["invalid-date-only", "2026-12-08"],
+    ["before", "2026-12-03T12:00:00Z"],
+  ];
+  const data = timestamps.map(([productId, createdAt], index) => ({ ...returned(`r${index}`, [[productId, 1]]), createdAt }));
+  data.push({ ...returned("pending", [["valid", 100]], "pending", null), createdAt: "bad" });
+  const r = artifact("returns", actual, returns(data, actual));
+  const products = [...new Set(timestamps.map(([id]) => id)), "unaffected"];
+  const s = artifact("sales", actual, sold(products.map(id => sale(id, id, 10)), actual));
+  const expectedReasons = ["return_timestamp_invalid", "return_timestamp_outside_window"];
+  assert.equal(r.artifact.coverage.state, "partial");
+  for (const reason of expectedReasons) assert.ok(r.artifact.coverage.reasons.includes(reason));
+
+  const legacy = { ...r.artifact, coverage: { ...r.artifact.coverage, state: "complete", reasons: ["refund_currency_not_supplied"] } };
+  for (const result of [report(rate, r, s), reportFromManifest(rate, legacy, s.artifact)]) {
+    assert.equal(result.coverage.state, "partial");
+    for (const reason of expectedReasons) assert.ok(result.coverage.reasons.includes(reason));
+    assert.equal(rowById(result, "valid").returnedUnits, 2);
+    assert.equal(rowById(result, "valid").percent, 20);
+    assert.equal(rowById(result, "unaffected").percent, 0);
+    for (const productId of products.filter(id => id !== "valid" && id !== "unaffected")) {
+      assert.equal(rowById(result, productId).returnedUnits, null);
+      assert.equal(rowById(result, productId).percent, null);
+      assert.equal(rowById(result, productId).status, "returns_unavailable");
+    }
+  }
+});
+
+test("date-only bounds end at .999 UTC and invalid persisted windows make reports unavailable", () => {
+  const r = artifact("returns", range, returns([
+    { ...returned("start", [["mug", 1]]), createdAt: "2026-12-01T00:00:00Z" },
+    { ...returned("end", [["mug", 1]]), createdAt: "2026-12-15T23:59:59.9990Z" },
+    { ...returned("late", [["shirt", 1]]), createdAt: "2026-12-15T23:59:59.9991Z" },
+  ]));
+  const s = artifact("sales", range, sold(bestsellerSales));
+  const i = artifact("inventory", {}, stocked([]));
+  const result = report(rate, r, s);
+  assert.equal(rowById(result, "mug").returnedUnits, 2);
+  assert.equal(rowById(result, "shirt").returnedUnits, null);
+  const mixed = { from: "2026-12-15T23:59:59.999Z", to: range.to };
+  const lastInstant = { ...returned("mixed", [["mug", 1]]), createdAt: mixed.from };
+  const mixedRate = report(rate, artifact("returns", {}, returns([lastInstant], mixed)), artifact("sales", {}, sold(bestsellerSales, mixed)));
+  assert.equal(rowById(mixedRate, "mug").percent, 5);
+  for (const responseWindow of [
+    { from: "2026-02-29", to: range.to },
+    { from: "2026-12-12T00:00:00", to: range.to },
+    { from: "2026-12-15T23:59:59.9991Z", to: range.to },
+  ]) {
+    assert.equal(artifact("returns", {}, returns([], responseWindow)), null);
+    assert.equal(artifact("sales", {}, sold([], responseWindow)), null);
+    assert.throws(() => reportFromManifest(rate, { ...r.artifact, responseWindow }, s.artifact), /reporting window/);
+    assert.throws(() => reportFromManifest(stockReport, { ...s.artifact, responseWindow }, i.artifact), /reporting window/);
+  }
+});
+
+test("a date-only return cannot establish units in a midnight-only response window", () => {
+  const window = { from: "2026-12-15T00:00:00Z", to: "2026-12-15T00:00:01Z" };
+  const r = artifact("returns", {}, returns([
+    { ...returned("day-precision", [["mug", 3]]), createdAt: "2026-12-15" },
+  ], window));
+  const s = artifact("sales", {}, sold([sale("mug", "Mug", 10)], window));
+  for (const result of [report(rate, r, s), reportFromManifest(rate, r.artifact, s.artifact)]) {
+    assert.equal(result.coverage.state, "partial");
+    assert.ok(result.coverage.reasons.includes("return_timestamp_invalid"));
+    assert.equal(rowById(result, "mug").returnedUnits, null);
+    assert.equal(rowById(result, "mug").percent, null);
+  }
 });
 
 test("uses unrounded ratios and exact product IDs for deterministic ranking", () => {
@@ -386,7 +497,7 @@ test("ranks top N by sold units before checking current inventory and keeps stoc
   ]));
   const defaultReport = report(stockReport, s, i);
   assert.equal(defaultReport.request.topN, 5);
-  assert.equal(defaultReport.helperVersion, "low-stock-top-sellers@1");
+  assert.equal(defaultReport.helperVersion, "low-stock-top-sellers@2");
   assert.deepEqual(defaultReport.rows.map(({ productId, rank, soldUnits, stock, status, lowStock }) =>
     [productId, rank, soldUnits, stock, status, lowStock]), [
     ["mug", 1, 20, 3, "low_stock", true],
@@ -397,6 +508,24 @@ test("ranks top N by sold units before checking current inventory and keeps stoc
   assert.equal(rowById(defaultReport, "mug").updatedAt, "2026-12-15T17:00:00Z");
   assert.equal(defaultReport.sources[1].responseWindow, null);
   assert.deepEqual(report({ ...stockReport, topN: 2 }, i, s).rows.map(row => row.productId), ["mug", "shirt"]);
+});
+
+test("suppresses every top-seller rank on a sales conflict, even below the cutoff", () => {
+  const i = artifact("inventory", {}, stocked([stock("a", 3), stock("b", 2)]));
+  const a = sale("a", "A", 100);
+  const b = sale("b", "B", 10);
+  const request = { ...stockReport, topN: 1 };
+  for (const conflict of [sale("a", "A", 90), sale("b", "B", 9)]) {
+    const s = artifact("sales", range, sold([a, b, conflict]));
+    const result = report(request, s, i);
+    assert.deepEqual(result.rows, []);
+    assert.deepEqual(result.counts, {});
+    assert.equal(result.totalRowCount, 0);
+    assert.equal(result.coverage.state, "partial");
+    assert.ok(result.coverage.reasons.includes("sales_ranking_unavailable"));
+  }
+  const duplicate = artifact("sales", range, sold([a, b, structuredClone(a)]));
+  assert.deepEqual(report({ ...request, topN: 2 }, duplicate, i).rows.map(row => [row.productId, row.rank]), [["a", 1], ["b", 2]]);
 });
 
 test("assembles multiple inventory pages with shared filters and distinct fetched and staged counts", () => {
@@ -412,6 +541,7 @@ test("assembles multiple inventory pages with shared filters and distinct fetche
   assert.equal(prepared.preview.omittedCount, 1);
   assert.equal(prepared.artifact.requestedFilters.lowStock, false);
   assert.equal(prepared.artifact.requestedFilters.analysis, undefined);
+  assert.equal(prepared.artifact.sourceMetadata.validatedPrefix, true);
   assert.deepEqual(prepared.artifact.sourceMetadata.pages.map(meta => meta.page), [1, 2]);
   assert.ok(prepared.artifact.coverage.reasons.includes("inventory_not_atomic"));
   assert.ok(prepared.artifact.coverage.reasons.includes("inventory_duplicate_products"));
@@ -424,9 +554,11 @@ test("assembles multiple inventory pages with shared filters and distinct fetche
   assert.equal(pin.inStock, null);
   assert.ok(checked.coverage.reasons.includes("inventory_filtered"));
 
-  assert.throws(() => prepareAdminAnalysisArtifact({ ...identity, toolCallId: "inv" }, {
+  const wrongFilters = prepareAdminAnalysisArtifact({ ...identity, toolCallId: "inv" }, {
     sourceKind: "inventory", requestedFilters, pages: [pages[0], { ...pages[1], requestedFilters: { ...requestedFilters, page: 2, lowStock: true } }],
-  }), /original filters/);
+  });
+  assert.ok(wrongFilters.artifact.coverage.reasons.includes("inventory_pagination_inconsistent"));
+  assert.deepEqual(wrongFilters.artifact.rows.map(row => row.productId), ["mug", "shirt"]);
 });
 
 test("reports conflicting or missing inventory and detects repeated and failed pages", () => {
@@ -437,8 +569,37 @@ test("reports conflicting or missing inventory and detects repeated and failed p
   const prepare = result => prepareAdminAnalysisArtifact({ ...identity, toolCallId: "inv" }, {
     sourceKind: "inventory", requestedFilters, pages: [first, { requestedFilters: { limit, page: 2 }, result }],
   });
-  const repeated = prepare(first.result);
+  const badPage = stocked([stock("hat", 1), stock("pin", 3)], 1, limit, 4);
+  const repeated = prepare(badPage);
   assert.ok(repeated.artifact.coverage.reasons.includes("inventory_pagination_inconsistent"));
+  assert.deepEqual(repeated.artifact.rows.map(row => row.productId), ["mug", "shirt"]);
+  assert.equal(repeated.artifact.coverage.fetchedCount, 2);
+  assert.deepEqual(repeated.artifact.sourceMetadata.pages.map(meta => meta.page), [1]);
+  assert.equal(repeated.artifact.sourceMetadata.validatedPrefix, true);
+  assert.equal(adminAnalysisArtifactSchema.safeParse({ ...repeated.artifact,
+    sourceMetadata: { ...repeated.artifact.sourceMetadata, validatedPrefix: false } }).success, false);
+  const prefix = reportFromManifest(stockReport, s.artifact, repeated.artifact);
+  assert.equal(rowById(prefix, "mug").stock, 3);
+  assert.equal(rowById(prefix, "hat").stock, null);
+
+  const legacy = { ...repeated.artifact,
+    coverage: { ...repeated.artifact.coverage, fetchedCount: 4 },
+    sourceMetadata: { pages: [first.result.meta.pagination, badPage.meta.pagination] },
+    rows: [...repeated.artifact.rows, ...badPage.data.map(({ product, ...row }) => ({ ...row, productName: product.name }))],
+  };
+  const staleCoverage = { fetchedCount: 4, shownCount: 2, state: "complete", reasons: [] };
+  for (const input of [legacy, { ...legacy, coverage: staleCoverage },
+    { ...legacy, sourceMetadata: { ...legacy.sourceMetadata, validatedPrefix: true } }]) {
+    const out = reportFromManifest(stockReport, s.artifact, input);
+    assert.equal(out.coverage.state, "partial");
+    assert.equal(out.totalRowCount, s.artifact.rows.length);
+    assert.ok(out.rows.every(row => row.status === "inventory_unavailable" && row.stock === null && row.lowStock === null));
+  }
+  const { validatedPrefix: _validatedPrefix, ...metadata } = repeated.artifact.sourceMetadata;
+  const unproven = reportFromManifest(stockReport, s.artifact, { ...repeated.artifact, sourceMetadata: metadata });
+  assert.ok(unproven.rows.every(row => row.stock === null));
+
+  assert.equal(artifact("inventory", { limit }, stocked([stock("a", 2)], 1, limit, 4)), null);
   const incomplete = prepare(failed);
   assert.ok(incomplete.artifact.coverage.reasons.includes("inventory_page_failed"));
   assert.ok(incomplete.artifact.coverage.reasons.includes("inventory_pages_incomplete"));
@@ -473,7 +634,7 @@ test("marks an inventory traversal partial at the page cap and rejects over-limi
 });
 
 test("enforces UTF-8 byte budgets, whole-row previews, and the twenty displayed row limit", () => {
-  for (const key of ["artifactBytes", "reportBytes", "reportRows"]) {
+  for (const key of ["artifactBytes", "reportBytes", "reportRows", "inventoryPages", "inventoryRows"]) {
     assert.equal(analysisRuntimeLimits[key], ADMIN_ANALYSIS_LIMITS[key]);
   }
   const saleData = Array.from({ length: 25 }, (_, n) => sale(`product-${String(n).padStart(2, "0")}`, "🧢".repeat(100), 10));
@@ -519,7 +680,7 @@ test("binds helper results to the selected request, exact digests, and one serve
   assert.deepEqual(remoteFixture.sources.map(source => source.fetchedAt), [r.artifact.fetchedAt, s.artifact.fetchedAt]);
   assert.deepEqual(parseAdminAnalysisReport(JSON.stringify(remoteFixture), manifest), completed);
   const { sources } = completed;
-  const legacy = { ...completed, sources: sources.map(({ fetchedAt: _fetchedAt, ...source }) => source) };
+  const legacy = { ...completed, helperVersion: "return-rate@1", sources: sources.map(({ fetchedAt: _fetchedAt, ...source }) => source) };
   assert.deepEqual(parseAdminAnalysisReport(JSON.stringify(legacy), manifest), legacy);
   assert.throws(() => parseAdminAnalysisReport(JSON.stringify({
     ...completed, sources: [{ ...sources[0], fetchedAt: "yesterday" }, sources[1]],
@@ -530,7 +691,7 @@ test("binds helper results to the selected request, exact digests, and one serve
   const altered = structuredClone(completed);
   altered.sources[1].digest = "f".repeat(64);
   assert.throws(() => parseAdminAnalysisReport(JSON.stringify(altered), manifest), /does not match/);
-  assert.throws(() => parseAdminAnalysisReport(JSON.stringify({ ...completed, helperVersion: "return-rate@2" }), manifest));
+  assert.throws(() => parseAdminAnalysisReport(JSON.stringify({ ...completed, helperVersion: "return-rate@3" }), manifest));
   assert.throws(() => parseAdminAnalysisReport(" ".repeat(8193), manifest), /byte limit/);
   assert.throws(() => report(rate, r, artifact("sales", range, sold(bestsellerSales), { runId: "another-run" })), /same conversation and run/);
   assert.throws(() => report(rate, r, r), /required source kind/);

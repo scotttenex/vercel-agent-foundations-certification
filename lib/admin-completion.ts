@@ -9,10 +9,13 @@ import {
 import { adminHistoryTools } from "./admin-history";
 import { adminToolNames } from "./admin-contract";
 import {
-  finishAdminTurn, readAdminSession, repairAdminAssistantParts, type AdminRunContext, type AdminSession,
+  finishAdminTurn, matchingSavedMemoryRevision, readAdminSession, repairAdminAssistantParts, type AdminRunContext, type AdminSession,
 } from "./admin-session";
 import { bashInputSchema, bashOutputSchema, saveMemoryInputSchema, saveMemoryOutputSchema } from "./admin-sandbox-contract";
-import { digestAdminToolValue, projectAdminToolTurn, type AdminToolTurnBudget } from "./admin-tool-budget";
+import {
+  adminRejectedMemoryInput, digestAdminToolValue, hasOriginalMemoryInput, projectAdminToolTurn, redactedMemoryOutput,
+  type AdminToolTurnBudget,
+} from "./admin-tool-budget";
 import { operationIdFor } from "./admin-workspace-store";
 
 type AssistantPart = AdminUIMessage["parts"][number];
@@ -20,6 +23,13 @@ type StreamBoundary = "producer-finished" | "workflow-terminal";
 
 function isReservedOperation(call: AdminToolTurnBudget["calls"][number]) {
   return Boolean(call.reserved) && (call.name === "bash" || call.name === "saveMemory");
+}
+
+function needsOperationReceipt(call: AdminToolTurnBudget["calls"][number]) {
+  if (!isReservedOperation(call)) return false;
+  const output = call.result?.output;
+  if (!output || typeof output !== "object" || !("status" in output)) return true;
+  return output.status !== "failed" && output.status !== (call.name === "bash" ? "completed" : "saved");
 }
 
 async function readOperationParts(context: AdminRunContext): Promise<AssistantPart[]> {
@@ -46,7 +56,9 @@ async function readOperationParts(context: AdminRunContext): Promise<AssistantPa
 
 function unresolvedOperation(part: AssistantPart) {
   return (part.type === "tool-bash" || part.type === "tool-saveMemory") &&
-    (part.state === "input-available" || (part.state === "output-available" && part.output.status === "uncertain"));
+    (part.state === "input-available" || (part.state === "output-available" &&
+      (part.output.status === "uncertain" || part.type === "tool-saveMemory" && part.output.status === "failed" &&
+        digestAdminToolValue(part.input) === digestAdminToolValue(adminRejectedMemoryInput))));
 }
 
 export async function reconcileAdminOperationParts(session: AdminSession) {
@@ -65,9 +77,15 @@ export async function reconcileAdminOperationParts(session: AdminSession) {
     const receipts = await readOperationParts(context).catch(() => []);
     const replacements = pending.flatMap(previous => {
       if (!isToolUIPart(previous)) return [];
-      const next = receipts.find(next => isToolUIPart(next) && next.type === previous.type &&
+      const redacted = previous.type === "tool-saveMemory" &&
+        digestAdminToolValue(previous.input) === digestAdminToolValue(adminRejectedMemoryInput);
+      const receipt = receipts.find(next => isToolUIPart(next) && next.type === previous.type &&
         next.toolCallId === previous.toolCallId && next.state === "output-available" &&
-        digestAdminToolValue(next.input) === digestAdminToolValue(previous.input));
+        (redacted ? matchingSavedMemoryRevision(context, next.toolCallId, next.output) > 0
+          : digestAdminToolValue(next.input) === digestAdminToolValue(previous.input)));
+      const next = receipt && redacted && isToolUIPart(receipt) && receipt.state === "output-available"
+        ? { ...receipt, input: adminRejectedMemoryInput, output: redactedMemoryOutput(receipt.output) } as AssistantPart
+        : receipt;
       if (!next || (previous.state === "output-available" && unresolvedOperation(next))) return [];
       return [{ previous, next }];
     });
@@ -91,6 +109,7 @@ export async function finalizeAdminTurn(context: AdminRunContext, failed: boolea
   const hasOperation = toolBudget?.calls.some(isReservedOperation);
   const ledgerParts = hasOperation ? await readOperationParts(context).catch(() => undefined) : undefined;
   let timedOut = false;
+  let missingTail = false;
   try {
     // Read only persisted parts. Waiting for this workflow's returnValue here
     // would deadlock, and a terminal failure can leave the writable open.
@@ -129,8 +148,9 @@ export async function finalizeAdminTurn(context: AdminRunContext, failed: boolea
       const status = boundary ? undefined : await readAdminStreamBoundary(() => run.status).catch(() => undefined);
       timedOut = Boolean(boundary) || status === "completed" || status === "failed" || status === "cancelled";
     }
+    missingTail = Boolean(hasOperation) && error instanceof AdminStreamMissingTailError;
     if (!(timedOut || error instanceof AdminStreamOverflowError || UIMessageStreamError.isInstance(error) ||
-        (hasOperation && error instanceof AdminStreamMissingTailError))) {
+        missingTail)) {
       throw new Error("Response history could not be saved.");
     }
     state = "failed";
@@ -161,12 +181,27 @@ export async function finalizeAdminTurn(context: AdminRunContext, failed: boolea
     }
   }
   const saved = await finishAdminTurn(context, message?.parts.length ? message : undefined, state,
-    (budget, effectiveState) => projectAdminToolTurn(context.assistantId, timedOut ? {
-      ...budget,
-      // A timeout leaves the reserved slot repairable. Use the owned ledger
-      // as the result authority for this path, including a successful empty read.
-      calls: budget.calls.map(call => isReservedOperation(call) ? { ...call, result: undefined } : call),
-    } : budget, message, effectiveState, ledgerParts));
+    (budget, effectiveState) => {
+      // Check the budget inside the completion CAS so a newly reserved slot
+      // cannot be finalized using an unsuccessful or skipped ledger read.
+      if (missingTail && !ledgerParts && budget.calls.some(needsOperationReceipt)) {
+        throw new Error("Response history could not be saved.");
+      }
+      return projectAdminToolTurn(context.assistantId, timedOut ? {
+        ...budget,
+        // A timeout leaves the reserved slot repairable. Use the owned ledger
+        // as the result authority for this path, including a successful empty read.
+        calls: budget.calls.map(call => {
+          if (!isReservedOperation(call)) return call;
+          const output = call.name === "saveMemory" && !hasOriginalMemoryInput(call)
+            ? saveMemoryOutputSchema.safeParse(call.result?.output) : undefined;
+          const confirmed = output?.success && (output.data.status === "saved" || output.data.status === "failed") &&
+            output.data.assistantId === context.assistantId && output.data.toolCallId === call.id &&
+            output.data.operationId === operationIdFor(context, call.id);
+          return confirmed ? call : { ...call, result: undefined };
+        }),
+      } : budget, message, effectiveState, ledgerParts, context);
+    });
   const result = saved.turns[context.messageId].state;
   if (result !== "completed" && result !== "failed") throw new Error("Response history could not be saved.");
   return result;
