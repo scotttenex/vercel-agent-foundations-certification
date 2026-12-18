@@ -41,7 +41,7 @@ The checkboxes below are the supplied acceptance checklist, not a weighted rubri
 | Bounded canonical history and interrupted operation receipts | `lib/admin-tool-budget.ts`, `lib/admin-completion.ts`, `lib/admin-session.ts` | batch-order, frozen-admission and lost-stream recovery regression tests |
 | Reproducible setup and reviewer handoff | `.env.example`, README, setup and architecture docs | frozen install, typecheck, production build; public access and portal submission remain release gates |
 
-**Release checks remain:** public repository, usable reviewer deployment, assigned demo-return scope, final reviewed Production SHA, Academy course completions and portal submission. A passing helper test does not replace the live demos or the certification review.
+**Release status:** public repository, reviewer deployment, assigned demo-return scope and deployed feature SHA are verified in the [release evidence](certification-release.md). Coursework completion and portal submission remain unverified; the evidence also records the upstream streamed-error and walkthrough limits. A passing helper test does not replace the live demos or the certification review.
 
 ## What the assignment assesses
 

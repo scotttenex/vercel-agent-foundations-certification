@@ -158,3 +158,5 @@ Shopping agent implementation and verification: [Slice 2 catalog notes](docs/pla
 ## Certification handoff
 
 [Requirement coverage](docs/ASSIGNMENT.md), [setup and validation](docs/SETUP.md), and [architecture](docs/ARCH-store-agents.md) describe the implementation. The repository must be public and the deployed app usable by reviewers before submission. Verify the reviewed Production SHA, assigned demo-return scope, reviewer access, all three Academy course completions, and the portal submission separately. Passing a build or opening a PR does not establish certification.
+
+The [2026-12-18 release evidence](docs/certification-release.md) records the public deployment, completed checks, observed provider failure and remaining coursework/submission prerequisites.
