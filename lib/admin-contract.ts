@@ -4,19 +4,22 @@ import { paginationSchema } from "./shopping-contract";
 export const adminToolNames = [
   "getSupportTickets", "getReturnsHistory", "getInventoryStock", "getSalesAnalytics",
   "searchProducts", "getAllCategories", "getProductDetails",
+  "bash", "saveMemory", "getAnalysisResult",
 ] as const;
 export type AdminToolName = typeof adminToolNames[number];
+export const ADMIN_MAX_STEPS = 12;
 
 const date = z.union([z.iso.date(), z.iso.datetime({ offset: true })]);
 const dateRange = { from: date.optional(), to: date.optional() };
 function ordered({ from, to }: { from?: string; to?: string }) {
   if (!from || !to) return true;
   const start = Date.parse(from);
-  const end = Date.parse(to);
+  const dateOnlyEnd = to.length === 10;
+  const end = Date.parse(to) + (dateOnlyEnd ? 86_399_999 : 0);
   if (start !== end) return start < end;
   // Date.parse truncates ISO fractions after milliseconds.
   const a = from.match(/\.(\d+)/)?.[1] ?? "";
-  const b = to.match(/\.(\d+)/)?.[1] ?? "";
+  const b = dateOnlyEnd ? "999" : to.match(/\.(\d+)/)?.[1] ?? "";
   return a.padEnd(b.length, "0") <= b.padEnd(a.length, "0");
 }
 const rangeError = { message: "The start date must be on or before the end date.", path: ["to"] };
@@ -39,18 +42,25 @@ export const supportTicketsInputSchema = z.strictObject({
 
 export const returnsHistoryInputSchema = z.strictObject({
   ...dateRange, status: returnStatus.optional(), decision: decision.optional(), limit,
+  analysis: z.boolean().optional(),
 }).refine(ordered, rangeError);
 
-export const inventoryStockInputSchema = z.strictObject({
-  productIds: z.array(productId.regex(/^[^,]+$/)).min(1).optional(),
+const inventoryProductIds = z.array(productId.regex(/^[^,]+$/)).min(1);
+// Stored inventory results can predate the product ID cap on new reads.
+export const inventoryStockHistoryInputSchema = z.strictObject({
+  productIds: inventoryProductIds.optional(),
   lowStock: z.boolean().optional(),
   inStock: z.boolean().optional(),
   page: z.int().min(1).optional(),
   limit: z.int().min(1).max(200).optional(),
+  analysis: z.boolean().optional(),
+});
+export const inventoryStockInputSchema = inventoryStockHistoryInputSchema.extend({
+  productIds: inventoryProductIds.max(200).optional(),
 });
 
 export const salesAnalyticsInputSchema = z.strictObject({
-  ...dateRange, productId: productId.optional(),
+  ...dateRange, productId: productId.optional(), analysis: z.boolean().optional(),
 }).refine(ordered, rangeError);
 
 const count = z.int().nonnegative();
@@ -102,8 +112,22 @@ export type ReturnsHistoryOutput = z.infer<typeof returnsHistoryOutputSchema>;
 export type InventoryStockOutput = z.infer<typeof inventoryStockOutputSchema>;
 export type SalesAnalyticsOutput = z.infer<typeof salesAnalyticsOutputSchema>;
 
+// Full calculation inputs stay in the workspace. This additive tool-result
+// variant keeps existing read results and saved conversations valid.
+export const adminAnalysisPreviewSchema = z.strictObject({
+  analysis: z.strictObject({
+    artifactId: z.string().min(1).optional(), sourceKind: z.enum(["returns", "sales", "inventory"]),
+    fetchedCount: count, shownCount: count.max(3), omittedCount: count,
+    coverage: z.strictObject({ state: z.enum(["complete", "partial", "unknown"]), reasons: z.array(z.string()) }),
+    responseWindow: z.strictObject({ from: date, to: date }).nullable().optional(),
+    sourceCurrency: currency.optional(), artifactUnavailable: z.string().optional(),
+  }),
+  data: z.array(z.record(z.string(), z.unknown())).max(3), notice: z.string(),
+}).refine(value => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 1536,
+  "The analysis preview is too large.");
+
 // Check the role-specific allowlist before safeValidateUIMessages checks
-// individual tool inputs and outputs against the authenticated registry.
+// individual tool inputs and outputs against the owned history contracts.
 const messageId = z.string().min(1).max(128);
 const assistantParts = z.enum(["text", "reasoning", "step-start", ...adminToolNames.map(name => `tool-${name}` as const)]);
 export const adminHistorySchema = z.array(z.discriminatedUnion("role", [

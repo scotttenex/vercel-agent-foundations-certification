@@ -22,7 +22,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (specifier === "workflow" && context.parentURL === lib + "admin-tools.ts") {
     return stub("export const { FatalError, RetryableError } = globalThis.adminReads; export const getStepMetadata = () => globalThis.adminReads");
   }
-  if (specifier.startsWith(".") && context.parentURL?.startsWith(lib)) {
+  if (specifier.startsWith(".") && !specifier.endsWith(".mjs") && context.parentURL?.startsWith(lib)) {
     return { url: new URL(`${specifier}.ts`, context.parentURL).href, shortCircuit: true };
   }
   return next(specifier, context);
@@ -166,6 +166,17 @@ test("reversed response windows are failures rather than successful empty record
   }
 });
 
+test("date-only response ends remain inclusive through actual store tools", async () => {
+  const range = { from: "2026-12-15T23:59:59.999Z", to: "2026-12-15" };
+  for (const name of ["getReturnsHistory", "getSalesAnalytics"]) {
+    const { row, meta } = cases[name];
+    const value = { data: [row], meta: { ...meta, ...range } };
+    respond = () => success(value);
+    assert.deepEqual(await execute(name, range), value);
+    assert.equal(requests.at(-1).query.to, range.to);
+  }
+});
+
 test("returns preserve absent order, nullable refund, notes and undecided status", async () => {
   const { order, ...row } = cases.getReturnsHistory.row;
   const value = { data: [{ ...row, status: "pending", processedAt: null, decision: null, notes: null, refundAmount: null }], meta: range };
@@ -194,6 +205,7 @@ test("bounds, enums and identifiers reject invalid inputs before any store read"
     getSupportTickets: [{ status: "processing" }, { priority: "critical" }, { category: "unknown" }, { assignee: " " }],
     getReturnsHistory: [{ status: "open" }, { decision: "refunded" }, { decision: null }],
     getInventoryStock: [{ productIds: [] }, { productIds: [" "] }, { productIds: ["a,b"] }, { productIds: "p1" },
+      { productIds: Array.from({ length: 201 }, (_, index) => `sku-${index}`) },
       { lowStock: "false" }, { inStock: 0 }, { page: 0 }, { page: -1 }, { page: 2.5 }, { page: "1" }],
     getSalesAnalytics: [{ productId: "" }, { productId: "   " }, { limit: 1 }],
   };
@@ -223,9 +235,10 @@ const details = { productId: "p1" };
 const reads = [...Object.keys(cases), "searchProducts", "getAllCategories", "getProductDetails"];
 const inputs = { searchProducts: search, getProductDetails: details };
 
-test("admin tools expose exactly the seven read operations and authorize every catalog request", async () => {
-  assert.deepEqual(Object.keys(tools).sort(), [...reads].sort());
-  assert.deepEqual([...adminToolNames].sort(), [...reads].sort());
+test("admin tools preserve the seven store reads alongside isolated analysis and memory tools", async () => {
+  const names=[...reads,"bash","saveMemory","getAnalysisResult"].sort();
+  assert.deepEqual(Object.keys(tools).sort(), names);
+  assert.deepEqual([...adminToolNames].sort(), names);
   respond = path => success(catalog[path]);
   assert.deepEqual((await execute("getAllCategories")).categories, catalog["/api/categories"].data);
   const page = await execute("searchProducts", search);
@@ -352,7 +365,7 @@ test("admin history retains all seven completed reads for SDK validation and rej
 });
 
 test("history accepts only user text and allowlisted assistant parts", () => {
-  for (const type of ["tool-returnOrder", "tool-bash", "tool-updateStock", "dynamic-tool", "file", "data-unknown", "tool-__proto__"]) {
+  for (const type of ["tool-returnOrder", "tool-updateStock", "dynamic-tool", "file", "data-unknown", "tool-__proto__"]) {
     assert.equal(adminHistorySchema.safeParse(conversation([{ type, toolName: "getInventoryStock" }])).success, false);
   }
   for (const type of ["reasoning", "step-start", ...reads.map(name => `tool-${name}`)]) {

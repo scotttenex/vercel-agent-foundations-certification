@@ -6,7 +6,7 @@ We are adding **two separate assistants to this existing shop**: a shopping assi
 
 - Start with [the assignment explained simply](docs/ASSIGNMENT.md): what we are building, the requirements to demonstrate, and a suggested build order.
 - Follow [local setup](docs/SETUP.md) for prerequisites, environment variables, and the first checks.
-- The storefront and chat shells come from Vercel's starter. Shopping chat streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Redis saves conversation history so refresh and reconnect can recover the same run. Full-order returns run in a separate background workflow with visible progress. The protected admin chat investigates support, returns, inventory and sales with read-only tools. Sandbox computation and memory follow later.
+- The storefront and chat shells come from Vercel's starter. Shopping chat streams real catalog answers with product cards, category filters, pagination and rich product details through a durable workflow. Redis saves conversation history so refresh and reconnect can recover the same run. Full-order returns run in a separate background workflow with visible progress. The protected admin chat investigates support, returns, inventory and sales with read-only tools. The admin can calculate over fetched records in an isolated persistent Vercel Sandbox and save explicitly requested business context for later conversations.
 - `origin` points to [our certification repository](https://github.com/scotttenex/vercel-agent-foundations-certification), connected to the existing `tenex/vercel-agent-foundations-certification` Vercel project. The source template is [Vercel's certification shop starter](https://github.com/vercel-partner-solutions/vercel-certification-shop).
 
 The checklist is derived from the assignment supplied in this conversation. It is not an official weighted scoring rubric. The starter notes below describe the upstream template.
@@ -16,14 +16,14 @@ A Next.js e-commerce app used as the hands-on project for the [Vercel Agent Foun
 The repo has two layers:
 
 1. **A working storefront** — products, search, product pages, cart, promotions, and categories, backed by the live Vercel Swag Store API. There is no local product or cart database; reads happen in Server Components and mutations go through Server Actions, so the deployment-protection secret never reaches the client.
-2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable catalog tools. Catalog results render as product cards and rich detail content. Cookie-owned Redis history and an authorized stream endpoint support recovery. The return tool admits an independent workflow and displays its current status without blocking the next chat turn. Employee chat uses a separate durable workflow and opaque, revocable sessions. See [Slice 5](docs/plans/slice-5-admin-chat.md).
+2. **Agent features** — the shopping chat at `/api/chat` uses AI SDK `useChat`, `WorkflowAgent`, AI Gateway, and durable catalog tools. Catalog results render as product cards and rich detail content. Cookie-owned Redis history and an authorized stream endpoint support recovery. The return tool admits an independent workflow and displays its current status without blocking the next chat turn. Employee chat uses a separate durable workflow and opaque, revocable sessions. Server-prepared artifacts supply Sandbox calculations; a protected workspace file supplies shared employee memory. See [the architecture](docs/ARCH-store-agents.md).
 
 ## Tech stack
 
 - **Next.js 16** (App Router) with **React 19**
 - **TypeScript** (`strict`), `@/*` path alias → project root
 - **Tailwind CSS v4** + **shadcn/ui** (new-york style); `lucide-react` icons
-- **AI SDK 7** (`ai`, `@ai-sdk/react`, `@ai-sdk/workflow`), **Vercel Workflows** (`workflow`), and **Vercel Sandbox** (`@vercel/sandbox`) pre-installed for the workshop chapters
+- **AI SDK 7** (`ai`, `@ai-sdk/react`, `@ai-sdk/workflow`), **Vercel Workflows** (`workflow`), and **Vercel Sandbox** (`@vercel/sandbox`) used by the two agents
 - **pnpm >= 11** (see `package.json` and `pnpm-lock.yaml`)
 
 ## Getting started
@@ -39,7 +39,7 @@ pnpm dev
 
 Open [http://localhost:3000](http://localhost:3000).
 
-Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking and pulling the environment also provides a local OIDC token for AI Gateway and Sandbox. Refresh that token with `vercel env pull .env.local` after 12 hours. The Workflow compiler is enabled in `next.config.mjs`; the first shopping conversation is implemented. See [the slice 1 implementation and checks](docs/plans/slice-1-durable-shopping-chat.md).
+Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking and pulling the environment also provides a local OIDC token for AI Gateway and Sandbox. Refresh that token with `vercel env pull .env.local` after 12 hours. The Workflow compiler is enabled in `next.config.mjs`; both chats run durable agents. See [the architecture](docs/ARCH-store-agents.md) and [setup](docs/SETUP.md).
 
 ## Environment variables
 
@@ -50,6 +50,7 @@ Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking a
 | `AI_GATEWAY_API_KEY` | Optional (local) | Vercel AI Gateway API key. Not needed when linked to a Vercel project via `vercel link` / OIDC. |
 | `KV_REST_API_URL` | Yes | Managed Redis REST URL, injected by the connected Vercel Marketplace integration. |
 | `KV_REST_API_TOKEN` | Yes | Server-only Redis write token. The read-only token cannot update chat history. |
+| `VERCEL_OIDC_TOKEN` | Local Sandbox and Gateway | Refreshed by `vercel env pull`; deployed requests use runtime OIDC. A Gateway API key alone does not authenticate Sandbox. |
 | `ADMIN_PASSWORD` | Yes for employee login | Server-only assignment password. Configure privately; no source default. |
 | `SHOPPING_REDIS_NAMESPACE` | No | Isolate integration fixtures. Defaults to the Vercel environment and, for previews, a hash of the Git branch. |
 | `NEXT_PUBLIC_SITE_URL` | No | Public site URL used for metadata. Defaults to `http://localhost:3000`. |
@@ -66,6 +67,9 @@ Standalone Upstash configuration can use `UPSTASH_REDIS_REST_URL` and `UPSTASH_R
 | `pnpm start` | Serve the production build |
 | `pnpm test` | Run the local contract, failure and component tests |
 | `pnpm typecheck` | Check TypeScript without emitting files |
+| `SMOKE_BASE_URL=http://localhost:3000 pnpm smoke:admin` | Verify live admin reads, context and denied anonymous access |
+| `SMOKE_BASE_URL=http://localhost:3000 pnpm smoke:admin-analysis` | Paid live app probe: verified report, owned history and explicit shared-memory save/recall |
+| `pnpm smoke:sandbox` | Paid Development probe: isolated calculation, checkpointed memory, replay and fresh-process recall |
 | `pnpm smoke:shopping` | Verify a live shopping conversation and follow-up |
 | `pnpm smoke:catalog` | Verify live categories, pagination and product details |
 | `pnpm smoke:catalog-errors` | Run an isolated Workflow failure fixture; stop the normal dev server first |
@@ -90,7 +94,7 @@ app/
     chat/route.ts          # validated customer chat and durable streaming
     chat/session/         # initialize, restore or explicitly reset cookie-owned history
     chat/[id]/stream/      # authorized durable-agent replay, with UI chunk cursor
-    admin/chat/route.ts    # admin agent chat — workshop stub (501)
+    admin/chat/route.ts    # authenticated durable employee chat
   layout.tsx               # synchronous root layout (keeps routes statically renderable)
 lib/
   api.ts                   # typed fetch wrapper for the Swag Store API (server-only)
@@ -98,15 +102,16 @@ lib/
   format.ts                # formatPrice() — API prices are integer cents
   cart-token.ts            # httpOnly cart_token cookie helpers
   cart-actions.ts          # 'use server' cart mutations (updateTag('cart'))
-  admin-auth.ts            # demo admin auth constants
+  admin-auth.ts            # opaque, revocable Redis-backed employee sessions
   admin-actions.ts         # 'use server' admin login/logout
   agent.ts, tools.ts       # shopping WorkflowAgent and catalog tools
   shopping-*.ts            # session storage, admission, replay and client recovery
-  workflows/               # durable shopping chat and background returns; admin stub
+  admin-*.ts               # admin tools, history, budgets, Sandbox ownership and memory
+  workflows/               # durable shopping chat, background returns, and admin chat
 components/
   cart-*.tsx               # cart provider, button, and sheet (client)
   agent-chat.tsx, shopping-tool-result.tsx, ai-elements/ # shopping conversation
-  admin-agent-chat.tsx     # admin chat shell
+  admin-agent-chat.tsx     # admin conversation and calculation/memory cards
   header, footer, product-*, promo-banner, category-showcase, ...
 ```
 
@@ -138,10 +143,18 @@ Render modes: `/` is **static** (`force-static`, `revalidate = 60`), `/products/
 
 ### Admin
 
-`/admin` is gated behind `/admin/login` with a simple demo cookie set by `lib/admin-actions.ts`. The dashboard hosts the admin agent chat UI, which posts to `/api/admin/chat`. The admin route remains a workshop stub; it is separate from the working shopping chat.
+`/admin` and every admin chat endpoint validate an opaque, revocable employee session. The chat streams a separate WorkflowAgent through AI Gateway. Its store tools are read-only. Shopping has no Sandbox, back-office, or memory tools.
+
+For arithmetic and joins, the admin requests source-backed analysis files rather than supplying invented numeric inputs. The `bash` tool runs only in Vercel Sandbox. Verified report mode supports returned-units/sold-units and low-stock top sellers; script mode is exploratory. Cards show progress, failures, compact results, and historical calculation details. Restoring a conversation reads receipts without rerunning commands.
+
+Memory is a bounded JSON file in the same named persistent Sandbox. Application code preloads it before the first model call; `saveMemory` upserts explicit employee preferences or business context and acknowledges only verified checkpointed writes. Memory is shared within one project/environment/Preview-branch namespace, while chat history and operation receipts remain conversation-owned. Fresh business facts still come from store tools. See [the architecture](docs/ARCH-store-agents.md) and [runtime evidence](docs/sandbox-runtime-evidence.md).
 
 ## Deployment
 
 Deploys to [Vercel](https://vercel.com). In the project's environment variables set `BYPASS_SECRET` (and `AI_GATEWAY_API_KEY` if you are using a provided key instead of Vercel OIDC). `images.remotePatterns` in `next.config.mjs` is whitelisted for the Vercel Blob hosts the API serves product images from — add hostnames there if the API starts returning images from a new domain.
 
 Shopping agent implementation and verification: [Slice 2 catalog notes](docs/plans/slice-2-catalog-and-product-details.md). Run `pnpm smoke:catalog` against a local dev server for the category → paginated browsing → product details demo.
+
+## Certification handoff
+
+[Requirement coverage](docs/ASSIGNMENT.md), [setup and validation](docs/SETUP.md), and [architecture](docs/ARCH-store-agents.md) describe the implementation. The repository must be public and the deployed app usable by reviewers before submission. Verify the reviewed Production SHA, assigned demo-return scope, reviewer access, all three Academy course completions, and the portal submission separately. Passing a build or opening a PR does not establish certification.

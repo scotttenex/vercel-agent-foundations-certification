@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
+    "node": "24.x",
     "pnpm": ">=11"
   },
   "scripts": {
@@ -20,7 +21,9 @@
     "smoke:returns": "node scripts/smoke-returns.mjs",
     "smoke:return-errors": "node scripts/smoke-return-errors.mjs",
     "smoke:return-redis": "node --env-file=.env.local scripts/smoke-return-redis.mjs",
-    "smoke:admin": "node --env-file=.env.local scripts/smoke-admin.mjs"
+    "smoke:admin": "node --env-file=.env.local scripts/smoke-admin.mjs",
+    "smoke:sandbox": "node --env-file=.env.local scripts/smoke-sandbox.mjs",
+    "smoke:admin-analysis": "node --env-file=.env.local scripts/smoke-admin-analysis.mjs"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.196",

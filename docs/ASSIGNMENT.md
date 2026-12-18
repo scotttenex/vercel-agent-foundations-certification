@@ -24,6 +24,25 @@ The template supplies the storefront, cart, product pages, admin login, API help
 
 A chat history remembers the current conversation. Persistent memory carries useful employee context into a new conversation. Both are required, and they solve different problems.
 
+## Implementation and evidence map
+
+The checkboxes below are the supplied acceptance checklist, not a weighted rubric or a claim of reviewer approval. Current implementation is mapped here; runtime observations and remaining release checks are in [Sandbox evidence](sandbox-runtime-evidence.md) and [setup](SETUP.md).
+
+| Requirement family | Implementation | Verification entry point |
+| --- | --- | --- |
+| Separate streamed agents, Gateway and AI Elements | `lib/agent.ts`, `lib/admin-agent.ts`, `lib/admin-model.ts`, both chat components | `pnpm test`, `pnpm smoke:shopping`, `pnpm smoke:admin` |
+| Product search/categories/details and generated cards | `lib/tools.ts`, `components/shopping-tool-result.tsx` | `pnpm smoke:catalog`; catalog contract, component and failure tests |
+| Durable shopping history and recovery | `lib/shopping-*`, shopping Workflow, session/stream routes | `pnpm smoke:redis`, `pnpm smoke:recovery` |
+| Background return admission and reliable effects | `lib/shopping-returns*`, return Workflow, owned status routes | `pnpm smoke:return-errors`, `pnpm smoke:return-redis`; optional assigned-demo `smoke:returns` |
+| Read-only admin data, filters, metadata and follow-ups | `lib/admin-tools.ts`, `lib/admin-contract.ts`, admin Workflow | `pnpm smoke:admin`; tool, request, auth and recovery tests |
+| Sandbox bash, actual arithmetic and joins | `lib/admin-artifacts.ts`, `lib/admin-analysis*`, `lib/admin-sandbox*` | `pnpm smoke:sandbox`; analysis fixtures and lifecycle/transport tests |
+| Visible running/failure/output/historical calculation details | `components/admin-command-result.tsx`, `GET /api/admin/chat/operations` | command-result and route tests; narrow-screen fixtures; live analysis smoke |
+| File-based memory preloaded into later conversations | `lib/admin-memory.ts`, workspace lifecycle, admin Workflow preload | memory fixtures, lifecycle fault tests, fresh-process Sandbox recall and live new-conversation smoke |
+| Bounded canonical history and interrupted operation receipts | `lib/admin-tool-budget.ts`, `lib/admin-completion.ts`, `lib/admin-session.ts` | batch-order, frozen-admission and lost-stream recovery regression tests |
+| Reproducible setup and reviewer handoff | `.env.example`, README, setup and architecture docs | frozen install, typecheck, production build; public access and portal submission remain release gates |
+
+**Release checks remain:** public repository, usable reviewer deployment, assigned demo-return scope, final reviewed Production SHA, Academy course completions and portal submission. A passing helper test does not replace the live demos or the certification review.
+
 ## What the assignment assesses
 
 These checks translate the supplied requirements into observable behavior. The assignment does not give point weights, a pass threshold, or a private reviewer test suite. All listed requirements remain in scope.

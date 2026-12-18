@@ -5,6 +5,8 @@ export const RESPONSE_ERROR = "I couldn't finish that response. Please try again
 const MAX_RAW_PARTS = 100_000;
 type ShoppingReadable = ReadableStream<ModelCallStreamPart> & { getTailIndex?: () => Promise<number> };
 
+export class ShoppingStreamMissingTailError extends Error {}
+
 export class ShoppingStreamOverflowError extends Error {}
 
 function checkedCount(count: number) {
@@ -18,10 +20,14 @@ function checkLimit(count: number) {
 
 // A terminal workflow can leave its writable open. Read exactly the persisted
 // tail instead of relying on EOF or discarding chunks when the run fails.
-export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
+export function shoppingSnapshot(readable: ShoppingReadable, count: number, policy?: {
+  deadline: number;
+  timeoutError: () => Error;
+}) {
   let remaining = checkedCount(count);
   checkLimit(remaining);
   const reader = readable.getReader();
+  const timeoutError = policy?.timeoutError ?? (() => new Error("Response stream timed out."));
   return new ReadableStream<ModelCallStreamPart>({
     async pull(controller) {
       if (!remaining) {
@@ -31,11 +37,14 @@ export function shoppingSnapshot(readable: ShoppingReadable, count: number) {
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        const wait = policy ? policy.deadline - Date.now() : 5000;
+        if (wait <= 0) throw timeoutError();
         const result = await Promise.race([
           reader.read(),
-          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Response stream timed out.")), 5000); }),
+          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(timeoutError()), wait); }),
         ]);
-        if (result.done) throw new Error("Response stream ended before its persisted tail.");
+        if (policy && Date.now() >= policy.deadline) throw timeoutError();
+        if (result.done) throw new ShoppingStreamMissingTailError("Response stream ended before its persisted tail.");
         remaining--;
         controller.enqueue(result.value);
       } catch (error) {
@@ -112,7 +121,7 @@ function terminalAwareStream(readable: ShoppingReadable, completed: Promise<bool
           if (readable.getTailIndex) await boundary;
           if (stopped) return;
           if (consumed === MAX_RAW_PARTS && tail !== undefined && tail > MAX_RAW_PARTS) return endOverflow(controller);
-          if (tail !== undefined && consumed < tail) throw new Error("Response stream ended before its persisted tail.");
+          if (tail !== undefined && consumed < tail) throw new ShoppingStreamMissingTailError("Response stream ended before its persisted tail.");
           controller.close();
           void stop();
         } else {
