@@ -4,7 +4,7 @@ This is the current handoff for the Vercel Agent Foundations Store Agents assign
 
 ## Current release
 
-The prior Production release was commit `2272fec`, deployment `dpl_HewJ4bkpewu65CZEx5MMjcHghDyd`. Review remediation is in [PR #9](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/9); its final reviewed merge SHA and matching Production deployment will be recorded after release. Until that verification, default-checkout alignment is pending.
+The application was released from `main` commit `03fcd52184e555010bc7017bf69c721455348d4c` after [PR #9](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/9) merged on 2026-12-22. Production deployment `dpl_39YWC2c18Npw6DaC6EVwb63uwBav` was READY with that exact Git SHA and the public alias pointed to it. The complete Production browser walkthrough passed. The following release-evidence change updates documentation and evidence only; it does not change application code. See the [recorded results](evidence/certification-review-2026-12-22/results.json).
 
 - Public source: [GitHub repository](https://github.com/scotttenex/vercel-agent-foundations-certification).
 - App: [Ship It Shop](https://vercel-agent-foundations-certificat-nu-roan.vercel.app/).
@@ -28,7 +28,7 @@ The current employee credential is configured server-side and differs from the r
 | Sandbox calculation | Two versioned joins plus support script inputs | Deterministic fixtures and isolated paid Sandbox demonstration |
 | Persistent memory | File in the same computation workspace; app preload and later recall | Lifecycle tests and isolated preference correction/new-conversation demonstration |
 | Responsive/accessibility and starter behavior | Accessible names, mobile dialogs, focus, composer, cart and login | Four viewport widths and keyboard checks; human qualification below |
-| Public complete source and matching deploy | Merge PR #9, then verify main/Production SHA | Pending final release verification |
+| Public complete source and matching deploy | PR #9 merged; Production Git SHA and public alias verified | Exact source/deployment identifiers and passing post-release walkthrough in recorded results |
 
 ## Remediation verification
 
@@ -38,7 +38,7 @@ The current employee credential is configured server-side and differs from the r
 - The owned-server live Development probe passed six durable agent turns in a disposable namespace. Both verified report versions completed, historical report details remained read-only, memory saved revision 1, correction saved revision 2, and a fresh conversation applied the corrected prefix without saving again while fetching current support data.
 - Actual Sandbox script output counted **20 fetched support tickets**: normal 3, high 8, low 8, urgent 1. This is exploratory output (`verified: false`) with integer counts summing to the full staged input; the model did not calculate from the preview.
 - The normal app passed all 11 Chromium walkthrough checks: both chats at 320/375/768/1440px, effective 640×400 reflow, keyboard focus/close, real product/cart add/quantity/subtotal/refresh/removal, and employee sign-in/sign-out. Screenshots and results: `/tmp/shipshop-remediation-app-browser`.
-- Final main/Production alignment and post-release browser walkthrough: pending release checks below.
+- Production Git SHA matched merged `main`, the canonical public alias matched the READY deployment, and all 11 post-release browser checks passed. [Shopping at 320px](evidence/certification-review-2026-12-22/shopping-320.png), [admin at 320px](evidence/certification-review-2026-12-22/admin-320.png), [cart at 375px](evidence/certification-review-2026-12-22/cart-375.png) and [sanitized results](evidence/certification-review-2026-12-22/results.json) are committed for review.
 
 The existing Workflow intermediate `import.meta` build warning remains; no lint command is configured.
 

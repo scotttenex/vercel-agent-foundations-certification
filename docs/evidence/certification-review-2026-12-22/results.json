@@ -1,0 +1,177 @@
+{
+  "date": "2026-12-22",
+  "applicationCommit": "03fcd52184e555010bc7017bf69c721455348d4c",
+  "reviewedBranchCommit": "d863a2d0f688f5b9630053d94d1d2870f2bfd375",
+  "tests": {
+    "passed": 730,
+    "failed": 0,
+    "typecheck": true,
+    "frozenInstall": true,
+    "productionBuild": true,
+    "scriptSyntax": true,
+    "diffCheck": true
+  },
+  "independentReviews": {
+    "model": "gpt-6.3-astra",
+    "code": "approved after fixes",
+    "architecture": "clear after fixes"
+  },
+  "isolatedLiveDevelopment": {
+    "passed": true,
+    "verifiedReports": 2,
+    "readonlyHistoricalDetails": true,
+    "savedRevision": 1,
+    "newConversationRecall": true,
+    "runIds": [
+      "wrun_01MAF9X0VSS1K7FXEJRGB2EXKY",
+      "wrun_01MAF9XTNZVZ98R73JGQ36ABGS",
+      "wrun_01MAF9YEMM2GA1B31179Z3T265",
+      "wrun_01MAF9YVMNX9WPB1QNB39KH5YM",
+      "wrun_01MAF9Z0RCXFF9F321BNQCG5J9",
+      "wrun_01MAF9ZBWT3JNP73R8PPR903PN"
+    ],
+    "correctedRevision": 2,
+    "correctedRecall": true,
+    "supportScript": true,
+    "fetchedCount": 20,
+    "priorityCounts": {
+      "normal": 3,
+      "high": 8,
+      "low": 8,
+      "urgent": 1
+    },
+    "runs": 6
+  },
+  "localBrowser": [
+    {
+      "area": "shopping layout/keyboard",
+      "width": 320,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 375,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 768,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 1440,
+      "passed": true
+    },
+    {
+      "area": "shopping reflow",
+      "width": 640,
+      "height": 400,
+      "passed": true,
+      "note": "Effective viewport; not browser zoom or physical keyboard proof"
+    },
+    {
+      "area": "real product/cart add/quantity/refresh/remove/disabled checkout",
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 320,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 375,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 768,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 1440,
+      "passed": true
+    },
+    {
+      "area": "admin login/logout",
+      "passed": true
+    }
+  ],
+  "production": {
+    "deploymentId": "dpl_39YWC2c18Npw6DaC6EVwb63uwBav",
+    "state": "READY",
+    "target": "production",
+    "gitRef": "main",
+    "gitCommit": "03fcd52184e555010bc7017bf69c721455348d4c",
+    "url": "https://vercel-agent-foundations-certification-1gfig09xe-tenex.vercel.app",
+    "publicAlias": "https://vercel-agent-foundations-certificat-nu-roan.vercel.app",
+    "aliasDeploymentMatches": true,
+    "browserChecks": [
+      {
+        "area": "shopping layout/keyboard",
+        "width": 320,
+        "passed": true
+      },
+      {
+        "area": "shopping layout/keyboard",
+        "width": 375,
+        "passed": true
+      },
+      {
+        "area": "shopping layout/keyboard",
+        "width": 768,
+        "passed": true
+      },
+      {
+        "area": "shopping layout/keyboard",
+        "width": 1440,
+        "passed": true
+      },
+      {
+        "area": "shopping reflow",
+        "width": 640,
+        "height": 400,
+        "passed": true,
+        "note": "Effective viewport; not browser zoom or physical keyboard proof"
+      },
+      {
+        "area": "real product/cart add/quantity/refresh/remove/disabled checkout",
+        "passed": true
+      },
+      {
+        "area": "admin layout/keyboard",
+        "width": 320,
+        "passed": true
+      },
+      {
+        "area": "admin layout/keyboard",
+        "width": 375,
+        "passed": true
+      },
+      {
+        "area": "admin layout/keyboard",
+        "width": 768,
+        "passed": true
+      },
+      {
+        "area": "admin layout/keyboard",
+        "width": 1440,
+        "passed": true
+      },
+      {
+        "area": "admin login/logout",
+        "passed": true
+      }
+    ]
+  },
+  "manualChecksUnverified": [
+    "physical phone and soft keyboard",
+    "actual browser zoom and enlarged text",
+    "screen reader",
+    "Academy course completion",
+    "private employee reviewer access",
+    "certification portal submission"
+  ]
+}
