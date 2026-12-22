@@ -28,8 +28,12 @@ export async function ensureShoppingRun(session: ShoppingSession, turn: Shopping
     throw new ShoppingSessionError(409, "The conversation changed. Reconnect before sending another message.");
   }
   let history;
-  try { history = await prepareShoppingHistory(session.id, session.messages.slice(0, turn.historyCount)); }
-  catch (error) {
+  try {
+    // Older failed turns may have persisted text with state "done".
+    const failedAssistantIds = new Set(Object.values(session.turns)
+      .filter(previous => previous.state === "failed").map(previous => previous.assistantId));
+    history = await prepareShoppingHistory(session.id, session.messages.slice(0, turn.historyCount), failedAssistantIds);
+  } catch (error) {
     if (error instanceof ShoppingSessionError && error.status === 400 && !turn.runId) {
       // A legacy reservation can fail validation before ever reaching start.
       // Do not clear it if an ambiguous admission already owns its token.

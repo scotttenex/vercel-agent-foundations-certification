@@ -51,7 +51,7 @@ Keep the project's existing `API_BASE_URL` and `BYPASS_SECRET` values. Linking a
 | `KV_REST_API_URL` | Yes | Managed Redis REST URL, injected by the connected Vercel Marketplace integration. |
 | `KV_REST_API_TOKEN` | Yes | Server-only Redis write token. The read-only token cannot update chat history. |
 | `VERCEL_OIDC_TOKEN` | Local Sandbox and Gateway | Refreshed by `vercel env pull`; deployed requests use runtime OIDC. A Gateway API key alone does not authenticate Sandbox. |
-| `ADMIN_PASSWORD` | Yes for employee login | Server-only assignment password. Configure privately; no source default. |
+| `ADMIN_PASSWORD` | Yes for employee login | Current server-only employee password. Obtain privately; the starter credential was rotated. No source default. |
 | `SHOPPING_REDIS_NAMESPACE` | No | Isolate integration fixtures. Defaults to the Vercel environment and, for previews, a hash of the Git branch. |
 | `NEXT_PUBLIC_SITE_URL` | No | Public site URL used for metadata. Defaults to `http://localhost:3000`. |
 
@@ -156,6 +156,8 @@ Deploys to [Vercel](https://vercel.com). In the project's environment variables 
 Shopping agent implementation and verification: [Slice 2 catalog notes](docs/plans/slice-2-catalog-and-product-details.md). Run `pnpm smoke:catalog` against a local dev server for the category → paginated browsing → product details demo.
 
 ## Certification handoff
+
+Start with [current certification readiness](docs/certification-readiness.md) for the latest release evidence and outstanding human checks.
 
 [Requirement coverage](docs/ASSIGNMENT.md), [setup and validation](docs/SETUP.md), and [architecture](docs/ARCH-store-agents.md) describe the implementation. The repository must be public and the deployed app usable by reviewers before submission. Verify the reviewed Production SHA, assigned demo-return scope, reviewer access, all three Academy course completions, and the portal submission separately. Passing a build or opening a PR does not establish certification.
 

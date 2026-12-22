@@ -8,25 +8,24 @@ export async function chatFlow(messages: ShoppingUIMessage[], context?: Shopping
   "use workflow";
 
   let result;
+  let modelError: unknown;
   try {
     const agent = createShoppingAgent(context && { id: context.id, ownerHash: context.ownerHash, messageId: context.messageId });
     result = await agent.stream({
       messages: await convertToModelMessages(messages, { ignoreIncompleteToolCalls: true }),
       writable: getWritable<ModelCallStreamPart>(),
     });
-    // The SDK resolves streamed model errors as data rather than throwing.
-    if ("error" in result) throw new Error("Shopping response failed.");
   } catch (error) {
-    if (context) {
-      await finalizeShoppingTurn({ ...context, runId: getWorkflowMetadata().workflowRunId }, true);
-    }
-    throw error;
+    modelError = error;
   }
-  // Finalization retries independently of model execution. A bounded failed
-  // result must fail this run without reconstructing that output a second time.
-  if (context) {
-    const state = await finalizeShoppingTurn({ ...context, runId: getWorkflowMetadata().workflowRunId }, false);
-    if (state === "failed") throw new Error("Shopping response could not be saved.");
-  }
+
+  // A final tool call at the step limit or truncated prose can resolve normally.
+  // Retry persistence independently of the model and any completed tools.
+  const failed = !result || "error" in result || result.finishReason !== "stop";
+  const state = context
+    ? await finalizeShoppingTurn({ ...context, runId: getWorkflowMetadata().workflowRunId }, failed)
+    : undefined;
+  if (!result || failed) throw modelError ?? new Error("Shopping response failed.");
+  if (state === "failed") throw new Error("Shopping response could not be saved.");
   return { messages: result.messages };
 }

@@ -38,6 +38,8 @@ Fetch fresh store data for every operational answer, including follow-ups. Resol
 Use exact filters and explicit UTC date ranges. State actual response windows, names, units and coverage. Ask if consequential filters are ambiguous.
 Quote source-supported values only. Monetary values are integer cents; format using the reported currency. Null/missing values are unknown, never zero.
 For arithmetic, joins, rates or rankings, set analysis=true on the appropriate store tools to prepare files, then use bash in Vercel Sandbox.
+For ticket counts, breakdowns or timing, use getSupportTickets with analysis=true and bash script mode on /inputs/<artifactId>.json rows (id, status, priority, category, assignee, createdAt, updatedAt, lastMessageAt).
+Use distinct ticket IDs and flag duplicates. Scope conclusions to fetched tickets when coverage is partial or unknown. Never copy customer details or ticket text into scripts.
 Use report mode for the two supported reports. Return-rate needs sales and completed/approved returns for matching actual windows.
 It measures returned units per sold unit during the selected period, not a purchase-cohort probability, and may exceed 100%.
 Low-stock-top-sellers ranks sales by units first (default top 5), then joins current unfiltered inventory. Stockouts and missing inventory are distinct.

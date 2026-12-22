@@ -83,7 +83,7 @@ test("catalog filters and detail IDs reject invalid bounds", () => {
 });
 
 test("all known shopping tools support failed-call cleanup; admin tools stay blocked", () => {
-  for (const toolName of ["searchProducts", "getAllCategories", "getProductDetails"]) {
+  for (const toolName of ["searchProducts", "getAllCategories", "getProductDetails", "returnOrder", "getReturnStatus"]) {
     const parsed = shoppingRequestSchema.parse(request([
       { id: "failed", role: "assistant", parts: [{ type: "dynamic-tool", toolName, state: "output-error" }] }, user,
     ]));

@@ -3,8 +3,9 @@ import { getStepMetadata, RetryableError } from "workflow";
 import { start } from "workflow/api";
 import { HookConflictError } from "workflow/errors";
 import { ApiRequestError, getCategories, getProductById, getProductsPage, getProductStock } from "./api";
-import { returnOrderInputSchema, returnTaskSchema, type ReturnTask } from "./return-contract";
-import { attachReturnStep, reserveReturnStep, type ReturnOwner } from "./shopping-returns";
+import { getReturnStatusInputSchema, returnOrderInputSchema, returnTaskSchema, type ReturnTask } from "./return-contract";
+import { readSession, ShoppingSessionError } from "./shopping-session";
+import { attachReturnStep, readReturnTask, reserveReturnStep, type ReturnOwner } from "./shopping-returns";
 import { returnFlow } from "./workflows/return-flow";
 import {
   categoriesInputSchema, categoriesOutputSchema, isTransientCatalogStatus,
@@ -149,9 +150,44 @@ async function returnOrder(context: ReturnOwner | undefined, input: z.infer<type
   catch { throw new Error("We couldn't confirm the return request. Check again with the same order and reason."); }
 }
 
+async function getReturnStatusStep(owner: Pick<ReturnOwner, "id" | "ownerHash">, actionId: string) {
+  "use step";
+  try {
+    const session = await readSession(owner.id, owner.ownerHash);
+    const referenced = Object.values(session.turns ?? {}).some(turn =>
+      turn.returnReferences?.some(reference => reference.actionId === actionId));
+    return await readReturnTask(session, actionId, referenced);
+  } catch (error) {
+    if (error instanceof ShoppingSessionError && error.status === 404) {
+      return "Return request not found in this conversation or expired. Do not submit another request.";
+    }
+    const { attempt, maxAttempts } = getStepMetadata();
+    if (attempt < maxAttempts) {
+      throw new RetryableError("Return tracking temporarily unavailable.", { retryAfter: `${attempt}s` });
+    }
+    return "Return tracking is temporarily unavailable. Processing and outcome are unconfirmed. Check again later without resubmitting.";
+  }
+}
+
+async function getReturnStatus(context: ReturnOwner | undefined, input: z.infer<typeof getReturnStatusInputSchema>) {
+  if (!context?.id || !context.ownerHash) throw new Error("A shopping conversation is required to check return status.");
+  const parsed = getReturnStatusInputSchema.safeParse(input);
+  if (!parsed.success) throw new Error("Invalid return reference. Use the saved action ID.");
+  const result = await getReturnStatusStep({ id: context.id, ownerHash: context.ownerHash }, parsed.data.actionId);
+  // Raise a tool error outside the step so permanent misses don't trigger Workflow retries.
+  if (typeof result === "string") throw new Error(result);
+  return result;
+}
+
 export function createShoppingTools(context?: ReturnOwner) {
   return {
     ...catalogTools,
+    getReturnStatus: tool({
+      description: "Read the current status of a saved return using its actionId from this conversation. Always use this for status follow-ups. Never starts or repeats a return.",
+      inputSchema: getReturnStatusInputSchema,
+      outputSchema: returnTaskSchema,
+      execute: input => getReturnStatus(context, input),
+    }),
     returnOrder: tool({
       description: "Start a background return for an entire order only when requested by the shopper. Use their exact order ID and reason. Repeats keep the original request. Starting is not filing or refund issuance.",
       inputSchema: returnOrderInputSchema,

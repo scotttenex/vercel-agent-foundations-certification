@@ -33,4 +33,6 @@ export const returnTaskSchema = z.object({
   failure: z.enum(Object.keys(returnFailureMessages) as [ReturnFailure, ...ReturnFailure[]]).optional(),
 }).strict();
 
+export const getReturnStatusInputSchema = returnTaskSchema.pick({ actionId: true });
+
 export type ReturnTask = z.infer<typeof returnTaskSchema>;

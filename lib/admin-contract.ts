@@ -38,6 +38,7 @@ export const supportTicketsInputSchema = z.strictObject({
   category: category.optional(),
   assignee: z.string().trim().min(1).optional(),
   limit,
+  analysis: z.boolean().optional(),
 }).refine(ordered, rangeError);
 
 export const returnsHistoryInputSchema = z.strictObject({
@@ -78,11 +79,14 @@ function records<Row extends z.ZodType, Meta extends z.ZodType>(row: Row, meta: 
   ]);
 }
 
+export const supportAnalysisRowSchema = z.strictObject({
+  id: z.string().min(1), status: ticketStatus, priority, category,
+  assignee: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(), lastMessageAt: z.string(),
+});
 export const supportTicketsOutputSchema = records(z.object({
-  id: z.string(), subject: z.string(), status: ticketStatus, priority, category,
+  ...supportAnalysisRowSchema.shape, id: z.string(), subject: z.string(),
   customerEmail: z.string(), relatedOrderId: z.string().nullable(), relatedReturnId: z.string().nullable(),
-  assignee: z.string().nullable(), messagePreview: z.string(),
-  createdAt: z.string(), updatedAt: z.string(), lastMessageAt: z.string(),
+  messagePreview: z.string(),
 }), rangeMeta);
 
 export const returnsHistoryOutputSchema = records(z.object({
@@ -116,14 +120,15 @@ export type SalesAnalyticsOutput = z.infer<typeof salesAnalyticsOutputSchema>;
 // variant keeps existing read results and saved conversations valid.
 export const adminAnalysisPreviewSchema = z.strictObject({
   analysis: z.strictObject({
-    artifactId: z.string().min(1).optional(), sourceKind: z.enum(["returns", "sales", "inventory"]),
+    artifactId: z.string().min(1).optional(), sourceKind: z.enum(["returns", "sales", "inventory", "support"]),
     fetchedCount: count, shownCount: count.max(3), omittedCount: count,
     coverage: z.strictObject({ state: z.enum(["complete", "partial", "unknown"]), reasons: z.array(z.string()) }),
     responseWindow: z.strictObject({ from: date, to: date }).nullable().optional(),
     sourceCurrency: currency.optional(), artifactUnavailable: z.string().optional(),
   }),
   data: z.array(z.record(z.string(), z.unknown())).max(3), notice: z.string(),
-}).refine(value => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 1536,
+}).refine(value => value.analysis.sourceKind !== "support" || value.data.every(row => supportAnalysisRowSchema.safeParse(row).success),
+  "Invalid support calculation preview.").refine(value => new TextEncoder().encode(JSON.stringify(value)).byteLength <= 1536,
   "The analysis preview is too large.");
 
 // Check the role-specific allowlist before safeValidateUIMessages checks

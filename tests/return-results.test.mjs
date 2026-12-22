@@ -5,7 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Chat } from "@ai-sdk/react";
 import swc from "next/dist/build/swc/index.js";
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 
 // Render the real chat, tool dispatch, return card and formatter without browser controls.
@@ -41,7 +42,7 @@ registerHooks({
   },
 });
 
-const { SavedReturnCards } = await import("../components/shopping-return-result.tsx");
+const { ReturnStatusProvider, SavedReturnCards } = await import("../components/shopping-return-result.tsx");
 const { AgentChat } = await import("../components/agent-chat.tsx");
 const { ShoppingToolResult } = await import("../components/shopping-tool-result.tsx");
 const receipt = { actionId: crypto.randomUUID(), orderId: "10001", status: "queued", message: "private upstream message" };
@@ -184,4 +185,83 @@ test("uncertain service errors show sanitized technical guidance without a refun
   assert.match(html, /store service could not confirm/i);
   assert.match(html, /Check status again/);
   assert.doesNotMatch(html, /declined|rejected|private upstream/);
+});
+
+for (const type of ["dynamic-tool", "tool-getReturnStatus"]) {
+  test(type + " status recovery renders the tracked result once and distinguishes lookup failures", () => {
+    const status = { ...part, type, toolName: "getReturnStatus", input: { actionId: receipt.actionId },
+      output: { ...receipt, status: "filed", returnId: "ret-101" } };
+    const chat = new Chat({ messages: [{ role: "assistant", id: "answer", parts: [status] }] });
+    const html = renderToStaticMarkup(createElement(AgentChat, { chat, phase: "ready", returnReferences: [receipt] }));
+    assert.match(html, /Return filed/);
+    assert.match(html, /ret-101/);
+    assert.doesNotMatch(html, /Checking saved return request|private upstream/);
+    assert.match(render({ ...status, state: "input-available" }, true), /Checking return status/);
+    const error = render({ ...status, state: "output-error", errorText: "private upstream" });
+    assert.match(error, /return status/i);
+    assert.doesNotMatch(error, /Starting your return|private upstream|request not confirmed/);
+  });
+}
+
+// Mount React DOM against just the host operations used by these text-only cards.
+// Keep the provider mounted as each new tool result replaces the previous card.
+function mountReturnProvider(t) {
+  const document = new EventTarget();
+  const window = { document, HTMLIFrameElement: class {} };
+  class Element extends EventTarget {
+    nodeType = 1;
+    ownerDocument = document;
+    children = [];
+    constructor(tag) { super(); this.tagName = tag.toUpperCase(); }
+    setAttribute() {}
+    removeAttribute() {}
+    appendChild(node) { this.children.push(node); }
+    removeChild(node) { this.children.splice(this.children.indexOf(node), 1); }
+    set textContent(text) { this.children = [text]; }
+    get textContent() { return this.children.map(node => node.textContent ?? node).join(""); }
+  }
+  Object.assign(document, {
+    defaultView: window, createElement: tag => new Element(tag),
+    createTextNode: text => ({ nodeType: 3, textContent: text }),
+  });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const container = new Element("div");
+  const root = createRoot(container);
+  t.after(async () => {
+    await act(() => root.unmount());
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  });
+  return async (type, output) => {
+    const result = createElement(ShoppingToolResult, { key: type, part: { ...part, type, output }, active: false });
+    await act(() => root.render(createElement(ReturnStatusProvider, { hasReferences: true }, result)));
+    return container.textContent;
+  };
+}
+
+for (const [update, expected] of [
+  [{ status: "outcome_unknown" }, /Return outcome unknown/],
+  [{ status: "notifying" }, /Simulating a return notification/],
+  [{ status: "authorizing", refund: { amount: 1200, currency: "USD" } }, /Refund pre-authorized only.*12\.00/],
+]) {
+  test("fresh " + update.status + " survives a cached queue and failed refresh", async t => {
+    const read = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+    const show = mountReturnProvider(t);
+    assert.match(await show("tool-returnOrder", receipt), /Waiting to start/);
+    const text = await show("tool-getReturnStatus", { ...receipt, ...update });
+    assert.equal(read.mock.callCount(), 2);
+    assert.match(text, /couldn’t refresh/);
+    assert.match(text, expected);
+    assert.doesNotMatch(text, /Waiting to start/);
+    assert.match(await show("tool-returnOrder", receipt), expected);
+  });
+}
+
+test("a saved definitive result still beats an inconclusive status lookup", async t => {
+  const read = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  const show = mountReturnProvider(t);
+  assert.match(await show("tool-returnOrder", { ...receipt, status: "filed", returnId: "ret-100" }), /Return filed/);
+  assert.match(await show("tool-getReturnStatus", { ...receipt, status: "outcome_unknown" }), /Return filed.*ret-100/);
+  assert.equal(read.mock.callCount(), 0);
 });

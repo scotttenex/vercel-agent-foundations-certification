@@ -1,8 +1,10 @@
 # Certification release — 2026-12-18
 
+Historical release record. See [current certification readiness](certification-readiness.md) for the latest implementation, source/deployment alignment and outstanding checks.
+
 The application from [PR #7](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/7) is merged and deployed. The repository is public. Certification submission and coursework completion are **not yet verified**.
 
-The December 22 [recovery/interface follow-up](recovery-interface-evidence.md) implements and locally demonstrates recovery from the streamed failure described below, plus the full automated app keyboard/cart/viewport walkthrough. Its separate Preview/review evidence does not change the historical Production results in this document. Real-device, actual zoom and screen-reader qualification remain explicit manual checks.
+The December 22 [recovery/interface follow-up](recovery-interface-evidence.md) implements and locally demonstrates recovery from the streamed failure described below, plus the full automated app keyboard/cart/viewport walkthrough. That follow-up was subsequently deployed to Production at `2272fec`; the observations below remain the historical December 18 results. Real-device, actual zoom and screen-reader qualification remain explicit manual checks.
 
 ## Reviewer entry points
 

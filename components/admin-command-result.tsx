@@ -25,11 +25,17 @@ type OperationPart = {
 
 type Coverage = { state: "complete" | "partial" | "unknown"; reasons: string[] };
 const coverageLabels = { complete: "Complete", partial: "Partial", unknown: "Unknown" };
-export const analysisSourceLabels = { sales: "Sales", returns: "Returns", inventory: "Inventory" };
+export const analysisSourceLabels = { support: "Support tickets", sales: "Sales", returns: "Returns", inventory: "Inventory" };
 const reasonLabels: Record<string, string> = {
   actual_windows_differ: "The returned reporting windows differ",
   inventory_not_atomic: "Inventory was observed across multiple pages at different times",
   requested_window_differs: "The returned dates differ from the requested dates",
+  support_limit_reached: "The support lookup reached its ticket limit",
+  support_count_mismatch: "The reported ticket count differs from the number fetched",
+  support_filter_mismatch: "Some tickets do not match the requested filters",
+  support_timestamp_invalid: "Some ticket timestamps could not be verified",
+  support_timestamp_outside_window: "Some tickets were created outside the reporting window",
+  support_duplicate_tickets: "The lookup returned repeated ticket IDs",
   returns_limit_reached: "The returns lookup reached its record limit",
   returns_count_mismatch: "The reported returns count differs from the number of rows fetched",
   inventory_page_failed: "An inventory page could not be fetched",

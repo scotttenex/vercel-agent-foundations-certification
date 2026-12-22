@@ -4,7 +4,14 @@ import { formatPrice } from "@/lib/format";
 import { isReturnTerminal, selectReturnView, watchReturnStatus, type ReturnView } from "@/lib/return-client";
 import { returnFailureMessages, returnTaskSchema, type ReturnTask } from "@/lib/return-contract";
 
-type ReturnPart = Extract<ShoppingUIMessage["parts"][number], { type: "tool-returnOrder" | "dynamic-tool" }>;
+type MessagePart = ShoppingUIMessage["parts"][number];
+type ReturnPart = Extract<MessagePart, { type: "tool-returnOrder" | "tool-getReturnStatus" }>
+  | (Extract<MessagePart, { type: "dynamic-tool" }> & { toolName: "returnOrder" | "getReturnStatus" });
+
+export function isReturnPart(part: MessagePart): part is ReturnPart {
+  return part.type === "tool-returnOrder" || part.type === "tool-getReturnStatus"
+    || (part.type === "dynamic-tool" && (part.toolName === "returnOrder" || part.toolName === "getReturnStatus"));
+}
 
 // Scoped by the sidebar's owner key, so remounting a card during chat recovery
 // cannot replace a confirmed status with an older historical receipt.
@@ -30,21 +37,29 @@ const progress = {
 } satisfies Record<ReturnTask["status"], string>;
 
 export function ShoppingReturnResult({ part, active }: { part: ReturnPart; active: boolean }) {
+  const statusLookup = part.type === "tool-getReturnStatus" || (part.type === "dynamic-tool" && part.toolName === "getReturnStatus");
   if (part.state === "output-available") {
     const result = returnTaskSchema.safeParse(part.output);
     if (result.success) {
       const task = result.data;
-      return <ReturnCard key={`${task.actionId}-${task.orderId}`} initial={task} referenceOnly={task.admission === "unconfirmed"} />;
+      return <ReturnCard key={`${task.actionId}-${task.orderId}`} initial={task} statusLookup={statusLookup} referenceOnly={task.admission === "unconfirmed"} />;
     }
   }
   const unconfirmed = part.state === "output-error" || part.state === "output-denied" || part.state === "output-available";
+  if (statusLookup) {
+    return <p role="status" className="text-sm text-muted-foreground">{
+      active && !unconfirmed ? "Checking return status…" : "We couldn’t verify your return status. Check the saved request or contact support. Don’t submit another return."
+    }</p>;
+  }
   return <p role="status" className="text-sm text-muted-foreground">{
     unconfirmed ? "Return request not confirmed. Check this chat before making another request."
       : active ? "Starting your return…" : "Return interrupted. Reconnect to check its status. Don’t submit it again."
   }</p>;
 }
 
-export function ReturnCard({ initial, referenceOnly = false }: { initial: ReturnTask; referenceOnly?: boolean }) {
+export function ReturnCard({ initial, referenceOnly = false, statusLookup = false }: {
+  initial: ReturnTask; referenceOnly?: boolean; statusLookup?: boolean;
+}) {
   const snapshots = useContext(ReturnSnapshots);
   const card = useRef<HTMLElement>(null);
   const watcher = useRef<ReturnType<typeof watchReturnStatus> | null>(null);
@@ -53,7 +68,9 @@ export function ReturnCard({ initial, referenceOnly = false }: { initial: Return
   const [restored] = useState(() => {
     const saved = snapshots?.get(receipt.actionId);
     if (saved?.orderId !== receipt.orderId) return undefined;
-    return receipt.status === "filed" || receipt.status === "failed" ? selectReturnView({ task: receipt }, saved).task : saved;
+    // A lookup supersedes cached progress, while a historical admission may predate it.
+    return statusLookup || receipt.status === "filed" || receipt.status === "failed"
+      ? selectReturnView({ task: receipt }, saved).task : saved;
   });
   const [startingTask] = useState(() => restored
     ? { ...restored, ...(receipt.notice ? { notice: receipt.notice } : {}) } : receipt);

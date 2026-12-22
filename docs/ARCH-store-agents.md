@@ -34,7 +34,7 @@ flowchart LR
   L --> VM
 ```
 
-The existing storefront uses `lib/api.ts` and `lib/types.ts`. The customer agent has catalog reads and background returns. The employee agent has read-only support/returns/inventory/sales/catalog reads plus `bash`, `saveMemory` and `getAnalysisResult`. Neither registration is selected from browser-supplied role names. Application admin access is an opaque, revocable Redis-backed session, independently checked by pages, endpoints, model steps and protected tools.
+The existing storefront uses `lib/api.ts` and `lib/types.ts`. The customer agent has catalog reads, background returns and an owned read-only return-status lookup. The employee agent has read-only support/returns/inventory/sales/catalog reads plus `bash`, `saveMemory` and `getAnalysisResult`. Neither registration is selected from browser-supplied role names. Application admin access is an opaque, revocable Redis-backed session, independently checked by pages, endpoints, model steps and protected tools.
 
 Both chats use AI SDK streaming and the provided AI Elements. `@ai-sdk/workflow` runs model calls and tool execution through compiled Workflow steps. Both models go through AI Gateway. Node-only file, credential, provider and coordination code stays behind step boundaries; generated code runs only in the VM.
 
@@ -110,3 +110,9 @@ Next.js 16 / React 19 / Node 24 run on the existing Vercel project with managed 
 A transient store failure can retry inside its durable tool step. Confirmed return actions are reused; uncertain external effects do not repeat blindly. An ambiguous Sandbox dispatch remains uncertain until exact evidence resolves it. A missing/corrupt workspace blocks memory/calculation without preventing ordinary store reads. Generic command failure, output truncation, capacity limits and incomplete history remain visible.
 
 Code rollback does not reverse return effects or persistent memory. Preserve workspace coordination and files. Source publicity, anonymous reviewer access, assigned demo-return isolation, coursework and certification submission remain separate release gates recorded in the setup/evidence docs.
+
+## Certification review remediation
+
+Shopping treats every non-`stop` model finish as unsuccessful. Failed prose is visibly interrupted and excluded from future model context, including legacy ended prose from failed canonical turns; completed tool receipts remain available. Finalization retries independently of model execution. A new `getReturnStatus` tool reads the existing owned return projection in a durable step without admitting or waking work. Each status answer uses a fresh observation, while prior receipts remain historical.
+
+Support-ticket reads can prepare `support` artifacts for Sandbox script calculations. Prepared rows retain operational classification, staff assignment and timestamps, excluding customer identifiers and ticket text. The existing provenance, bounded previews, partial-coverage handling and workspace rules apply. Support inputs do not change the two versioned verified report contracts.

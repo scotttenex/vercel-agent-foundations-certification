@@ -4,6 +4,7 @@ import {
   inventoryStockOutputSchema,
   returnsHistoryInputSchema,
   salesAnalyticsInputSchema,
+  supportAnalysisRowSchema, supportTicketsInputSchema,
   type InventoryStockOutput,
 } from "./admin-contract";
 import { paginationSchema } from "./shopping-contract";
@@ -29,7 +30,7 @@ const currency = z.string().regex(/^[a-z]{3}$/i);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const artifactId = z.string().regex(/^analysis_[a-f0-9]{64}$/);
 
-export const adminAnalysisSourceKindSchema = z.enum(["returns", "sales", "inventory"]);
+export const adminAnalysisSourceKindSchema = z.enum(["returns", "sales", "inventory", "support"]);
 export const adminAnalysisIdentitySchema = z.strictObject({
   conversationId: id.max(256),
   runId: id.max(256),
@@ -41,6 +42,12 @@ const coverageState = z.enum(["complete", "partial", "unknown"]);
 export const adminAnalysisCoverageReasonSchema = z.enum([
   "requested_window_differs",
   "outside_documented_history",
+  "support_limit_reached",
+  "support_count_mismatch",
+  "support_filter_mismatch",
+  "support_timestamp_invalid",
+  "support_timestamp_outside_window",
+  "support_duplicate_tickets",
   "returns_limit_reached",
   "returns_count_mismatch",
   "returns_selection_excludes_eligible",
@@ -112,6 +119,14 @@ export function readInventoryAnalysisPage(result: InventoryStockOutput, page: nu
 export const adminAnalysisArtifactSchema = z.discriminatedUnion("sourceKind", [
   z.strictObject({
     ...base,
+    sourceKind: z.literal("support"),
+    requestedFilters: supportTicketsInputSchema.safeExtend({ analysis: z.never().optional() }),
+    responseWindow: window,
+    sourceMetadata: z.strictObject({ count, effectiveLimit: count.min(1).max(500), timestamp: z.literal("createdAt") }),
+    rows: z.array(supportAnalysisRowSchema),
+  }),
+  z.strictObject({
+    ...base,
     sourceKind: z.literal("returns"),
     requestedFilters: returnsHistoryInputSchema.safeExtend({ analysis: z.never().optional() }),
     responseWindow: window,
@@ -178,6 +193,7 @@ export const adminAnalysisManifestSchema = z.strictObject({
 });
 
 const reportSource = sourceReference.extend({
+  sourceKind: adminAnalysisSourceKindSchema.exclude(["support"]),
   fetchedAt: adminAnalysisIdentitySchema.shape.fetchedAt.optional(),
   responseWindow: window.nullable(),
   coverage: coverage.omit({ shownCount: true }),

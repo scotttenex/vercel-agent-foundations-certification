@@ -591,6 +591,41 @@ test("failed-turn finalization retries storage errors and preserves completed to
   run.end("failed");
 });
 
+test("text-end before a model error preserves the completed lookup alone for follow-up", async () => {
+  runtime.hold = true;
+  runtime.parts = [...raw.slice(0, -1), { type: "error", error: new Error("model failure") }];
+  const client = await open();
+  const response = await client.post(submission(client.initial));
+  const run = runtime.runs.get(checkStream(response));
+  run.end("failed");
+  await chunks(response);
+  const saved = await client.load();
+  assert.equal(saved.lastTurnState, "failed");
+  assert.equal(saved.messages[1].parts.find(p => p.type === "text").state, "streaming");
+  runtime.hold = false;
+  runtime.parts = raw;
+  await chunks(await client.post(submission(saved, user("next"))));
+  const previous = runtime.starts[1].history[1];
+  assert.ok(previous.parts.some(p => p.toolCallId === "lookup" && p.state === "output-available"));
+  assert.ok(!previous.parts.some(p => p.type === "text" || p.type === "reasoning"));
+});
+
+test("legacy failed answers with done text stay out of follow-ups even after another success", async () => {
+  const client = await open();
+  await client.send("Find mugs");
+  const record = [...store.values()][0];
+  const legacy = JSON.parse(record.messages[1]);
+  assert.equal(legacy.parts.find(p => p.type === "text").state, "done");
+  Object.values(record.turns)[0].state = record.lastTurnState = "failed";
+  await chunks(await client.post(submission(await client.load(), user("next"))));
+  await chunks(await client.post(submission(await client.load(), user("third"))));
+  const history = runtime.starts[2].history;
+  assert.equal(history[1].id, legacy.id);
+  assert.ok(history[1].parts.some(p => p.toolCallId === "lookup" && p.state === "output-available"));
+  assert.ok(!history[1].parts.some(p => p.type === "text"));
+  assert.ok(history[3].parts.some(p => p.type === "text" && p.text === "A useful answer"));
+});
+
 test("an assistant ID collision is rejected without reserving another turn", async () => {
   const client = await open();
   await client.send("Find mugs");

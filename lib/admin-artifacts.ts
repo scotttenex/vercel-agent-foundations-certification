@@ -1,6 +1,7 @@
 import { FatalError } from "workflow";
 import {
   adminAnalysisPreviewSchema,
+  type SupportTicketsInput, type SupportTicketsOutput,
   type ReturnsHistoryInput, type ReturnsHistoryOutput,
   type SalesAnalyticsInput, type SalesAnalyticsOutput,
   type InventoryStockInput, type InventoryStockOutput,
@@ -67,6 +68,12 @@ async function prepare(context: AdminWorkspaceContext, toolCallId: string, fetch
     Object.assign(output, candidate);
   }
   return adminAnalysisPreviewSchema.parse(output);
+}
+
+export function prepareSupportAnalysis(context: AdminWorkspaceContext, toolCallId: string, input: SupportTicketsInput, result: Observed<SupportTicketsOutput>) {
+  const { analysis: _analysis, ...requestedFilters } = input;
+  const { analysisFetchedAt, ...records } = result;
+  return prepare(context, toolCallId, analysisFetchedAt, { sourceKind: "support", requestedFilters, result: records });
 }
 
 export function prepareReturnsAnalysis(context: AdminWorkspaceContext, toolCallId: string, input: ReturnsHistoryInput, result: Observed<ReturnsHistoryOutput>) {

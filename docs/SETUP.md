@@ -33,7 +33,7 @@ The project already exists. Keep its provided `API_BASE_URL` and `BYPASS_SECRET`
 | --- | --- |
 | `API_BASE_URL` | Assigned store API base URL; preserve the existing project value. |
 | `BYPASS_SECRET` | Assigned server-side store API access value; preserve the existing project value. |
-| `ADMIN_PASSWORD` | Server-only employee password supplied in the assignment. Required; no source default. |
+| `ADMIN_PASSWORD` | Current server-only employee password, configured privately in the linked project. Required; no source default. |
 | `VERCEL_OIDC_TOKEN` | Local authentication for AI Gateway and Sandbox, pulled by the CLI. Local tokens expire after approximately 12 hours. |
 | `AI_GATEWAY_API_KEY` | Optional alternative for Gateway. Not needed for the verified OIDC setup. If chosen, configure the intended Vercel environments too. |
 | `KV_REST_API_URL` | Managed Redis REST URL, injected by the connected `ship-shop-chat` Upstash Marketplace resource. |
@@ -42,7 +42,7 @@ The project already exists. Keep its provided `API_BASE_URL` and `BYPASS_SECRET`
 | `WORKFLOW_TEST_FAIL_ONCE` | Optional local retry demonstration; active only in development. Do not set it on Vercel. |
 | `NEXT_PUBLIC_SITE_URL` | Optional public metadata URL; not a secret. |
 
-If `ADMIN_PASSWORD` is stored as a Vercel Secret, environment pulls omit it. Set it privately in `.env.local` using the assignment value before running employee login. Never paste its value into source or shell arguments.
+If `ADMIN_PASSWORD` is stored as a Vercel Secret, environment pulls omit it. Obtain the current configured credential privately from the project owner and set it in `.env.local` before running employee login. The original starter credential has been rotated. Never paste its value into source or shell arguments.
 
 Refresh authentication with `vercel env pull .env.local --environment development`, then restart the development server. Vercel deployments receive runtime OIDC authentication automatically.
 
@@ -55,7 +55,7 @@ npx --yes pnpm@12.18.0 install --frozen-lockfile
 npx --yes pnpm@12.18.0 dev
 ```
 
-Open `http://localhost:3000`. Verify products load from the real API. Visit `/admin` and use the assignment password configured in server-only `ADMIN_PASSWORD`. Open the header robot icon to use the shopping chat. The admin chat supports read-only operational questions, follow-ups and refresh recovery.
+Open `http://localhost:3000`. Verify products load from the real API. Visit `/admin` and use the current privately supplied password configured in server-only `ADMIN_PASSWORD`. Open the header robot icon to use the shopping chat. The admin chat supports read-only operational questions, follow-ups and refresh recovery.
 
 ## Workflow development
 
@@ -156,3 +156,19 @@ Restart the server with `WORKFLOW_TEST_MODEL_FAILURE=before-output` to demonstra
 For a normal server, omit all fault variables and run the browser check without `APP_BROWSER_RETRY`. It checks both chats at 320/375/768/1440 pixels, effective short-viewport reflow, keyboard close/focus, real product/cart persistence and admin sign-in/sign-out. It leaves checkout disabled and does not perform return effects, Sandbox commands or memory writes. Actual zoom, physical devices and screen readers still require the [manual checks](recovery-interface-evidence.md#remaining-manual-qualification).
 
 `SHOPPING_SMOKE_URL` and `APP_BROWSER_URL` select an exact app deployment rather than the default `http://localhost:3112`. For a same-project protected Preview, refresh the local OIDC token, set `MODEL_RETRY_TRUSTED_OIDC=1` for the stream smoke or `APP_BROWSER_TRUSTED_OIDC=1` for the browser, and keep the application admin password configured. Those switches add the token only to the exact app origin; they never print it or attach it to third-party product images. Do not disable Deployment Protection or admin authentication for these checks. Use deployment-scoped fault variables for a disposable Preview, then retain a normal fault-free Preview for review. Never configure a fixture on Production.
+
+## Certification review follow-up
+
+[Current readiness](certification-readiness.md) is the submission checklist and release pointer. The dated release and recovery documents retain their historical observations. Reviewers should clone `main` after the remediation is merged and compare its SHA with the recorded Production deployment. Obtain employee access through a private channel; no credential belongs in the submission source.
+
+Shopping status questions use a fresh, owned `getReturnStatus` lookup; historical return receipts are not current status. Support calculations use `getSupportTickets` with `analysis: true` to prepare sanitized inputs for Sandbox script mode. Both existing verified report formats remain unchanged.
+
+Stop any Development server in this checkout before running the isolated live review probe:
+
+```bash
+SHOPPING_REDIS_NAMESPACE="cert-review-$(node -p 'crypto.randomUUID()')" \
+SMOKE_BASE_URL=http://127.0.0.1:3112 \
+pnpm smoke:admin-analysis --review
+```
+
+Review mode launches and stops its own Development server with the disposable namespace and a one-time employee credential. It refuses occupied ports, non-local targets or missing isolation, and only accepts completed responses from the expected run. It reads actual store data and uses paid Gateway/Sandbox services; memory writes are confined to that disposable workspace. It verifies both reports, support arithmetic, correction of a saved preference, and new-conversation recall with fresh data. Never run this mode against Production or concurrently with a build.

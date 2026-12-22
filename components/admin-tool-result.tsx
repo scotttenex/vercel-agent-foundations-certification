@@ -86,7 +86,7 @@ function salesLine({ unitsSold, ordersCount, revenue }: {
 }
 
 const sources = {
-  getReturnsHistory: "returns", getInventoryStock: "inventory", getSalesAnalytics: "sales",
+  getSupportTickets: "support", getReturnsHistory: "returns", getInventoryStock: "inventory", getSalesAnalytics: "sales",
 } as const;
 
 function AnalysisPreview({ value }: { value: ReturnType<typeof adminAnalysisPreviewSchema.parse> }) {
@@ -109,6 +109,9 @@ function AnalysisPreview({ value }: { value: ReturnType<typeof adminAnalysisPrev
         const label = typeof name === "string" && name ? name : "Source record";
         return <li key={index}>
           <h4 className="font-medium">{sourceKind === "returns" && label !== "Source record" ? `Return ${label}` : label}</h4>
+          {sourceKind === "support" && (
+            <p>{[row.status, row.priority, row.category, row.assignee ?? "Unassigned"].filter(value => typeof value === "string").join(" · ")}</p>
+          )}
           {sourceKind === "sales" && typeof row.unitsSold === "number" && <p>{quantity(row.unitsSold, "unit")} sold</p>}
           {sourceKind === "inventory" && typeof row.stock === "number" && (
             <p>{quantity(row.stock, "unit")}{row.inStock === false ? " · Out of stock" : row.lowStock === true ? " · Low stock" : ""}</p>
@@ -154,7 +157,7 @@ export const AdminToolResult = memo(function AdminToolResult({ part, active, sco
 
   const inventoryFilters = name === "getInventoryStock" ? inventoryStockHistoryInputSchema.safeParse(part.input ?? {}) : undefined;
   if (inventoryFilters && !inventoryFilters.success) return unavailable;
-  if (name === "getReturnsHistory" || name === "getInventoryStock" || name === "getSalesAnalytics") {
+  if (name === "getSupportTickets" || name === "getReturnsHistory" || name === "getInventoryStock" || name === "getSalesAnalytics") {
     const output = part.output;
     const preview = adminAnalysisPreviewSchema.safeParse(
       output && typeof output === "object" && "analysis" in output && !("notice" in output)

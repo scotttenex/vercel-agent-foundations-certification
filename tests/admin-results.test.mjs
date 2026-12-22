@@ -318,3 +318,20 @@ test("the same chat renders user text, tool results and streamed Markdown in ord
   assert.equal(recovered.match(/Desk lamp/g)?.length, 1);
   assert.deepEqual(chat.messages, messages);
 });
+
+test("support calculation previews show ticket filters and coverage without a full ticket card", () => {
+  const output = {
+    analysis: {
+      sourceKind: "support", fetchedCount: 25, shownCount: 1, omittedCount: 24,
+      coverage: { state: "partial", reasons: ["support_limit_reached"] },
+    },
+    data: [{id:"ticket-1", status:"open", priority:"urgent", category:"shipping", assignee:null,
+      createdAt:"2026-12-01T12:00:00Z", updatedAt:"2026-12-01T12:00:00Z", lastMessageAt:"2026-12-01T12:00:00Z"}],
+    notice: "Source-backed calculation preview.",
+  };
+  const html = result(tool("getSupportTickets", output, {analysis:true}));
+  assert.match(html, /Support tickets calculation input/);
+  assert.match(html, /25 fetched · 1 shown · 24 omitted/);
+  assert.match(html, /reached its ticket limit/);
+  assert.match(html, /open · urgent · shipping · Unassigned/);
+});

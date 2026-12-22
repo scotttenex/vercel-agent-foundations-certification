@@ -1,6 +1,6 @@
 # Stream recovery and interface qualification — 2026-12-22
 
-This follow-up addresses the streamed model failure observed during the December 18 release. It is review work on `tenex/stream-recovery-interface-validation`; the previous Production release remains the baseline until this branch is reviewed and merged. No certification submission or coursework completion is claimed.
+This follow-up addresses the streamed model failure observed during the December 18 release. Its original implementation was deployed to Production at `2272fec` as `dpl_HewJ4bkpewu65CZEx5MMjcHghDyd`, before the branch was merged. The subsequent review remediation and current source/deployment alignment are tracked in [certification readiness](certification-readiness.md). No certification submission or coursework completion is claimed.
 
 ## Behavior and evidence
 
@@ -43,7 +43,7 @@ Automated keyboard events, viewport emulation and DOM assertions do not establis
 - At actual 200% browser zoom and with enlarged text, check the storefront, product cards, both chats, command disclosure and cart for overlap or clipped controls.
 - With VoiceOver or another screen reader, verify dialog name, customer/assistant roles, progress/failure announcements, command disclosure and focus return. Inspect visible keyboard focus throughout those paths.
 
-The disabled starter checkout stays disabled. Production requalification follows review/merge.
+The disabled starter checkout stays disabled. The original Production deployment passed eleven automated browser checks. Current remediation qualification is recorded in [certification readiness](certification-readiness.md).
 
 ## Vercel Preview demonstration
 
@@ -60,6 +60,6 @@ Both stream smokes passed on Preview, including disconnection after partial text
 
 The [sanitized results](evidence/recovery-interface-2026-12-22/results.json) record the exact checks. Screenshots show the [320 px shopping dialog](evidence/recovery-interface-2026-12-22/shopping-320.png), [320 px admin chat](evidence/recovery-interface-2026-12-22/admin-320.png), [375 px cart](evidence/recovery-interface-2026-12-22/cart-375.png), and recovered [shopping](evidence/recovery-interface-2026-12-22/shopping-retry-recovered.png) / [admin](evidence/recovery-interface-2026-12-22/admin-retry-recovered.png) responses. These are real Preview app captures; they contain no credentials.
 
-The [normal connected Preview](https://vercel-agent-foundations-certification-9lxzbx1j1-tenex.vercel.app), deployment `dpl_Ft8RXJGmxXJFY73mM2ZZhVmRoip2`, is the review target in [PR #9](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/9). It is READY at the same code SHA and passed the full browser walkthrough, including settled cart quantity-button focus. Later evidence-only commits do not change this implementation. The fault deployment remains a clearly labeled demonstration, not the Production application.
+The [normal connected Preview](https://vercel-agent-foundations-certification-9lxzbx1j1-tenex.vercel.app), deployment `dpl_Ft8RXJGmxXJFY73mM2ZZhVmRoip2`, was the normal Preview for [PR #9](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/9). It is READY at the same code SHA and passed the full browser walkthrough, including settled cart quantity-button focus. Later evidence-only commits do not change this implementation. The fault deployment remains a clearly labeled demonstration, not the Production application.
 
 Cart pending controls use the existing report-pager pattern: `aria-disabled` plus guarded activation retains the tab stop and blocks pending mutations. The browser regression asserts focus remains on both quantity controls after settlement; it reproduced the original focus loss and now passes. The final classifier covers `APICallError`, SDK-normalized `StreamProviderError` and branded Gateway HTTP errors. The wire-format regressions reproduced the missing classification before the fix and pass against the final code. The deployed demonstrations above exercise that wire format through the real compiled SDK runtime.
