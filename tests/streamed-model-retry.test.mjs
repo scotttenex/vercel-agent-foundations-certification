@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { readFileSync } from 'node:fs';
 import test, { beforeEach } from 'node:test';
-import { APICallError, isStepCount, jsonSchema, readUIMessageStream, tool } from 'ai';
+import { APICallError, createGateway, isStepCount, jsonSchema, readUIMessageStream, tool } from 'ai';
 import { RetryableError } from 'workflow';
 
 const fixture = globalThis.streamRetryFixture = {};
@@ -166,3 +166,35 @@ test('cancellation never dispatches an automatic retry', async () => {
   assert.equal(fixture.calls, 1);
   assert.deepEqual(fixture.delays, []);
 });
+
+// Gateway transports JSON error payloads; the real AI SDK turns these into
+// StreamProviderError, rather than APICallError. Exercise that exact boundary.
+for (const admin of [false, true]) for (const partial of [false, true]) {
+  test(`${admin ? 'admin' : 'shopping'} retries a normalized Gateway wire error with ${partial ? 'partial' : 'no'} text`, async () => {
+    const out = await run(() => fixture.calls === 1
+      ? [...(partial ? text('Discard wire draft') : []), { type: 'error', error: {
+        message: 'server_is_overloaded', statusCode: 503, isRetryable: true,
+      } }]
+      : [...text('Recovered wire answer'), finish('stop')], { admin });
+    assert.equal(fixture.calls, 2);
+    assert.equal(out.error, undefined);
+    assert.ok(!('error' in out.result));
+    assert.equal(out.chunks.filter(c => c.type === 'error').length, 0);
+    assert.equal(out.message.parts.filter(p => p.type === 'text').map(p => p.text).join(''), 'Recovered wire answer');
+  });
+}
+for (const status of [503, 401]) {
+  test(`real Gateway HTTP ${status} dispatch error ${status === 503 ? 'retries' : 'remains terminal'}`, async () => {
+    const provider = createGateway({ apiKey: 'offline-fixture', baseURL: 'https://gateway.invalid', fetch: async () =>
+      Response.json({ error: { message: 'Controlled provider failure', type: status === 503 ? 'internal_server_error' : 'authentication_error' } }, { status }) });
+    let error;
+    try { await provider('openai/gpt-5.4-mini').doStream({ prompt: [] }); } catch (failure) { error = failure; }
+    assert.equal(error.statusCode, status);
+    const out = await run(() => fixture.calls === 1 ? error : [...text('Gateway recovered'), finish('stop')]);
+    assert.equal(fixture.calls, status === 503 ? 2 : 1);
+    if (status === 503) {
+      assert.equal(out.error, undefined);
+      assert.ok(!('error' in out.result));
+    } else assert.ok(out.error || 'error' in out.result);
+  });
+}

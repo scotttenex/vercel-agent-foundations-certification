@@ -1,4 +1,4 @@
-import { APICallError, gateway, type LanguageModel } from "ai";
+import { gateway, type LanguageModel } from "ai";
 import { getStepMetadata } from "workflow";
 
 type GatewayModel = Extract<LanguageModel, { specificationVersion: "v4" }>;
@@ -24,10 +24,10 @@ export async function streamStoreModel(modelId: string, options: ModelStreamOpti
           controller.enqueue({ type: "text-delta", id: "fixture", delta: "This interrupted draft will be replaced." });
           controller.enqueue({ type: "text-end", id: "fixture" });
         }
-        controller.enqueue({ type: "error", error: new APICallError({
-          message: "Controlled model overload.", url: "https://fixture.invalid", requestBodyValues: {},
+        controller.enqueue({ type: "error", error: {
+          message: "server_is_overloaded",
           statusCode: 503, isRetryable: true,
-        }) });
+        } });
         controller.close();
       } }) };
     }

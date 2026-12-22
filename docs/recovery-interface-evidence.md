@@ -9,7 +9,7 @@ The pinned SDK patch retries the failed model step within its existing Workflow 
 | Check | Observed result |
 | --- | --- |
 | Automated suite | 702 passed, zero failures/skips/cancellations |
-| Focused SDK regressions | Pre-output and partial-output failures for both agents; request failure; three-attempt exhaustion; permanent/unknown errors; cancellation; logout between attempts; completed return/bash/memory tool retention |
+| Focused SDK regressions | Pre-output and partial-output failures for both agents, including normalized Gateway JSON wire errors and real Gateway HTTP 503/401 classes; request failure; three-attempt exhaustion; permanent/unknown errors; cancellation; logout between attempts; completed return/bash/memory tool retention |
 | Development/Preview fault gate | Unit check rejects Production and other environment combinations |
 | TypeScript | Passed |
 | Clean install | Node 24.15.0 / pnpm 12.18.0; frozen-lockfile offline install in a separate source copy without secret files; pnpm patch applied |
@@ -64,3 +64,5 @@ The [sanitized results](evidence/recovery-interface-2026-12-22/results.json) rec
 A separate normal connected Preview is the review target in [PR #9](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/9). The fault deployment remains a clearly labeled demonstration, not the Production application.
 
 The normal Preview walkthrough identified focus loss when a pending cart update disabled its activated native button. A follow-up uses the existing report-pager pattern: `aria-disabled` plus guarded activation retains the tab stop and blocks pending mutations. The browser regression now asserts focus remains on both quantity controls after settlement; it failed before this change and passed against the corrected app. The earlier fault-deployment captures above predate this cart-only follow-up. The PR records the final normal deployment and its fresh walkthrough.
+
+The first deterministic fixture used `APICallError` directly. A source check of the installed Gateway/AI SDK identified the separate normalized `StreamProviderError` and branded Gateway HTTP error paths. New regressions reproduced the omission before the classifier fix, then passed for both agents; the final live fixture emits the actual JSON-shaped `server_is_overloaded` payload. Final wire-format deployment evidence supersedes the original typed-fixture proof when recorded in PR #9.
