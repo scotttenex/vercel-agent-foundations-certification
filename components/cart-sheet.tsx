@@ -76,9 +76,9 @@ export function CartSheet() {
                             {item.product.name}
                           </Link>
                           <button
-                            disabled={isPending}
-                            onClick={() => removeFromCart(item.productId)}
-                            className="inline-flex size-11 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:text-foreground disabled:opacity-50 focus-visible:outline-2"
+                            aria-disabled={isPending}
+                            onClick={() => { if (!isPending) removeFromCart(item.productId) }}
+                            className="inline-flex size-11 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:text-foreground aria-disabled:opacity-50 focus-visible:outline-2"
                             aria-label={`Remove ${item.product.name}`}
                           >
                             <Trash2 className="h-4 w-4" />
@@ -89,11 +89,11 @@ export function CartSheet() {
                         </p>
                         <div className="mt-2 flex flex-wrap items-center gap-2">
                           <button
-                            disabled={isPending}
-                            onClick={() =>
-                              updateQuantity(item.productId, item.quantity - 1)
-                            }
-                            className="flex size-11 shrink-0 items-center justify-center rounded border focus-visible:outline-2 border-border text-muted-foreground hover:text-foreground"
+                            aria-disabled={isPending}
+                            onClick={() => {
+                              if (!isPending) updateQuantity(item.productId, item.quantity - 1)
+                            }}
+                            className="flex size-11 shrink-0 items-center justify-center rounded border aria-disabled:opacity-50 focus-visible:outline-2 border-border text-muted-foreground hover:text-foreground"
                             aria-label={`Decrease quantity of ${item.product.name}`}
                           >
                             <Minus className="h-3 w-3" />
@@ -102,11 +102,11 @@ export function CartSheet() {
                             {item.quantity}
                           </span>
                           <button
-                            disabled={isPending}
-                            onClick={() =>
-                              updateQuantity(item.productId, item.quantity + 1)
-                            }
-                            className="flex size-11 shrink-0 items-center justify-center rounded border focus-visible:outline-2 border-border text-muted-foreground hover:text-foreground"
+                            aria-disabled={isPending}
+                            onClick={() => {
+                              if (!isPending) updateQuantity(item.productId, item.quantity + 1)
+                            }}
+                            className="flex size-11 shrink-0 items-center justify-center rounded border aria-disabled:opacity-50 focus-visible:outline-2 border-border text-muted-foreground hover:text-foreground"
                             aria-label={`Increase quantity of ${item.product.name}`}
                           >
                             <Plus className="h-3 w-3" />

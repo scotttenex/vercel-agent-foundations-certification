@@ -142,12 +142,14 @@ try {
   await activate(`${cart}.querySelector('[aria-label^="Increase quantity of"]')`);
   await browser.until(`${cart}.textContent.includes('Shopping Cart (2)')`);
   await browser.until(`${cart}.querySelector('ul').getAttribute('aria-busy') === 'false'`);
+  assert.ok(await evaluate("document.activeElement.getAttribute('aria-label')?.startsWith('Increase quantity of')"), 'Quantity update retains keyboard focus');
   const increasedSubtotal = await subtotal();
   const amount = value => Number(value.replace(/[^0-9.]/g, ''));
   assert.equal(amount(increasedSubtotal), amount(initialSubtotal) * 2, 'Subtotal follows quantity');
   await activate(`${cart}.querySelector('[aria-label^="Decrease quantity of"]')`);
   await browser.until(`${cart}.textContent.includes('Shopping Cart (1)')`);
   await browser.until(`${cart}.querySelector('ul').getAttribute('aria-busy') === 'false'`);
+  assert.ok(await evaluate("document.activeElement.getAttribute('aria-label')?.startsWith('Decrease quantity of')"), 'Quantity update retains keyboard focus');
   assert.equal(await subtotal(), initialSubtotal);
   assert.ok(await evaluate(`${button('Checkout')}.disabled`));
   await screenshot('cart-375');
