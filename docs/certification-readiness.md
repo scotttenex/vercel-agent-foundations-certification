@@ -36,11 +36,13 @@ The current employee credential is configured server-side and differs from the r
 - TypeScript, `pnpm install --frozen-lockfile`, Production build, script syntax and `git diff --check` passed. Seven actual admin-result Chromium fixture checks passed.
 - Independent GPT-6.3 Astra code and architecture reviewers cleared the final implementation. Their three medium findings were fixed and re-reviewed: fresh-status precedence, owned Development probe lifecycle and completed-turn identity checks.
 - The owned-server live Development probe passed six durable agent turns in a disposable namespace. Both verified report versions completed, historical report details remained read-only, memory saved revision 1, correction saved revision 2, and a fresh conversation applied the corrected prefix without saving again while fetching current support data.
-- Actual Sandbox script output counted **20 fetched support tickets**: normal 3, high 8, low 8, urgent 1. This is exploratory output (`verified: false`) with integer counts summing to the full staged input; the model did not calculate from the preview.
+- Actual Sandbox script output reported **20 fetched support tickets**: normal 3, high 8, low 8, urgent 1. The probe checked successful exploratory execution (`verified: false`) with the fresh artifact ID, valid integer counts, a total matching the staged row count and consistency with preview rows. It did not independently verify every priority count or prove that the script calculated from the full file rather than the preview.
 - The normal app passed all 11 Chromium walkthrough checks: both chats at 320/375/768/1440px, effective 640×400 reflow, keyboard focus/close, real product/cart add/quantity/subtotal/refresh/removal, and employee sign-in/sign-out. Screenshots and results: `/tmp/shipshop-remediation-app-browser`.
 - Production Git SHA matched merged `main`, the canonical public alias matched the READY deployment, and all 11 post-release browser checks passed. [Shopping at 320px](evidence/certification-review-2026-12-22/shopping-320.png), [admin at 320px](evidence/certification-review-2026-12-22/admin-320.png), [cart at 375px](evidence/certification-review-2026-12-22/cart-375.png) and [sanitized results](evidence/certification-review-2026-12-22/results.json) are committed for review.
 
 The existing Workflow intermediate `import.meta` build warning remains; no lint command is configured.
+
+The return-recovery follow-up passed all **750 tests**, typecheck, Production build and diff checks, with independent code and architecture review. Its mounted React regressions cover saved-reference recovery into older static/dynamic lookup receipts during refresh failures, confirmed side effects, receipt-local warnings, owner isolation and successful resolution of uncertainty. These are local automated checks; the Production walkthrough evidence above describes the earlier deployed release.
 
 ## Human completion checklist
 

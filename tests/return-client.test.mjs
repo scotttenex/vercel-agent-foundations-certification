@@ -11,11 +11,56 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { selectReturnView, watchReturnStatus } = await import("../lib/return-client.ts");
+const { selectReturnReceipt, selectReturnView, watchReturnStatus } = await import("../lib/return-client.ts");
 const selectReturnSnapshot = (task, saved) => selectReturnView({ task }, saved).task;
 const receipt = Object.freeze({ actionId: crypto.randomUUID(), orderId: "10001", status: "queued", message: "Received" });
 const filing = { ...receipt, status: "filing", notification: "simulated", refund: { amount: 1250, currency: "USD" } };
 const filed = { ...filing, status: "filed", returnId: "ret-10001" };
+
+test("replayed receipts retain the furthest stage and uncertainty until a definitive result", () => {
+  for (const [cached, incoming, expected] of [
+    ["queued", "looking_up", "looking_up"],
+    ["looking_up", "queued", "looking_up"],
+    ["notifying", "looking_up", "notifying"],
+    ["authorizing", "notifying", "authorizing"],
+    ["filing", "authorizing", "filing"],
+    ["authorizing", "filing", "filing"],
+    ["outcome_unknown", "filing", "outcome_unknown"],
+    ["filing", "outcome_unknown", "outcome_unknown"],
+    ["outcome_unknown", "filed", "filed"],
+    ["outcome_unknown", "failed", "failed"],
+    ["filed", "outcome_unknown", "filed"],
+    ["failed", "queued", "failed"],
+    ["filed", "failed", "filed"],
+    ["failed", "filed", "failed"],
+  ]) {
+    const saved = Object.freeze({ ...receipt, status: cached, message: `Saved ${cached}` });
+    const historical = Object.freeze({ ...receipt, status: incoming, message: `Receipt ${incoming}` });
+    const selected = selectReturnReceipt(historical, saved);
+    assert.equal(selected.status, expected, `${cached} followed by historical ${incoming}`);
+    assert.equal(selected.message, expected === cached ? saved.message : historical.message);
+  }
+});
+
+test("receipt merges retain confirmed effects without sharing receipt-only metadata", () => {
+  const confirmed = Object.freeze({ ...filing, notice: "original_reason_retained", admission: "unconfirmed" });
+  const historical = Object.freeze({ ...receipt, status: "authorizing" });
+  assert.deepEqual(selectReturnReceipt(historical, confirmed), filing);
+  assert.deepEqual(selectReturnReceipt(confirmed, historical), filing);
+  const sameStage = { ...confirmed, status: "authorizing" };
+  assert.deepEqual(selectReturnReceipt(historical, sameStage), { ...filing, status: "authorizing" });
+  assert.deepEqual(selectReturnReceipt(sameStage, historical), { ...filing, status: "authorizing" });
+  assert.deepEqual(selectReturnReceipt({ ...receipt, status: "outcome_unknown" }, confirmed), { ...filing, status: "outcome_unknown" });
+  assert.deepEqual(selectReturnReceipt({ ...receipt, status: "filed", returnId: "ret-1" }, confirmed), { ...filing, status: "filed", returnId: "ret-1" });
+  assert.equal(confirmed.admission, "unconfirmed");
+  assert.equal(confirmed.notice, "original_reason_retained");
+});
+
+test("historical merges cannot import another action or order's status or effects", () => {
+  for (const saved of [{ ...filed, actionId: crypto.randomUUID() }, { ...filed, orderId: "20002" }]) {
+    assert.deepEqual(selectReturnReceipt(receipt, saved), receipt);
+  }
+});
 
 function browser(t) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -277,6 +322,35 @@ test("an unknown receipt refreshes on restoration and allows read-only checks af
   assert.equal(requests.length, 2);
   assert.equal(unknown.status, "outcome_unknown");
 });
+
+for (const status of [404, 410, 503]) {
+  test(`a ${status} status read retains cached uncertainty and confirmed effects`, async t => {
+    const { requests, mount } = browser(t);
+    const unknown = { ...filing, status: "outcome_unknown" };
+    const card = mount(selectReturnReceipt(receipt, unknown), view => selectReturnView(view, unknown));
+    card.visible();
+    requests[0].resolve(new Response(null, { status }));
+    await setImmediate();
+    assert.deepEqual(card.views, [{ task: unknown, issue: status === 503 ? "refresh" : "unavailable" }]);
+  });
+}
+
+for (const resolved of [{ ...filing, status: "authorizing" }, filed, { ...filing, status: "failed", failure: "filing_exhausted" }]) {
+  test(`a successful status read resolves cached uncertainty to ${resolved.status}`, async t => {
+    const { requests, mount } = browser(t);
+    let saved = { ...filing, status: "outcome_unknown" };
+    const card = mount(selectReturnReceipt(receipt, saved), view => {
+      const selected = selectReturnView(view, saved);
+      if (!selected.issue) saved = selected.task;
+      return selected;
+    });
+    card.visible();
+    requests[0].resolve(Response.json(resolved));
+    await setImmediate();
+    assert.deepEqual(card.views, [{ task: resolved }]);
+    assert.deepEqual(selectReturnReceipt(receipt, saved), resolved);
+  });
+}
 
 test("definitive terminal and expired results stay stopped even on visibility changes or manual refresh", async t => {
   const { requests, mount, hidden, advance } = browser(t);

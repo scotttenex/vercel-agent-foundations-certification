@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ShoppingUIMessage } from "@/lib/agent";
 import { formatPrice } from "@/lib/format";
-import { isReturnTerminal, selectReturnView, watchReturnStatus, type ReturnView } from "@/lib/return-client";
+import { isReturnTerminal, selectReturnReceipt, selectReturnView, watchReturnStatus, type ReturnView } from "@/lib/return-client";
 import { returnFailureMessages, returnTaskSchema, type ReturnTask } from "@/lib/return-contract";
 
 type MessagePart = ShoppingUIMessage["parts"][number];
@@ -42,7 +42,7 @@ export function ShoppingReturnResult({ part, active }: { part: ReturnPart; activ
     const result = returnTaskSchema.safeParse(part.output);
     if (result.success) {
       const task = result.data;
-      return <ReturnCard key={`${task.actionId}-${task.orderId}`} initial={task} statusLookup={statusLookup} referenceOnly={task.admission === "unconfirmed"} />;
+      return <ReturnCard key={`${task.actionId}-${task.orderId}`} initial={task} referenceOnly={task.admission === "unconfirmed"} />;
     }
   }
   const unconfirmed = part.state === "output-error" || part.state === "output-denied" || part.state === "output-available";
@@ -57,8 +57,8 @@ export function ShoppingReturnResult({ part, active }: { part: ReturnPart; activ
   }</p>;
 }
 
-export function ReturnCard({ initial, referenceOnly = false, statusLookup = false }: {
-  initial: ReturnTask; referenceOnly?: boolean; statusLookup?: boolean;
+export function ReturnCard({ initial, referenceOnly = false }: {
+  initial: ReturnTask; referenceOnly?: boolean;
 }) {
   const snapshots = useContext(ReturnSnapshots);
   const card = useRef<HTMLElement>(null);
@@ -68,9 +68,7 @@ export function ReturnCard({ initial, referenceOnly = false, statusLookup = fals
   const [restored] = useState(() => {
     const saved = snapshots?.get(receipt.actionId);
     if (saved?.orderId !== receipt.orderId) return undefined;
-    // A lookup supersedes cached progress, while a historical admission may predate it.
-    return statusLookup || receipt.status === "filed" || receipt.status === "failed"
-      ? selectReturnView({ task: receipt }, saved).task : saved;
+    return selectReturnReceipt(receipt, saved);
   });
   const [startingTask] = useState(() => restored
     ? { ...restored, ...(receipt.notice ? { notice: receipt.notice } : {}) } : receipt);
@@ -80,7 +78,7 @@ export function ReturnCard({ initial, referenceOnly = false, statusLookup = fals
   useEffect(() => {
     if (!card.current) return;
     const withNotice = (snapshot: ReturnTask) => receipt.notice ? { ...snapshot, notice: receipt.notice } : snapshot;
-    const { task: seed } = selectReturnView({ task: startingTask }, snapshots?.get(receipt.actionId));
+    const seed = selectReturnReceipt(startingTask, snapshots?.get(receipt.actionId));
     // Definitive receipts do not poll, so save their evidence before watching.
     if (!referenceOnly || restored) snapshots?.set(seed.actionId, seed);
     setView({ task: withNotice(seed) });

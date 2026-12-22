@@ -233,9 +233,11 @@ function mountReturnProvider(t) {
     delete globalThis.window;
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   });
-  return async (type, output) => {
-    const result = createElement(ShoppingToolResult, { key: type, part: { ...part, type, output }, active: false });
-    await act(() => root.render(createElement(ReturnStatusProvider, { hasReferences: true }, result)));
+  return async (type, output, { chat, toolCallId = type, hasReferences = true, owner = "session" } = {}) => {
+    const result = chat ? createElement(AgentChat, { chat, phase: "ready", returnReferences: [receipt] })
+      : type === "saved" ? createElement(SavedReturnCards, { references: [output] })
+      : createElement(ShoppingToolResult, { key: toolCallId, part: { ...part, type, toolCallId, output }, active: false });
+    await act(() => root.render(createElement(ReturnStatusProvider, { key: owner, hasReferences }, result)));
     return container.textContent;
   };
 }
@@ -264,4 +266,79 @@ test("a saved definitive result still beats an inconclusive status lookup", asyn
   assert.match(await show("tool-returnOrder", { ...receipt, status: "filed", returnId: "ret-100" }), /Return filed/);
   assert.match(await show("tool-getReturnStatus", { ...receipt, status: "outcome_unknown" }), /Return filed.*ret-100/);
   assert.equal(read.mock.callCount(), 0);
+});
+
+for (const type of ["tool-getReturnStatus", "dynamic-tool"]) {
+  for (const [update, expected] of [
+    [{ status: "outcome_unknown" }, /Return outcome unknown.*Don’t submit this return again/],
+    [{ status: "notifying", notification: "simulated" }, /Notification simulated\. No real email was sent/],
+    [{ status: "authorizing", refund: { amount: 1250, currency: "USD" } }, /Refund pre-authorized only.*12\.50/],
+    [{ status: "filing", notification: "simulated", refund: { amount: 1250, currency: "USD" } }, /Filing your return.*Refund pre-authorized only.*Notification simulated/],
+  ]) {
+    test(`${type}: saved ${update.status} survives parent recovery, older history and a failed refresh`, async t => {
+      const latest = { ...receipt, ...update };
+      let reads = 0;
+      const read = t.mock.method(globalThis, "fetch", async (_url, init) => {
+        assert.equal(init.method, "GET");
+        return ++reads === 1 ? Response.json(latest) : new Response(null, { status: 503 });
+      });
+      const show = mountReturnProvider(t);
+      // The parent restore failed, but its owned references still mount live cards.
+      assert.match(await show("saved", receipt), expected);
+      const messages = [{ id: "historical-answer", role: "assistant", parts: [
+        { ...part, type, toolName: "getReturnStatus", output: { ...receipt } },
+      ] }];
+      const chat = new Chat({ messages: structuredClone(messages) });
+      // Reconnecting mounts historical chat under the same owner/provider.
+      const restored = await show(type, receipt, { chat });
+      assert.match(restored, expected);
+      assert.match(restored, /couldn’t refresh.*last confirmed update/);
+      assert.doesNotMatch(restored, /Waiting to start|Checking saved return request/);
+      assert.deepEqual(chat.messages, messages);
+      assert.equal(read.mock.callCount(), 2);
+      // A further receipt remount must not observe a regressed shared cache.
+      assert.match(await show("tool-returnOrder", receipt), expected);
+    });
+  }
+}
+
+test("equal-stage historical lookups cannot hide confirmed side effects", async t => {
+  const latest = { ...receipt, status: "authorizing", notification: "simulated", refund: { amount: 1250, currency: "USD" } };
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async () =>
+    ++reads === 1 ? Response.json(latest) : new Response(null, { status: 503 }));
+  const show = mountReturnProvider(t);
+  await show("saved", receipt);
+  const restored = await show("tool-getReturnStatus", { ...receipt, status: "authorizing" });
+  assert.match(restored, /Refund pre-authorized only.*12\.50.*Notification simulated/);
+  assert.doesNotMatch(restored, /Requesting refund pre-authorization/);
+});
+
+test("receipt warnings remain local and a new owner clears cached return evidence", async t => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  const show = mountReturnProvider(t);
+  const conflict = { ...receipt, status: "outcome_unknown", notice: "original_reason_retained",
+    message: "A request already exists for this order with a different reason. Its original reason was kept." };
+  assert.match(await show("tool-getReturnStatus", conflict), /Return outcome unknown.*original reason was kept/);
+  const original = await show("tool-returnOrder", receipt);
+  assert.match(original, /Return outcome unknown/);
+  assert.doesNotMatch(original, /original reason was kept|different reason|original_reason_retained/i);
+  const newOwner = await show("tool-returnOrder", receipt, { owner: "new-session" });
+  assert.match(newOwner, /Waiting to start/);
+  assert.doesNotMatch(newOwner, /Return outcome unknown|original reason was kept/);
+});
+
+test("a successful refresh after recovery resolves the unknown warning without rewriting history", async t => {
+  let reads = 0;
+  const progress = { ...receipt, status: "authorizing", refund: { amount: 1250, currency: "USD" } };
+  t.mock.method(globalThis, "fetch", async () => Response.json(++reads === 1
+    ? { ...receipt, status: "outcome_unknown" } : progress));
+  const show = mountReturnProvider(t);
+  assert.match(await show("saved", receipt), /Return outcome unknown/);
+  const messages = [{ id: "old-answer", role: "assistant", parts: [{ ...part, type: "tool-getReturnStatus" }] }];
+  const chat = new Chat({ messages: structuredClone(messages) });
+  const restored = await show("tool-getReturnStatus", receipt, { chat });
+  assert.match(restored, /Refund pre-authorized only.*12\.50/);
+  assert.doesNotMatch(restored, /Return outcome unknown|Waiting to start/);
+  assert.deepEqual(chat.messages, messages);
 });
