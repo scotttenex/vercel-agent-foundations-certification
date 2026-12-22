@@ -8,7 +8,7 @@ The pinned SDK patch retries the failed model step within its existing Workflow 
 
 | Check | Observed result |
 | --- | --- |
-| Automated suite | 702 passed, zero failures/skips/cancellations |
+| Automated suite | 708 passed, zero failures/skips/cancellations |
 | Focused SDK regressions | Pre-output and partial-output failures for both agents, including normalized Gateway JSON wire errors and real Gateway HTTP 503/401 classes; request failure; three-attempt exhaustion; permanent/unknown errors; cancellation; logout between attempts; completed return/bash/memory tool retention |
 | Development/Preview fault gate | Unit check rejects Production and other environment combinations |
 | TypeScript | Passed |
@@ -27,12 +27,11 @@ Unit tests simulate the scheduler and action bodies. They establish that a later
 
 | Scenario | Shopping run | Admin run |
 | --- | --- | --- |
-| Before output | `wrun_01MAF4N6KP37S6SHV1J17THJMN` | `wrun_01MAF4N7MXSHCW0PF1W0N267VM` |
-| Partial output + connection resume | `wrun_01MAF4KNWG8PDYG6TXFHKV1G2X` | `wrun_01MAF4KQ1DTJRACMWCMKARG1KZ` |
-| Exhaustion | `wrun_01MAF4PB8114PA1H0T7WQHGV1E` | `wrun_01MAF4PBZV006EHVZ1QBJ614DY` |
-| Browser page reload during partial output | `wrun_01MAF4RQEDHEVDWBSYTHDMNFBQ` | `wrun_01MAF4RXTKJG771GGT8S0RFV6N` |
+| Before output | `wrun_01MAF59NX4SAEDPW1NY3XPBXXE` | `wrun_01MAF59PVWGAJG3SR70YRYPMXP` |
+| Partial output + connection resume | `wrun_01MAF58GRS3KNXD18GBVKW2DP1` | `wrun_01MAF58HJJ4Q22NPF8409PYRBF` |
+| Exhaustion | `wrun_01MAF5ATCDPF01C0NY24XWC650` | `wrun_01MAF5AV0JG1BWN9BCPVZWRPS1` |
 
-The stream smoke checks stable assistant/run identity, one completed lookup, final canonical history and duplicate-submission reuse. It compares a cursor replay with the exact suffix of replay from zero. In the partial failure case it disconnects after the injected draft, restores the active run and continues at the guarded UI cursor. Both the live and fresh-page streams reduce to the saved successful answer with no failed draft. Exhaustion logs show attempts 1, 2 and 3 and a final `exhausted` outcome.
+These local runs use the JSON-shaped Gateway wire error, normalized by the real AI SDK. The stream smoke checks stable assistant/run identity, one completed lookup, final canonical history and duplicate-submission reuse. It compares a cursor replay with the exact suffix of replay from zero. In the partial failure case it disconnects after the injected draft, restores the active run and continues at the guarded UI cursor. Both the live and fresh-page streams reduce to the saved successful answer with no failed draft. Exhaustion logs show attempts 1, 2 and 3 and a final `exhausted` outcome.
 
 The browser walkthrough uses the actual application with real store services in a fresh headless Chrome profile. The result-component fixture remains a separate deterministic check. Commands, required variables and protected Preview access are in [setup](SETUP.md#stream-recovery-and-interface-demonstration).
 
@@ -48,21 +47,19 @@ The disabled starter checkout stays disabled. Production requalification follows
 
 ## Vercel Preview demonstration
 
-The isolated [fault demonstration Preview](https://vercel-agent-foundations-certification-1uvc06jsl-tenex.vercel.app) reached READY as deployment `dpl_6ev3bHcHkv1WiG9a4a1dH5Q8tKQd`. Vercel metadata matches implementation commit `8f9455e8cf199fec28fac0cc88b6cd6bb59fd40e`. It has deployment-scoped `after-text` and after-tool fixtures and a separate Redis namespace; it does not change project-wide or Production environment values. Access uses the same project's short-lived Development OIDC token, scoped to the app origin. Application admin login remains required.
+The isolated [fault demonstration Preview](https://vercel-agent-foundations-certification-6q91l5syt-tenex.vercel.app) reached READY as deployment `dpl_EbvZvmUTW5Lhp7auFkv9nnboTbwk`. Vercel metadata matches implementation commit `1236bc73ac31c31acc08675e395b0f57c64ee7bd`. It uses the JSON-shaped `server_is_overloaded` payload and has deployment-scoped `after-text` and after-tool fixtures and a separate Redis namespace; it does not change project-wide or Production environment values. Access uses the same project's short-lived Development OIDC token, scoped to the app origin. Application admin login remains required.
 
 Both stream smokes passed on Preview, including disconnection after partial text, active-run restore, cursor continuation, fresh replay, canonical history, one completed lookup and duplicate POST reuse. The actual app browser suite also passed every viewport/cart/access check and both page-refresh recovery demonstrations:
 
 | Preview check | Run |
 | --- | --- |
-| Shopping stream disconnect/cursor | `wrun_41MAF4XGAN0GPT4V2MHFMD37S5` |
-| Admin stream disconnect/cursor | `wrun_41MAF4XGTJ0GR1C6KF8CQMNY90` |
-| Shopping real page reload | `wrun_41MAF4XKK80GV12QJVTCPFWMMH` |
-| Admin real page reload | `wrun_41MAF4XWKZ0GZZ8BSS9RC4SZM8` |
+| Shopping stream disconnect/cursor | `wrun_41MAF5C6B90GMXFX64ZPK756D5` |
+| Admin stream disconnect/cursor | `wrun_41MAF5C6XE0GV57TPGHQJ6TG1S` |
+| Shopping real page reload | `wrun_41MAF5C9ZJ0GHRB5PR049WADSA` |
+| Admin real page reload | `wrun_41MAF5CJYW0GNCMYJ7BJVQW6Q1` |
 
 The [sanitized results](evidence/recovery-interface-2026-12-22/results.json) record the exact checks. Screenshots show the [320 px shopping dialog](evidence/recovery-interface-2026-12-22/shopping-320.png), [320 px admin chat](evidence/recovery-interface-2026-12-22/admin-320.png), [375 px cart](evidence/recovery-interface-2026-12-22/cart-375.png), and recovered [shopping](evidence/recovery-interface-2026-12-22/shopping-retry-recovered.png) / [admin](evidence/recovery-interface-2026-12-22/admin-retry-recovered.png) responses. These are real Preview app captures; they contain no credentials.
 
-A separate normal connected Preview is the review target in [PR #9](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/9). The fault deployment remains a clearly labeled demonstration, not the Production application.
+The [normal connected Preview](https://vercel-agent-foundations-certification-9lxzbx1j1-tenex.vercel.app), deployment `dpl_Ft8RXJGmxXJFY73mM2ZZhVmRoip2`, is the review target in [PR #9](https://github.com/scotttenex/vercel-agent-foundations-certification/pull/9). It is READY at the same code SHA and passed the full browser walkthrough, including settled cart quantity-button focus. Later evidence-only commits do not change this implementation. The fault deployment remains a clearly labeled demonstration, not the Production application.
 
-The normal Preview walkthrough identified focus loss when a pending cart update disabled its activated native button. A follow-up uses the existing report-pager pattern: `aria-disabled` plus guarded activation retains the tab stop and blocks pending mutations. The browser regression now asserts focus remains on both quantity controls after settlement; it failed before this change and passed against the corrected app. The earlier fault-deployment captures above predate this cart-only follow-up. The PR records the final normal deployment and its fresh walkthrough.
-
-The first deterministic fixture used `APICallError` directly. A source check of the installed Gateway/AI SDK identified the separate normalized `StreamProviderError` and branded Gateway HTTP error paths. New regressions reproduced the omission before the classifier fix, then passed for both agents; the final live fixture emits the actual JSON-shaped `server_is_overloaded` payload. Final wire-format deployment evidence supersedes the original typed-fixture proof when recorded in PR #9.
+Cart pending controls use the existing report-pager pattern: `aria-disabled` plus guarded activation retains the tab stop and blocks pending mutations. The browser regression asserts focus remains on both quantity controls after settlement; it reproduced the original focus loss and now passes. The final classifier covers `APICallError`, SDK-normalized `StreamProviderError` and branded Gateway HTTP errors. The wire-format regressions reproduced the missing classification before the fix and pass against the final code. The deployed demonstrations above exercise that wire format through the real compiled SDK runtime.
