@@ -26,6 +26,8 @@ A chat history remembers the current conversation. Persistent memory carries use
 
 ## Implementation and evidence map
 
+Use [current certification readiness](certification-readiness.md) for the latest release and outstanding human checks.
+
 The checkboxes below are the supplied acceptance checklist, not a weighted rubric or a claim of reviewer approval. Current implementation is mapped here; runtime observations and remaining release checks are in [Sandbox evidence](sandbox-runtime-evidence.md) and [setup](SETUP.md).
 
 | Requirement family | Implementation | Verification entry point |
@@ -121,18 +123,18 @@ Each step ends with something we can demonstrate before moving on.
 
 Use valid IDs and actual dates from the store when testing. These are proposed checks, not a claim about Vercel's private tests.
 
-## Where implementation starts
+## Original starter locations (historical)
 
 | Existing file | Purpose |
 | --- | --- |
 | `components/agent-chat.tsx` | Customer chat shell. |
 | `components/admin-agent-chat.tsx` | Employee chat shell. |
 | `components/ai-elements/` | Existing chat UI components. |
-| `app/api/chat/route.ts` | Customer chat endpoint, currently a `501` stub. |
-| `app/api/chat/[id]/stream/route.ts` | Shopping recovery endpoint, currently a stub. |
-| `app/api/admin/chat/route.ts` | Admin chat endpoint, currently a `501` stub. |
-| `lib/agent.ts`, `lib/tools.ts` | Agent/tool placeholders. |
-| `lib/workflows/` | Shopping, return, and admin workflow placeholders. |
+| `app/api/chat/route.ts` | Originally a `501` stub; now a validated durable shopping endpoint. |
+| `app/api/chat/[id]/stream/route.ts` | Originally a stub; now owned durable stream recovery. |
+| `app/api/admin/chat/route.ts` | Originally a `501` stub; now a protected durable admin endpoint. |
+| `lib/agent.ts`, `lib/tools.ts` | Completed shopping agent and validated tools. |
+| `lib/workflows/` | Implemented shopping, return, and admin workflows. |
 | `lib/api.ts`, `lib/types.ts` | Existing typed store API integration to reuse. |
 | `lib/format.ts` | Existing money formatting helper; API money values use integer cents. |
 

@@ -885,3 +885,75 @@ for (const code of [null, 7, ["INELIGIBLE"], { toString: 0 }, "__proto__"]) {
     assert.ok(ledger().intent);
   });
 }
+
+for (const status of ["filed", "failed", "outcome_unknown"]) {
+  test("status follow-up reads " + status + " without repeating admission or effects", async () => {
+    const receipt = await submit();
+    const args = { actionId: receipt.actionId };
+    const lookup = createShoppingTools({ ...owner, messageId: "follow-up" }).getReturnStatus;
+    fixture.runStatus = "pending";
+    const starts = fixture.starts.length, wakes = fixture.wakes.length;
+    assert.deepEqual(await lookup.execute(args), receipt);
+    fixture.runStatus = "running";
+    if (status === "failed") fixture.lookup = () => reject(404, "ORDER_NOT_FOUND");
+    if (status === "outcome_unknown") fixture.file = () => ok({ ...filed, orderId: "wrong" });
+    const final = await child();
+    assert.equal(final.status, status);
+    const calls = [...fixture.calls], saved = ledger();
+    const output = await lookup.execute(args);
+    assert.deepEqual(output, final);
+    assert.equal(receipt.status, "queued");
+    assert.equal(fixture.starts.length, starts);
+    assert.equal(fixture.wakes.length, wakes);
+    assert.deepEqual(fixture.calls, calls);
+    assert.deepEqual(ledger(), saved);
+    const part = { type: "tool-getReturnStatus", state: "output-available", toolCallId: "status", input: args, output };
+    const history = value => prepareShoppingHistory(owner.id, [
+      { id: "a", role: "assistant", parts: [value] },
+      { id: "u", role: "user", parts: [{ type: "text", text: "Find mugs" }] },
+    ]);
+    assert.deepEqual((await history(part))[0].parts[0].output, final);
+    await assert.rejects(history({ ...part, output: { ...output, status: "refunded" } }));
+  });
+}
+
+test("status lookup uses only owned, live session and action records", async () => {
+  const { actionId } = await submit();
+  const lookup = context => createShoppingTools(context).getReturnStatus.execute({ actionId });
+  await assert.rejects(lookup(undefined), /conversation/i);
+  await assert.rejects(lookup({ ...owner, ownerHash: "other" }), /not found|expired/i);
+  const tool = createShoppingTools(owner).getReturnStatus;
+  for (const args of [{ actionId: "bad" }, { actionId, ownerHash: owner.ownerHash }]) {
+    assert.equal(tool.inputSchema.safeParse(args).success, false);
+    await assert.rejects(tool.execute(args), /invalid/i);
+  }
+  await assert.rejects(tool.execute({ actionId: crypto.randomUUID() }), /not found|expired/i);
+  const key = [...store.keys()][0], action = ledger();
+  for (const patch of [{ ownerHash: "other" }, { expiresAt: Date.now() - 1 }]) {
+    store.set(key, JSON.stringify({ ...action, ...patch }));
+    await assert.rejects(lookup(owner), /not found|expired/i);
+  }
+  store.set(key, JSON.stringify(action));
+  session().expiresAt = Date.now() - 1;
+  await assert.rejects(lookup(owner), /not found|expired/i);
+});
+
+test("unconfirmed admission and transient tracking failures retry within the step budget", async () => {
+  const { actionId } = await submit();
+  const lookup = () => createShoppingTools(owner).getReturnStatus.execute({ actionId });
+  fixture.beforeStatusRead = () => { throw Error("private-fixture"); };
+  await assert.rejects(lookup(), RetryableError);
+  fixture.attempt = 3;
+  await assert.rejects(lookup(), /temporarily unavailable/i);
+  fixture.beforeStatusRead = undefined;
+  assert.equal((await lookup()).status, "queued");
+  store.set([...store.keys()][0], JSON.stringify({ ...ledger(), runId: undefined }));
+  await assert.rejects(lookup(), /temporarily unavailable/i);
+  store.clear();
+  fixture.attempt = 1;
+  await assert.rejects(lookup(), RetryableError);
+  fixture.attempt = 3;
+  await assert.rejects(lookup(), /temporarily unavailable/i);
+  assert.equal(fixture.starts.length, 1);
+  assert.deepEqual(fixture.calls, []);
+});

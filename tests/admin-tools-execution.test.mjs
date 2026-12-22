@@ -24,7 +24,7 @@ registerHooks({resolve(specifier,context,next){
     export async function recordAdminToolOutput(_c,id,output){globalThis.adminExecutionFixture.events.push(["output",id,output]);return output;}
   `);
   if(specifier==="./admin-sandbox")return stub(`
-    export async function executeAdminBash(context,id){const f=globalThis.adminExecutionFixture;f.executions++;f.events.push("execute");return{operationId:"operation",assistantId:context.assistantId,toolCallId:id,status:"completed",exitCode:0,stdout:"3",stderr:"",truncated:false,verified:false};}
+    export async function executeAdminBash(context,id,input){const f=globalThis.adminExecutionFixture;f.executions++;f.events.push("execute");const stdout=f.runScript?f.runScript(input):"3";return{operationId:"operation",assistantId:context.assistantId,toolCallId:id,status:"completed",exitCode:0,stdout,stderr:"",truncated:false,verified:false};}
     export async function saveAdminMemory(context,id,input){const f=globalThis.adminExecutionFixture;f.executions++;f.events.push("save");return{operationId:"operation",assistantId:context.assistantId,toolCallId:id,status:"saved",revision:1,key:input.key};}
     export async function loadAdminMemory(_context,receiptId){const f=globalThis.adminExecutionFixture;f.refreshId=receiptId;return f.memoryLoad??{status:"loaded",context:"updated preferences",revision:1};}
     export async function stageAdminArtifact(_c,_id,artifact){globalThis.adminExecutionFixture.staged.push(artifact);return{artifactId:artifact.artifactId};}
@@ -34,7 +34,8 @@ registerHooks({resolve(specifier,context,next){
   if(specifier==="./api")return stub(`
     export class ApiRequestError extends Error{};
     const unavailable=async()=>{throw Error("unexpected store read")};
-    export const getBackOfficeSupportTickets=unavailable,getBackOfficeReturns=unavailable,getBackOfficeStock=unavailable,getCategories=unavailable,getProductById=unavailable,getProductsPage=unavailable,getProductStock=unavailable;
+    export async function getBackOfficeSupportTickets(input){ const f=globalThis.adminExecutionFixture;f.events.push(["store",input]);return f.tickets; }
+    export const getBackOfficeReturns=unavailable,getBackOfficeStock=unavailable,getCategories=unavailable,getProductById=unavailable,getProductsPage=unavailable,getProductStock=unavailable;
     export async function getBackOfficeSales(input){
       const f=globalThis.adminExecutionFixture;f.events.push(["store",input]);if(f.fail)throw Error("Store unavailable");
       return{data:[{productId:"p",product:{id:"p",name:"Mug",slug:"mug",category:"mugs",price:100},unitsSold:3,ordersCount:2,revenue:300,currency:"USD"}],meta:{from:"2026-12-01",to:"2026-12-15",days:15,count:1,currency:"USD",totals:{unitsSold:3,ordersCount:2,revenue:300}}};
@@ -47,7 +48,7 @@ const {createAdminTools}=await import("../lib/admin-tools.ts");
 const context={id:"conversation",authId:"login",ownerHash:"owner",messageId:"request",assistantId:"assistant",runId:"run"};
 const owner={id:context.authId,ownerHash:context.ownerHash};
 let tools;
-beforeEach(()=>{Object.assign(fixture,{events:[],staged:[],executions:0,deny:false,memoryLoad:undefined,savedMemory:undefined,refreshId:undefined,fail:false});tools=createAdminTools(owner,context);});
+beforeEach(()=>{Object.assign(fixture,{events:[],staged:[],executions:0,deny:false,runScript:undefined,tickets:undefined,memoryLoad:undefined,savedMemory:undefined,refreshId:undefined,fail:false});tools=createAdminTools(owner,context);});
 const options={toolCallId:"call",messages:[]};
 async function invoke(name,input){await tools[name].onInputAvailable({...options,input});return tools[name].execute(input,options);}
 
@@ -119,7 +120,7 @@ test("an unavailable refresh is recorded alongside the confirmed save",async()=>
 
 test("failed analysis reads remain valid history for the next conversation turn",async()=>{
   fixture.fail=true;
-  for(const name of ["getReturnsHistory","getInventoryStock","getSalesAnalytics"]){
+  for(const name of ["getSupportTickets","getReturnsHistory","getInventoryStock","getSalesAnalytics"]){
     const input={analysis:true};
     const output=await invoke(name,input);
     assert.ok(output.error);
@@ -165,4 +166,77 @@ test("configured Sandbox and request OIDC credentials never reach retained input
     }
   }
   assert.equal(fixture.executions, 0);
+});
+
+const ticketFilters = { from: "2026-12-01", to: "2026-12-15", status: "open", category: "shipping", priority: "urgent", assignee: "alex" };
+const ticket = {
+  ...ticketFilters, id: "t1", subject: "private", messagePreview: "private", customerEmail: "private@example.invalid",
+  relatedOrderId: "private", relatedReturnId: "private", customerId: "private",
+  createdAt: "2026-12-03T12:00:00Z", updatedAt: "2026-12-04T12:00:00Z", lastMessageAt: "2026-12-04T12:00:00Z",
+};
+function readTickets(data, filters = {}, meta = {}) {
+  fixture.tickets = { data, meta: { from: ticketFilters.from, to: ticketFilters.to, count: data.length, ...meta } };
+  return invoke("getSupportTickets", { ...ticketFilters, ...filters, analysis: true });
+}
+
+test("support analysis strips the flag, stages only ticket facts and makes all rows available to a script", async () => {
+  const result = await readTickets(Array.from({length: 8}, (_, i) => ({...ticket, id: "t" + i})), {limit: 8});
+  assert.deepEqual(fixture.events.find(event => event[0] === "store")?.[1], {...ticketFilters, limit: 8});
+  const [artifact] = fixture.staged;
+  assert.equal(artifact.sourceKind, "support");
+  assert.equal(artifact.artifactId, result.analysis.artifactId);
+  assert.equal(artifact.runId, context.runId);
+  assert.ok(Number.isFinite(Date.parse(artifact.fetchedAt)));
+  assert.deepEqual(artifact.requestedFilters, {...ticketFilters, limit: 8});
+  assert.deepEqual(artifact.responseWindow, {from: ticketFilters.from, to: ticketFilters.to});
+  assert.deepEqual(Object.keys(artifact.rows[0]).sort(), ["assignee","category","createdAt","id","lastMessageAt","priority","status","updatedAt"]);
+  assert.doesNotMatch(JSON.stringify([result,artifact]), /private|relatedOrder|relatedReturn|customer|subject|messagePreview/);
+  assert.equal(result.analysis.coverage.state, "partial");
+  assert.equal(tools.getSupportTickets.outputSchema.safeParse(result).success, true);
+  assert.equal(tools.getSupportTickets.outputSchema.safeParse({...result, data:[ticket]}).success, false);
+  assert.ok(result.analysis.coverage.reasons.includes("support_limit_reached"));
+  assert.ok(result.data.length <= 3 && Buffer.byteLength(JSON.stringify(result)) <= 1536);
+  assert.equal(result.analysis.omittedCount, 8 - result.data.length);
+  const dir = await mkdtemp(join(tmpdir(), "support-analysis-"));
+  try {
+    const path = join(dir, artifact.artifactId + ".json");
+    await writeFile(path, JSON.stringify(artifact));
+    const {execFileSync} = await import("node:child_process");
+    const script = 'console.log(require(process.argv[1]).rows.filter(row => row.priority === "urgent").length)';
+    fixture.runScript = input => {
+      assert.deepEqual(input.artifactIds, [artifact.artifactId]);
+      assert.equal(input.mode, "script");
+      assert.equal(input.script, `node -e '${script}' /inputs/${artifact.artifactId}.json`);
+      return execFileSync(process.execPath, ["-e",script,path], {encoding:"utf8"});
+    };
+    const command = await invoke("bash", {
+      mode: "script", description: "Count urgent tickets", artifactIds: [result.analysis.artifactId],
+      script: `node -e '${script}' /inputs/${result.analysis.artifactId}.json`,
+    });
+    assert.equal(command.stdout.trim(), "8");
+    assert.equal(command.verified, false);
+  } finally { await rm(dir, {recursive:true, force:true}); }
+  const {computeAdminAnalysisReport} = await import("../lib/admin-analysis.ts");
+  for (const kind of ["return-rate", "low-stock-top-sellers"]) {
+    assert.throws(() => computeAdminAnalysisReport({kind}, [artifact,artifact]), /required source kind/);
+  }
+});
+
+test("support analysis distinguishes empty, inconsistent, uncertain and failed reads", async () => {
+  const empty = await readTickets([]);
+  assert.equal(empty.analysis.fetchedCount, 0);
+  assert.ok(empty.analysis.artifactId);
+  const inconsistent = await readTickets([{...ticket, priority:"normal", createdAt:"2026-11-01T00:00:00Z"}], {}, {count:2, to:"2026-12-14"});
+  assert.equal(inconsistent.analysis.coverage.state, "partial");
+  for (const reason of ["support_count_mismatch","support_filter_mismatch","support_timestamp_outside_window","requested_window_differs"]) {
+    assert.ok(inconsistent.analysis.coverage.reasons.includes(reason));
+  }
+  const uncertain = await readTickets([{...ticket, createdAt:"invalid"}]);
+  assert.notEqual(uncertain.analysis.coverage.state, "complete");
+  assert.ok(uncertain.analysis.coverage.reasons.includes("support_timestamp_invalid"));
+  const repeated = await readTickets([ticket,ticket]);
+  assert.ok(repeated.analysis.coverage.reasons.includes("support_duplicate_tickets"));
+  const failed = await readTickets([{...ticket, priority:"bad"}]);
+  assert.equal(failed.meta, null);
+  assert.equal(fixture.staged.length, 4);
 });

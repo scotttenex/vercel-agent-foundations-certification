@@ -1,0 +1,160 @@
+{
+  "gitCommit": "1236bc73ac31c31acc08675e395b0f57c64ee7bd",
+  "faultDeployment": "https://vercel-agent-foundations-certification-6q91l5syt-tenex.vercel.app",
+  "faultDeploymentId": "dpl_EbvZvmUTW5Lhp7auFkv9nnboTbwk",
+  "normalDeployment": "https://vercel-agent-foundations-certification-9lxzbx1j1-tenex.vercel.app",
+  "normalDeploymentId": "dpl_Ft8RXJGmxXJFY73mM2ZZhVmRoip2",
+  "fixture": "JSON wire-format server_is_overloaded, after-text after a completed tool; isolated Preview namespace",
+  "streamSmokes": [
+    {
+      "passed": true,
+      "agent": "shopping",
+      "runId": "wrun_41MAF5C6B90GMXFX64ZPK756D5",
+      "assistantId": "3cea8b71-7a89-42d7-9788-11bb44a373a4",
+      "resets": 3,
+      "sawMarker": true,
+      "expected": "recovered",
+      "singleCompletedTool": true,
+      "duplicateUsesOriginalRun": true,
+      "reconnectCursor": 16,
+      "cursorReplay": true
+    },
+    {
+      "passed": true,
+      "agent": "admin",
+      "runId": "wrun_41MAF5C6XE0GV57TPGHQJ6TG1S",
+      "assistantId": "2c7b6ffc-67f7-4cc4-b0ab-736fef503932",
+      "resets": 3,
+      "sawMarker": true,
+      "expected": "recovered",
+      "singleCompletedTool": true,
+      "duplicateUsesOriginalRun": true,
+      "reconnectCursor": 20,
+      "cursorReplay": true
+    }
+  ],
+  "faultBrowserChecks": [
+    {
+      "area": "shopping layout/keyboard",
+      "width": 320,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 375,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 768,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 1440,
+      "passed": true
+    },
+    {
+      "area": "shopping reflow",
+      "width": 640,
+      "height": 400,
+      "passed": true,
+      "note": "Effective viewport; not browser zoom or physical keyboard proof"
+    },
+    {
+      "area": "shopping real browser partial failure/refresh/same-run recovery",
+      "runId": "wrun_41MAF5C9ZJ0GHRB5PR049WADSA",
+      "passed": true
+    },
+    {
+      "area": "real product/cart add/quantity/refresh/remove/disabled checkout",
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 320,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 375,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 768,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 1440,
+      "passed": true
+    },
+    {
+      "area": "admin real browser partial failure/refresh/same-run recovery",
+      "runId": "wrun_41MAF5CJYW0GNCMYJ7BJVQW6Q1",
+      "passed": true
+    },
+    {
+      "area": "admin login/logout",
+      "passed": true
+    }
+  ],
+  "normalBrowserChecks": [
+    {
+      "area": "shopping layout/keyboard",
+      "width": 320,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 375,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 768,
+      "passed": true
+    },
+    {
+      "area": "shopping layout/keyboard",
+      "width": 1440,
+      "passed": true
+    },
+    {
+      "area": "shopping reflow",
+      "width": 640,
+      "height": 400,
+      "passed": true,
+      "note": "Effective viewport; not browser zoom or physical keyboard proof"
+    },
+    {
+      "area": "real product/cart add/quantity/refresh/remove/disabled checkout",
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 320,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 375,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 768,
+      "passed": true
+    },
+    {
+      "area": "admin layout/keyboard",
+      "width": 1440,
+      "passed": true
+    },
+    {
+      "area": "admin login/logout",
+      "passed": true
+    }
+  ]
+}

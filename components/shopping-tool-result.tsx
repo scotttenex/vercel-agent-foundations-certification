@@ -4,12 +4,12 @@ import type { ShoppingUIMessage } from "@/lib/agent";
 import { formatPrice } from "@/lib/format";
 import { catalogLookupText } from "@/lib/shopping-presentation";
 import { ProductCard } from "@/components/product-card";
-import { ShoppingReturnResult } from "@/components/shopping-return-result";
+import { isReturnPart, ShoppingReturnResult } from "@/components/shopping-return-result";
 
 type ShoppingToolPart = Extract<ShoppingUIMessage["parts"][number], { type: `tool-${string}` | "dynamic-tool" }>;
 
 export function ShoppingToolResult({ part, active, onProductNavigate }: { part: ShoppingToolPart; active: boolean; onProductNavigate?: () => void }) {
-  if (part.type === "tool-returnOrder" || (part.type === "dynamic-tool" && part.toolName === "returnOrder")) {
+  if (isReturnPart(part)) {
     return <ShoppingReturnResult part={part} active={active} />;
   }
   if (part.type === "dynamic-tool") {

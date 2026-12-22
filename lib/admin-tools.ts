@@ -16,7 +16,7 @@ import {
   getAnalysisResultInputSchema, getAnalysisResultOutputSchema, type SaveMemoryOutput,
 } from "./admin-sandbox-contract";
 import type { AdminWorkspaceContext } from "./admin-sandbox";
-import { prepareReturnsAnalysis, prepareSalesAnalysis, prepareInventoryAnalysis } from "./admin-artifacts";
+import { prepareSupportAnalysis, prepareReturnsAnalysis, prepareSalesAnalysis, prepareInventoryAnalysis } from "./admin-artifacts";
 import {
   ApiRequestError, getBackOfficeReturns, getBackOfficeSales, getBackOfficeStock,
   getBackOfficeSupportTickets, getCategories, getProductById, getProductsPage, getProductStock,
@@ -71,7 +71,11 @@ function readRecords<T>(context: AdminToolContext, load: () => Promise<unknown>,
 
 async function supportTicketsStep(context: AdminToolContext, input: SupportTicketsInput) {
   "use step";
-  return readRecords(context, () => getBackOfficeSupportTickets(supportTicketsInputSchema.parse(input)), supportTicketsOutputSchema);
+  const result = await readRecords(context, () => {
+    const { analysis: _analysis, ...filters } = supportTicketsInputSchema.parse(input);
+    return getBackOfficeSupportTickets(filters);
+  }, supportTicketsOutputSchema);
+  return observed(result, input.analysis);
 }
 
 async function returnsHistoryStep(context: AdminToolContext, input: ReturnsHistoryInput) {
@@ -294,9 +298,12 @@ function withBudget<T extends ToolSet>(tools: T, context?: AdminWorkspaceContext
 export function createAdminTools(context: AdminToolContext, workspace?: AdminWorkspaceContext) {
   const tools = {
     getSupportTickets: tool({
-      description: "Read support tickets by date, status, priority, category or staff username. Default limit 25, maximum 500. A full result may be truncated. No pagination.",
-      inputSchema: supportTicketsInputSchema, outputSchema: supportTicketsOutputSchema,
-      execute: input => supportTicketsStep(context, input),
+      description: "Read support tickets by date, status, priority, category or staff username. Default limit 25, maximum 500. A full result may be truncated. No pagination. For calculations set analysis=true to prepare sanitized ticket rows for bash script mode.",
+      inputSchema: supportTicketsInputSchema, outputSchema: supportTicketsOutputSchema.or(adminAnalysisPreviewSchema),
+      execute: async (input, options) => {
+        const result = await supportTicketsStep(context, input);
+        return input.analysis && result.meta ? prepareSupportAnalysis(requireWorkspace(workspace), options.toolCallId, input, result) : result;
+      },
     }),
     getReturnsHistory: tool({
       description: "Read returns by date, status or decision. Default limit 25, maximum 500; no pagination. For calculations set analysis=true to prepare a source-backed file and a small preview. Use completed/approved for the return-rate proxy.",

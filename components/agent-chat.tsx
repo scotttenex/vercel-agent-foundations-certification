@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useChat } from "@ai-sdk/react";
 import type { ShoppingView } from "@/lib/shopping-client";
 import { ShoppingToolResult } from "@/components/shopping-tool-result";
-import { SavedReturnCards } from "@/components/shopping-return-result";
+import { isReturnPart, SavedReturnCards } from "@/components/shopping-return-result";
 import { returnTaskSchema } from "@/lib/return-contract";
 import {
   Conversation,
@@ -67,7 +67,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
   const busy = status === "submitted" || status === "streaming";
   const disabled = busy || (phase !== "ready" && phase !== "failed");
   const receivedActions = new Set(messages.flatMap(message => message.parts.flatMap(part => {
-    if ((part.type === "tool-returnOrder" || (part.type === "dynamic-tool" && part.toolName === "returnOrder")) && part.state === "output-available") {
+    if (isReturnPart(part) && part.state === "output-available") {
       const result = returnTaskSchema.safeParse(part.output);
       if (result.success) return [result.data.actionId];
     }
@@ -83,7 +83,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <Conversation className="flex-1" aria-label="Shopping conversation">
+      <Conversation className="min-h-0 min-w-0 flex-1" aria-label="Shopping conversation">
         <ConversationContent>
           {messages.length === 0 && phase === "ready" && (
             <ConversationEmptyState
@@ -99,7 +99,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
                   if (part.type === "text") {
                     return <MessageResponse key={`${message.id}-${index}`}>{part.text}</MessageResponse>;
                   }
-                  if (part.type === "tool-returnOrder" || part.type === "tool-searchProducts" || part.type === "tool-getAllCategories" || part.type === "tool-getProductDetails" || part.type === "dynamic-tool") {
+                  if (isReturnPart(part) || part.type === "tool-searchProducts" || part.type === "tool-getAllCategories" || part.type === "tool-getProductDetails" || part.type === "dynamic-tool") {
                     return <ShoppingToolResult key={part.toolCallId} part={part} active={busy && message.id === messages.at(-1)?.id} onProductNavigate={onProductNavigate} />;
                   }
                   return null;
@@ -117,10 +117,10 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
             <ShoppingNotice phase={phase} pendingText={pendingText} onRetry={onRetry} />
           )}
         </ConversationContent>
-        <ConversationScrollButton />
+        <ConversationScrollButton aria-label="Scroll to latest message" className="size-11" />
       </Conversation>
 
-      <div className="border-t p-3">
+      <div className="shrink-0 border-t p-3">
         <PromptInput onSubmit={handleSubmit}>
           <PromptInputBody>
             <PromptInputTextarea
@@ -136,6 +136,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
             <PromptInputTools />
             <PromptInputSubmit
               aria-label="Send message"
+              className="size-11"
               status={status}
               disabled={disabled || !input.trim()}
             />

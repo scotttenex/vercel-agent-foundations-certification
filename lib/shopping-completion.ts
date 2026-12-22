@@ -50,6 +50,12 @@ export async function finalizeShoppingTurn(context: ShoppingTurnContext & { runI
     state = "failed";
     message = { id: context.assistantId, role: "assistant", parts: [{ type: "text", text: RESPONSE_ERROR }] };
   }
+  // A text-end closes a part, but the overall response can still fail.
+  if (state === "failed" && message) {
+    for (const part of message.parts) {
+      if (part.type === "text" || part.type === "reasoning") part.state = "streaming";
+    }
+  }
   const session = await finishTurn(context.id, context.ownerHash, context.messageId, message?.parts.length ? message : undefined, state, context.runId);
   const savedState = session.turns[context.messageId].state;
   if (savedState !== "completed" && savedState !== "failed") throw new Error("Response history could not be saved.");

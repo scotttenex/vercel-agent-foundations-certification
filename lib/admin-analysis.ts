@@ -7,6 +7,8 @@ import {
   returnsHistoryOutputSchema,
   salesAnalyticsInputSchema,
   salesAnalyticsOutputSchema,
+  supportTicketsInputSchema, supportTicketsOutputSchema,
+  type SupportTicketsInput, type SupportTicketsOutput,
   type InventoryStockInput,
   type InventoryStockOutput,
   type ReturnsHistoryInput,
@@ -46,6 +48,7 @@ type Artifact<Kind extends AdminAnalysisArtifact["sourceKind"]> = Extract<AdminA
 type InventoryPage = { requestedFilters: InventoryStockInput; result: InventoryStockOutput };
 
 export type AdminAnalysisInput =
+  | { sourceKind: "support"; requestedFilters: SupportTicketsInput; result: SupportTicketsOutput }
   | { sourceKind: "returns"; requestedFilters: ReturnsHistoryInput; result: ReturnsHistoryOutput }
   | { sourceKind: "sales"; requestedFilters: SalesAnalyticsInput; result: SalesAnalyticsOutput }
   | ({ sourceKind: "inventory" } & InventoryPage)
@@ -113,12 +116,44 @@ function dateCoverage(requested: { from?: string; to?: string }, actual: NonNull
   if ((from && compareAnalysisInstants(from, actual.from) !== 0) || (to && compareAnalysisInstants(to, actual.to) !== 0)) {
     partial.push("requested_window_differs");
   }
-  // The public API reference describes approximately 180 days of both datasets.
+  // Be conservative about windows beyond the documented history.
   const observed = analysisBound(fetchedAt);
   if (observed && compareAnalysisInstants(actual.from, { ...observed, milliseconds: observed.milliseconds - documentedHistoryMs }) <= 0) {
     unknown.push("outside_documented_history");
   }
   return { partial, unknown };
+}
+
+function buildSupport(identity: AdminAnalysisIdentity, input: Extract<AdminAnalysisInput, { sourceKind: "support" }>): Artifact<"support"> | null {
+  const { analysis: _analysis, ...requestedFilters } = supportTicketsInputSchema.parse(input.requestedFilters);
+  const actual = analysisWindow(input.result.meta);
+  if (!actual) return null;
+  const { data, meta: { from, to, count } } = supportTicketsOutputSchema.options[0].parse(input.result);
+  const { partial, unknown } = dateCoverage(requestedFilters, actual, identity.fetchedAt);
+  const effectiveLimit = requestedFilters.limit ?? 25;
+  const rows = data.map(({ id, status, priority, category, assignee, createdAt, updatedAt, lastMessageAt }) => ({
+    id, status, priority, category, assignee, createdAt, updatedAt, lastMessageAt,
+  }));
+  if (rows.length >= effectiveLimit) partial.push("support_limit_reached");
+  if (count !== rows.length) partial.push("support_count_mismatch");
+  if (new Set(rows.map(row => row.id)).size !== rows.length) partial.push("support_duplicate_tickets");
+  for (const key of ["status", "priority", "category", "assignee"] as const) {
+    if (requestedFilters[key] && rows.some(row => row[key] !== requestedFilters[key])) partial.push("support_filter_mismatch");
+  }
+  for (const row of rows) {
+    if ([row.createdAt, row.updatedAt, row.lastMessageAt].some(value => value.length <= 10 || !analysisBound(value))) {
+      unknown.push("support_timestamp_invalid");
+    }
+    const created = analysisBound(row.createdAt);
+    if (created && (compareAnalysisInstants(created, actual.from) < 0 || compareAnalysisInstants(created, actual.to) > 0)) {
+      partial.push("support_timestamp_outside_window");
+    }
+  }
+  return {
+    ...identity, schemaVersion: 1, sourceKind: input.sourceKind, artifactId: artifactId(identity, input.sourceKind),
+    requestedFilters, responseWindow: { from, to }, sourceMetadata: { count, effectiveLimit, timestamp: "createdAt" },
+    coverage: coverage(rows.length, partial, unknown), rows,
+  };
 }
 
 function buildReturns(identity: AdminAnalysisIdentity, input: Extract<AdminAnalysisInput, { sourceKind: "returns" }>): Artifact<"returns"> | null {
@@ -293,7 +328,8 @@ function artifactPreview(artifact: AdminAnalysisArtifact): AdminAnalysisArtifact
 /** Pass identity and fetchedAt captured by the authorized, durable store-read step. */
 export function prepareAdminAnalysisArtifact(identity: AdminAnalysisIdentity, input: AdminAnalysisInput): PreparedAdminAnalysisArtifact | null {
   const binding = adminAnalysisIdentitySchema.parse(identity);
-  const projected = input.sourceKind === "returns" ? buildReturns(binding, input)
+  const projected = input.sourceKind === "support" ? buildSupport(binding, input)
+    : input.sourceKind === "returns" ? buildReturns(binding, input)
     : input.sourceKind === "sales" ? buildSales(binding, input) : buildInventory(binding, input);
   if (!projected) return null;
   const artifact = adminAnalysisArtifactSchema.parse(projected);

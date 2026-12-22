@@ -12,7 +12,7 @@ registerHooks({ resolve(specifier, context, next) {
   if (!context.parentURL?.startsWith(lib.href)) return next(specifier, context);
   if (specifier === "server-only") return source("");
   if (specifier === "next/headers") return source("export function cookies(){throw Error('unexpected cookie read')}");
-  if (specifier === "ai" && context.parentURL === modelURL) return source(`
+  if (specifier === "ai" && (context.parentURL === modelURL || context.parentURL === new URL("model-stream.ts", lib).href)) return source(`
     export * from ${aiURL};
     export const gateway = id => globalThis.adminModelFixture.gateway(id);
   `);
@@ -124,4 +124,15 @@ test("a failed auth lookup never dispatches or leaks the underlying service erro
   runtime.unavailable = true;
   await assert.rejects(new AdminModel(owner).doStream({ prompt: [] }), { message: "Admin access could not be verified." });
   assert.equal(runtime.calls, 0);
+});
+
+const { modelFaultEnabled } = await import("../lib/model-stream.ts");
+test("controlled model faults are allowed only in local Development or Vercel Preview", () => {
+  for (const VERCEL_ENV of ["production", "development", "unknown"]) {
+    assert.equal(modelFaultEnabled({ VERCEL_ENV, NODE_ENV: "development" }), false);
+  }
+  assert.equal(modelFaultEnabled({ VERCEL_ENV: "preview", NODE_ENV: "production" }), true);
+  assert.equal(modelFaultEnabled({ NODE_ENV: "development" }), true);
+  assert.equal(modelFaultEnabled({ NODE_ENV: "production" }), false);
+  assert.equal(modelFaultEnabled({ NODE_ENV: "test" }), false);
 });

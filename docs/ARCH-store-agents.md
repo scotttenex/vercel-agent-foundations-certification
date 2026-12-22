@@ -1,7 +1,7 @@
 ---
 type: ARCH
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-22
 ---
 
 # Store agents
@@ -34,9 +34,11 @@ flowchart LR
   L --> VM
 ```
 
-The existing storefront uses `lib/api.ts` and `lib/types.ts`. The customer agent has catalog reads and background returns. The employee agent has read-only support/returns/inventory/sales/catalog reads plus `bash`, `saveMemory` and `getAnalysisResult`. Neither registration is selected from browser-supplied role names. Application admin access is an opaque, revocable Redis-backed session, independently checked by pages, endpoints, model steps and protected tools.
+The existing storefront uses `lib/api.ts` and `lib/types.ts`. The customer agent has catalog reads, background returns and an owned read-only return-status lookup. The employee agent has read-only support/returns/inventory/sales/catalog reads plus `bash`, `saveMemory` and `getAnalysisResult`. Neither registration is selected from browser-supplied role names. Application admin access is an opaque, revocable Redis-backed session, independently checked by pages, endpoints, model steps and protected tools.
 
 Both chats use AI SDK streaming and the provided AI Elements. `@ai-sdk/workflow` runs model calls and tool execution through compiled Workflow steps. Both models go through AI Gateway. Node-only file, credential, provider and coordination code stays behind step boundaries; generated code runs only in the VM.
+
+The version-pinned `@ai-sdk/workflow@2.0.123` patch retries recognized transient streamed/provider failures in the current model step, with three total attempts and one-second/two-second delays. Compiled steps disable nested SDK request retries. The SDK's attempt IDs, reset-step chunks and committed-attempt replay replace partial failed output while preserving completed tools and the original assistant/run identity. Permanent/unknown errors, aborts, deadlines and exhaustion retain terminal handling. Admin authorization is read again before every actual dispatch; an authorization helper called inside the SDK step runs inline rather than replaying an earlier positive result. See [patch maintenance](../patches/README.md) and [qualification evidence](recovery-interface-evidence.md). Server-only deterministic provider faults are accepted only in local Development or Vercel Preview and are disabled in Production.
 
 ## Conversation ownership and recovery
 
@@ -93,6 +95,8 @@ Result recording reapplies durable redaction inside its compare-and-set and retu
 
 ## Presentation and read-only status
 
+The mobile shopping sheet has a named dialog, visible 44-pixel close control, keyboard focus containment and explicit opener restoration. Header actions, chat send/scroll controls and cart quantity/remove actions have 44-pixel targets. Conversation content can shrink without pushing the composer out of the viewport; the admin shell uses dynamic viewport height. Cart controls guard pending mutations with `aria-disabled`, retaining keyboard focus while updates finish, keep product-specific accessible names and restore focus to the cart opener. The starter checkout remains disabled. Automated viewport/keyboard evidence and remaining real-device, zoom and screen-reader checks are recorded separately in the qualification evidence.
+
 `components/admin-tool-result.tsx` preserves existing record cards and adds source previews. `components/admin-command-result.tsx` presents queued/running/failed/uncertain/completed execution, saved memory, compact report rows and a separate terminal calculation disclosure. Text/code uses escaped React content and internal scrolling. Pending reads stop on terminal receipts, unmount or authorization loss. The owned receipt and exact canonical turn supply `X-Admin-Operation-Lifecycle: terminal | pending`; response JSON and saved result schemas stay unchanged. Terminal uncertain results and terminal missing receipts offer a single manual check for late evidence. A matching active claim takes precedence over a queued receipt and a completed turn. A legacy queued orphan on a terminal turn is projected as uncertain without writing the ledger. Exiting callers receive a failed receipt only when an atomic workspace/receipt comparison proves non-admission. Legacy uncertain responses without the header also require manual checks. Pending work continues at three-second intervals without a one-minute cutoff; the one-shot control is hidden while that automatic polling is active. Retrying a temporary polling failure restores automatic polling when work is pending. An explicit manual check stays one-shot through retries.
 
 Report pagination mounts after historical report data or an explicit validated continuation is available, then keeps both controls mounted through loading and errors with disabled semantics and activation guards. An oversized first row can still lead to readable later rows. Keyboard focus stays on the activated control during those states; successful final forward navigation moves focus to the page heading only while Next still owns focus. A delayed response preserves focus when the user has moved elsewhere. Exploratory output and failed requests without historical report data or a continuation have no report pager.
@@ -106,3 +110,9 @@ Next.js 16 / React 19 / Node 24 run on the existing Vercel project with managed 
 A transient store failure can retry inside its durable tool step. Confirmed return actions are reused; uncertain external effects do not repeat blindly. An ambiguous Sandbox dispatch remains uncertain until exact evidence resolves it. A missing/corrupt workspace blocks memory/calculation without preventing ordinary store reads. Generic command failure, output truncation, capacity limits and incomplete history remain visible.
 
 Code rollback does not reverse return effects or persistent memory. Preserve workspace coordination and files. Source publicity, anonymous reviewer access, assigned demo-return isolation, coursework and certification submission remain separate release gates recorded in the setup/evidence docs.
+
+## Certification review remediation
+
+Shopping treats every non-`stop` model finish as unsuccessful. Failed prose is visibly interrupted and excluded from future model context, including legacy ended prose from failed canonical turns; completed tool receipts remain available. Finalization retries independently of model execution. A new `getReturnStatus` tool reads the existing owned return projection in a durable step without admitting or waking work. Each status answer uses a fresh observation, while prior receipts remain historical.
+
+Support-ticket reads can prepare `support` artifacts for Sandbox script calculations. Prepared rows retain operational classification, staff assignment and timestamps, excluding customer identifiers and ticket text. The existing provenance, bounded previews, partial-coverage handling and workspace rules apply. Support inputs do not change the two versioned verified report contracts.

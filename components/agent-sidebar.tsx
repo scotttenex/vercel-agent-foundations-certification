@@ -27,12 +27,12 @@ export function AgentSidebar() {
   }, [client]);
 
   return (
-    <Sidebar side="right" collapsible="offcanvas">
-      <SidebarHeader className="flex-row items-center justify-between px-4">
+    <Sidebar id="shopping-agent-panel" aria-label="Shopping assistant" side="right" collapsible="offcanvas">
+      <SidebarHeader className="flex-row items-center justify-between px-4 pr-16 md:pr-4">
         <div className="py-1.5 text-sm font-semibold">Ship It Shop Agent</div>
         <button
           type="button"
-          className="text-sm underline underline-offset-4 disabled:opacity-50"
+          className="min-h-11 shrink-0 px-1 text-sm underline underline-offset-4 disabled:opacity-50"
           disabled={view.phase === "restoring" || view.phase === "resetting"}
           onClick={client.reset}
         >
