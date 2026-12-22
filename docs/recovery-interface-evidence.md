@@ -44,4 +44,21 @@ Automated keyboard events, viewport emulation and DOM assertions do not establis
 - At actual 200% browser zoom and with enlarged text, check the storefront, product cards, both chats, command disclosure and cart for overlap or clipped controls.
 - With VoiceOver or another screen reader, verify dialog name, customer/assistant roles, progress/failure announcements, command disclosure and focus return. Inspect visible keyboard focus throughout those paths.
 
-The disabled starter checkout stays disabled. Production requalification follows review/merge; Preview evidence is recorded separately below when available.
+The disabled starter checkout stays disabled. Production requalification follows review/merge.
+
+## Vercel Preview demonstration
+
+The isolated [fault demonstration Preview](https://vercel-agent-foundations-certification-1uvc06jsl-tenex.vercel.app) reached READY as deployment `dpl_6ev3bHcHkv1WiG9a4a1dH5Q8tKQd`. Vercel metadata matches implementation commit `8f9455e8cf199fec28fac0cc88b6cd6bb59fd40e`. It has deployment-scoped `after-text` and after-tool fixtures and a separate Redis namespace; it does not change project-wide or Production environment values. Access uses the same project's short-lived Development OIDC token, scoped to the app origin. Application admin login remains required.
+
+Both stream smokes passed on Preview, including disconnection after partial text, active-run restore, cursor continuation, fresh replay, canonical history, one completed lookup and duplicate POST reuse. The actual app browser suite also passed every viewport/cart/access check and both page-refresh recovery demonstrations:
+
+| Preview check | Run |
+| --- | --- |
+| Shopping stream disconnect/cursor | `wrun_41MAF4XGAN0GPT4V2MHFMD37S5` |
+| Admin stream disconnect/cursor | `wrun_41MAF4XGTJ0GR1C6KF8CQMNY90` |
+| Shopping real page reload | `wrun_41MAF4XKK80GV12QJVTCPFWMMH` |
+| Admin real page reload | `wrun_41MAF4XWKZ0GZZ8BSS9RC4SZM8` |
+
+The [sanitized results](evidence/recovery-interface-2026-12-22/results.json) record the exact checks. Screenshots show the [320 px shopping dialog](evidence/recovery-interface-2026-12-22/shopping-320.png), [320 px admin chat](evidence/recovery-interface-2026-12-22/admin-320.png), [375 px cart](evidence/recovery-interface-2026-12-22/cart-375.png), and recovered [shopping](evidence/recovery-interface-2026-12-22/shopping-retry-recovered.png) / [admin](evidence/recovery-interface-2026-12-22/admin-retry-recovered.png) responses. These are real Preview app captures; they contain no credentials.
+
+A separate normal connected Preview is the review target. The fault deployment remains a clearly labeled demonstration, not the Production application.

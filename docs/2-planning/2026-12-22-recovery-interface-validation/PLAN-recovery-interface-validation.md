@@ -12,7 +12,7 @@ Implement the approved conversational plan without new dependencies or model upg
 
 - [x] C2: Mobile shopping close/dialog focus, accessible icon targets, narrow-layout and composer checks, and cart keyboard interactions; retain the disabled checkout.
 
-- [ ] C3: Full tests/typecheck/build and compiled local Workflow recovery, followed by isolated Preview checks. Keep deterministic faults server-controlled and disabled in Production.
+- [x] C3: Full tests/typecheck/build and compiled local Workflow recovery, followed by isolated Preview checks. Keep deterministic faults server-controlled and disabled in Production.
 
 - [ ] C4: Record exact evidence, deployment and remaining manual device/screen-reader gaps. Update current architecture and release documentation; open a reviewable PR. Merge/Production qualification follows review rather than silently landing unreviewed code.
 
@@ -22,3 +22,4 @@ No Linear resources are linked to this bounded follow-up. One Issue would be suf
 
 - 2026-12-22: Started from clean main at 53d7482 on tenex/stream-recovery-interface-validation. Installed SDK 2.0.123 deliberately returns streamed errors as terminal data. It already supports per-attempt reset and committed-attempt replay. Native executor delegation failed because its configured model is unavailable; execution continues directly.
 - 2026-12-22: C1/C2 implemented. Fresh suite: 702 passed. Typecheck, secret-free clean frozen install and clean production build passed. Both agents passed compiled pre-output recovery, partial-output disconnection/cursor recovery, exhaustion and actual browser reload during partial failure. Four viewport widths, keyboard focus/close, real cart persistence/subtotals and admin login/logout passed. Architecture and exact qualification evidence promoted to `docs/ARCH-store-agents.md` and `docs/recovery-interface-evidence.md`. Preview checks and PR are the next resumable actions; real-device/zoom/screen-reader gaps remain explicit.
+- 2026-12-22: C3 complete. Isolated Preview `dpl_6ev3bHcHkv1WiG9a4a1dH5Q8tKQd` is READY at implementation SHA 8f9455e. Both stream smokes and the full real-app browser suite passed there, including both page reloads during partial failure. Sanitized JSON and screenshots are retained under `docs/evidence/recovery-interface-2026-12-22/`. Publish the review PR and retain a normal fault-free connected Preview next.
