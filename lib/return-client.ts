@@ -9,8 +9,30 @@ export function isReturnTerminal({ status }: ReturnTask) {
   return status === "filed" || status === "failed" || status === "outcome_unknown";
 }
 
-// Responses from separate receipts can arrive out of order. Definitive evidence
-// survives older progress, while an unknown outcome can still be confirmed.
+const receiptProgress = {
+  queued: 0, looking_up: 1, notifying: 2, authorizing: 3, filing: 4,
+  outcome_unknown: 5, filed: 6, failed: 6,
+} satisfies Record<ReturnTask["status"], number>;
+
+// Tool outputs may be replayed history, including getReturnStatus outputs.
+// Only a successful status refresh can resolve cached uncertainty to progress.
+export function selectReturnReceipt(receipt: ReturnTask, saved?: ReturnTask): ReturnTask {
+  let task = receipt;
+  if (saved?.actionId === receipt.actionId && saved.orderId === receipt.orderId) {
+    const selected = receiptProgress[receipt.status] > receiptProgress[saved.status] ? receipt : saved;
+    const refund = selected.refund ?? saved.refund ?? receipt.refund;
+    const notification = selected.notification ?? saved.notification ?? receipt.notification;
+    task = {
+      ...selected,
+      ...(refund ? { refund } : {}),
+      ...(notification ? { notification } : {}),
+    };
+  }
+  return selectReturnView({ task }).task;
+}
+
+// A successful status read can confirm an unknown outcome. Failed reads and
+// delayed progress cannot erase cached definitive evidence.
 export function selectReturnView(view: ReturnView, saved?: ReturnTask): ReturnView {
   const incoming = view.task;
   const task = saved?.actionId === incoming.actionId && saved.orderId === incoming.orderId &&
