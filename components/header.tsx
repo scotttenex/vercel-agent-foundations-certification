@@ -19,10 +19,10 @@ export function Header() {
           <span className="font-semibold">Ship It Shop</span>
         </Link>
 
-        <nav className="flex items-center gap-6">
+        <nav className="flex items-center gap-1 sm:gap-4">
           <Link
             href="/search"
-            className="text-muted-foreground transition-colors hover:text-foreground"
+            className="inline-flex size-11 items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2"
             aria-label="Search products"
           >
             <Search className="h-5 w-5" />

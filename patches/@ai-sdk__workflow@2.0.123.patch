@@ -1,0 +1,135 @@
+diff --git a/dist/index.js b/dist/index.js
+index 5744f3c86b71c249c2da68ffbabe7eadb81e0cdf..e2a03e0218dc787878c8635e47b1abbc4ab394d9 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1,8 +1,8 @@
+ import { n as normalizeUIMessageStreamParts, t as WorkflowChatTransport } from "./workflow-chat-transport-Dj1poviu.js";
+ import { asSchema, convertUint8ArrayToBase64, createIdGenerator, generateId, getErrorMessage, isAbortError, jsonSchema, redactTelemetryValue, safeParseJSON, validateTypes, withTelemetryRedaction, withUserAgentSuffix } from "@ai-sdk/provider-utils";
+-import { DefaultGeneratedFile, InvalidArgumentError, InvalidToolApprovalSignatureError, InvalidToolInputError, NoOutputGeneratedError, Output, ToolChoiceViolationError, dynamicTool, experimental_streamLanguageModelCall, filterActiveTools, gateway, isDeepEqualData, toUIMessageChunk as toUIMessageChunk$1, tool } from "ai";
++import { APICallError, DefaultGeneratedFile, InvalidArgumentError, InvalidToolApprovalSignatureError, InvalidToolInputError, NoOutputGeneratedError, Output, ToolChoiceViolationError, dynamicTool, experimental_streamLanguageModelCall, filterActiveTools, gateway, isDeepEqualData, toUIMessageChunk as toUIMessageChunk$1, tool } from "ai";
+ import { DefaultGenerateTextResult, DefaultStepResult, addLanguageModelUsage, asLanguageModelUsage, calculateTokensPerSecond, collectToolApprovals, convertLanguageModelContent, convertToLanguageModelPrompt, createDefaultDownloadFunction, createNullLanguageModelUsage, createRestrictedTelemetryDispatcher, createTelemetryDispatcher, createToolModelOutput, createToolSearchState, downloadAssets, filterIncludedContext, isOutputChunk, logDefaultStopConditionWarning, logWarnings, mapToolResultOutput, mapWithConcurrency, mergeAbortSignals, mergeCallbacks, mergeObjects, parseToolCall, prepareLanguageModelCallOptions, prepareRetries, prepareToolCallConcurrency, prepareToolChoice, prepareTools, resolveLanguageModel, resolveToolApproval, setAbortTimeout, signToolApproval, standardizePrompt, validateApprovedToolApprovals, verifyToolApprovalSignature } from "ai/internal";
+-import { getWorkflowMetadata } from "workflow";
++import { getStepMetadata, getWorkflowMetadata, RetryableError } from "workflow";
+ import Ajv from "ajv";
+ import Ajv2020 from "ajv/dist/2020.js";
+ //#region src/stream-outbox.ts
+@@ -1573,18 +1573,36 @@ doGenerateStep.maxRetries = 1;
+ //#endregion
+ //#region src/do-stream-step.ts
+ async function doStreamStep(conversationPrompt, modelInit, writable, serializedTools, options) {
+-	"use step";
+-	try {
+-		return await runModelCallWithTelemetry({
+-			telemetry: options?.telemetry,
+-			serializedTools,
+-			execute: (languageModelCallTelemetry) => streamModelStep(conversationPrompt, modelInit, writable, serializedTools, options, languageModelCallTelemetry)
+-		});
+-	} catch (error) {
+-		throw asFatalModelStepError(error);
+-	}
++  "use step";
++  let metadata;
++  try { metadata = getStepMetadata(); } catch { /* not a compiled step */ }
++  const retryFailure = (error) => {
++    const status = APICallError.isInstance(error) ? error.statusCode : undefined;
++    const retryable = APICallError.isInstance(error) && error.isRetryable &&
++      status != null && [408, 429, 500, 502, 503, 504].includes(status);
++    if (!metadata || !retryable || options?.abortSignal?.aborted ||
++        (options?.timeoutAt != null && options.timeoutAt <= Date.now())) return;
++    const retry = metadata.attempt < metadata.maxAttempts;
++    console.info("[model.retry]", { runId: getWorkflowMetadata().workflowRunId,
++      stepId: metadata.stepId, attempt: metadata.attempt, status, outcome: retry ? "retry" : "exhausted" });
++    if (retry) throw new RetryableError("Model temporarily unavailable.", { retryAfter: metadata.attempt * 1000 });
++  };
++  let result;
++  try {
++    result = await runModelCallWithTelemetry({
++      telemetry: options?.telemetry,
++      serializedTools,
++      execute: languageModelCallTelemetry => streamModelStep(conversationPrompt, modelInit, writable,
++        serializedTools, metadata ? { ...options, maxRetries: 0 } : options, languageModelCallTelemetry),
++    });
++  } catch (error) {
++    retryFailure(error);
++    throw asFatalModelStepError(error);
++  }
++  if ('terminalError' in result) retryFailure(result.terminalError);
++  return result;
+ }
+-doStreamStep.maxRetries = 1;
++doStreamStep.maxRetries = 2;
+ const generateAttemptId = createIdGenerator({ size: 8 });
+ async function streamModelStep(conversationPrompt, modelInit, writable, serializedTools, options, languageModelCallTelemetry) {
+ 	if (writable == null) return streamModelCallToOutput(conversationPrompt, modelInit, void 0, serializedTools, options, languageModelCallTelemetry);
+diff --git a/src/do-stream-step.ts b/src/do-stream-step.ts
+index d0a02b14e6b92295b1ef0d62132cdbb8f818db70..698e70ddc97cb1f28e37d6de688a3de98250a730 100644
+--- a/src/do-stream-step.ts
++++ b/src/do-stream-step.ts
+@@ -1,3 +1,4 @@
++import { getStepMetadata, getWorkflowMetadata, RetryableError } from "workflow";
+ import type {
+   LanguageModelV4Prompt,
+   SharedV4ProviderMetadata,
+@@ -5,6 +6,7 @@ import type {
+ import {
+   experimental_streamLanguageModelCall as streamModelCall,
+   gateway,
++  APICallError,
+   NoOutputGeneratedError,
+   type LanguageModel,
+   type ToolSet,
+@@ -64,28 +66,45 @@ export async function doStreamStep(
+ ): Promise<DoStreamStepResult> {
+   'use step';
+ 
++  // Use durable retries only inside the compiled runtime. Direct SDK calls
++  // (including unit tests) retain the SDK's ordinary request-retry behavior.
++  let metadata: ReturnType<typeof getStepMetadata> | undefined;
++  try { metadata = getStepMetadata(); } catch { /* not a compiled step */ }
++  const retryFailure = (error: unknown) => {
++    const status = APICallError.isInstance(error) ? error.statusCode : undefined;
++    const retryable = APICallError.isInstance(error) && error.isRetryable &&
++      status != null && [408, 429, 500, 502, 503, 504].includes(status);
++    if (!metadata || !retryable || options?.abortSignal?.aborted ||
++        (options?.timeoutAt != null && options.timeoutAt <= Date.now())) return;
++    const retry = metadata.attempt < metadata.maxAttempts;
++    console.info("[model.retry]", { runId: getWorkflowMetadata().workflowRunId,
++      stepId: metadata.stepId, attempt: metadata.attempt, status, outcome: retry ? "retry" : "exhausted" });
++    if (retry) throw new RetryableError("Model temporarily unavailable.", { retryAfter: metadata.attempt * 1000 });
++  };
++  let result: DoStreamStepResult;
+   try {
+-    return await runModelCallWithTelemetry({
++    result = await runModelCallWithTelemetry({
+       telemetry: options?.telemetry,
+       serializedTools,
+       execute: languageModelCallTelemetry =>
+         streamModelStep(
+-          conversationPrompt,
+-          modelInit,
+-          writable,
+-          serializedTools,
+-          options,
++          conversationPrompt, modelInit, writable, serializedTools,
++          metadata ? { ...options, maxRetries: 0 } : options,
+           languageModelCallTelemetry,
+         ),
+     });
+   } catch (error) {
+-    // Model-call retries are handled below. A fatal failure keeps the
+-    // workflow runtime from adding another retry layer around the step.
++    retryFailure(error);
+     throw asFatalModelStepError(error);
+   }
++  // Never commit failed attempt content or execute its tool calls before a retry.
++  // Each redelivery announces a fresh attempt; existing SDK replay/reset logic
++  // replaces only this model step and preserves completed tools and preludes.
++  if ('terminalError' in result) retryFailure(result.terminalError);
++  return result;
+ }
+ 
+-doStreamStep.maxRetries = MODEL_STEP_MAX_RETRIES;
++doStreamStep.maxRetries = 2;
+ 
+ // Short: the id is repeated on every part of a response, and it only has to
+ // tell apart the executions of one model call.

@@ -1,7 +1,7 @@
 ---
 type: ARCH
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-22
 ---
 
 # Store agents
@@ -37,6 +37,8 @@ flowchart LR
 The existing storefront uses `lib/api.ts` and `lib/types.ts`. The customer agent has catalog reads and background returns. The employee agent has read-only support/returns/inventory/sales/catalog reads plus `bash`, `saveMemory` and `getAnalysisResult`. Neither registration is selected from browser-supplied role names. Application admin access is an opaque, revocable Redis-backed session, independently checked by pages, endpoints, model steps and protected tools.
 
 Both chats use AI SDK streaming and the provided AI Elements. `@ai-sdk/workflow` runs model calls and tool execution through compiled Workflow steps. Both models go through AI Gateway. Node-only file, credential, provider and coordination code stays behind step boundaries; generated code runs only in the VM.
+
+The version-pinned `@ai-sdk/workflow@2.0.123` patch retries recognized transient streamed/provider failures in the current model step, with three total attempts and one-second/two-second delays. Compiled steps disable nested SDK request retries. The SDK's attempt IDs, reset-step chunks and committed-attempt replay replace partial failed output while preserving completed tools and the original assistant/run identity. Permanent/unknown errors, aborts, deadlines and exhaustion retain terminal handling. Admin authorization is read again before every actual dispatch; an authorization helper called inside the SDK step runs inline rather than replaying an earlier positive result. See [patch maintenance](../patches/README.md) and [qualification evidence](recovery-interface-evidence.md). Server-only deterministic provider faults are accepted only in local Development or Vercel Preview and are disabled in Production.
 
 ## Conversation ownership and recovery
 
@@ -92,6 +94,8 @@ A shared server-only predicate rejects configured credentials, including fallbac
 Result recording reapplies durable redaction inside its compare-and-set and returns that retained value. An exact owned saved receipt supersedes a concurrent redelivery rejection, preserving its revision. Timeout completion keeps confirmed redacted saves, and canonical projection also sanitizes legacy retained results. A late owned ledger save can repair a redacted rejection without restoring the original input or key; history repair advances the required revision atomically.
 
 ## Presentation and read-only status
+
+The mobile shopping sheet has a named dialog, visible 44-pixel close control, keyboard focus containment and explicit opener restoration. Header actions, chat send/scroll controls and cart quantity/remove actions have 44-pixel targets. Conversation content can shrink without pushing the composer out of the viewport; the admin shell uses dynamic viewport height. Cart controls wait for pending mutations, keep product-specific accessible names and restore focus to the cart opener. The starter checkout remains disabled. Automated viewport/keyboard evidence and remaining real-device, zoom and screen-reader checks are recorded separately in the qualification evidence.
 
 `components/admin-tool-result.tsx` preserves existing record cards and adds source previews. `components/admin-command-result.tsx` presents queued/running/failed/uncertain/completed execution, saved memory, compact report rows and a separate terminal calculation disclosure. Text/code uses escaped React content and internal scrolling. Pending reads stop on terminal receipts, unmount or authorization loss. The owned receipt and exact canonical turn supply `X-Admin-Operation-Lifecycle: terminal | pending`; response JSON and saved result schemas stay unchanged. Terminal uncertain results and terminal missing receipts offer a single manual check for late evidence. A matching active claim takes precedence over a queued receipt and a completed turn. A legacy queued orphan on a terminal turn is projected as uncertain without writing the ledger. Exiting callers receive a failed receipt only when an atomic workspace/receipt comparison proves non-admission. Legacy uncertain responses without the header also require manual checks. Pending work continues at three-second intervals without a one-minute cutoff; the one-shot control is hidden while that automatic polling is active. Retrying a temporary polling failure restores automatic polling when work is pending. An explicit manual check stays one-shot through retries.
 

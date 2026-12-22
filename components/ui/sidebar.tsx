@@ -182,12 +182,18 @@ function Sidebar({
 
   if (isMobile) {
     return (
-      <Sheet open={openMobile} onOpenChange={setOpenMobile} {...props}>
+      <Sheet open={openMobile} onOpenChange={setOpenMobile}>
         <SheetContent
+          {...props}
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
-          className="bg-sidebar text-sidebar-foreground w-(--sidebar-width) p-0 [&>button]:hidden"
+          onCloseAutoFocus={(event) => {
+            if (!props.id) return
+            const trigger = document.querySelector<HTMLElement>(`[aria-controls="${props.id}"]`)
+            if (trigger) { event.preventDefault(); trigger.focus() }
+          }}
+          className="bg-sidebar text-sidebar-foreground w-(--sidebar-width) max-w-full p-0"
           style={
             {
               '--sidebar-width': SIDEBAR_WIDTH_MOBILE,
@@ -196,8 +202,8 @@ function Sidebar({
           side={side}
         >
           <SheetHeader className="sr-only">
-            <SheetTitle>Sidebar</SheetTitle>
-            <SheetDescription>Displays the mobile sidebar.</SheetDescription>
+            <SheetTitle>{props['aria-label'] ?? 'Sidebar'}</SheetTitle>
+            <SheetDescription>Use the panel controls, or close it to return to the store.</SheetDescription>
           </SheetHeader>
           <div className="flex h-full w-full flex-col">{children}</div>
         </SheetContent>

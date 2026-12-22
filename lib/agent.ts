@@ -1,11 +1,12 @@
 import { WorkflowAgent, type InferWorkflowAgentUIMessage } from "@ai-sdk/workflow";
 import { isStepCount } from "ai";
+import { ShoppingModel } from "./shopping-model";
 import { createShoppingTools } from "./tools";
 import type { ReturnOwner } from "./shopping-returns";
 
 export function createShoppingAgent(context?: ReturnOwner) {
   return new WorkflowAgent({
-    model: "openai/gpt-5.4-mini",
+    model: new ShoppingModel(),
     instructions: `You help customers shop at the Vercel Ship Shop.
 Use searchProducts and getProductDetails for product facts; never invent products, prices, stock, or options.
 Use getAllCategories before choosing category filters, and use the returned slug.

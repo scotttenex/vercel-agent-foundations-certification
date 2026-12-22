@@ -132,3 +132,27 @@ Rolling back code does not roll back persistent memory or completed return effec
 Run `node scripts/check-admin-results-browser.mjs` for the local Chromium fixture (Google Chrome required). It bundles the actual result component with the already installed Next compiler, uses synthetic HTTP responses, and checks report keyboard navigation and operation polling. It does not contact store or model services.
 
 Run `node --env-file=.env.local scripts/smoke-admin-memory-recovery.mjs` for a separate, randomly named Development fixture. Stop any other Next development server in this checkout first. This uses the linked project's real Gateway, Workflow, Redis and Sandbox services, so service usage applies. It writes one synthetic preference in its isolated workspace, disconnects/reconnects the same run, and checks new-conversation recall. Store calls are routed to a local fixture and counted; successful execution requires zero store reads or writes. It never selects the application's normal memory workspace or resets existing state. Refresh local OIDC with `vercel env pull .env.local` before running if needed. The script prints sanitized evidence and leaves its disposable checkpoint for inspection.
+
+## Stream recovery and interface demonstration
+
+The SDK version and pnpm patch are tracked together. Use `pnpm install --frozen-lockfile`; do not remove the patch to resolve an install failure. See [patch maintenance](../patches/README.md) before changing that dependency.
+
+Start the local server with a controlled partial model failure after a completed tool:
+
+```bash
+WORKFLOW_TEST_MODEL_FAILURE=after-text WORKFLOW_TEST_MODEL_AFTER_TOOL=1 pnpm dev --port 3112
+```
+
+In another terminal, run both compiled recovery demonstrations and the actual app walkthrough. Google Chrome is required for the browser check; `CHROME_BIN` can select another Chromium executable. Screenshots/results are written to an external directory you choose. The scripts read the current admin credential privately from `.env.local`.
+
+```bash
+MODEL_RETRY_INTERRUPT=1 node --env-file=.env.local scripts/smoke-model-retry.mjs
+MODEL_RETRY_INTERRUPT=1 MODEL_RETRY_AGENT=admin node --env-file=.env.local scripts/smoke-model-retry.mjs
+APP_BROWSER_RETRY=1 APP_BROWSER_ARTIFACTS=/tmp/shipshop-interface-evidence node --env-file=.env.local scripts/check-app-browser.mjs
+```
+
+Restart the server with `WORKFLOW_TEST_MODEL_FAILURE=before-output` to demonstrate a failure without partial prose, then run the two stream smokes without `MODEL_RETRY_INTERRUPT`. Restart with `WORKFLOW_TEST_MODEL_FAILURE=always` and run each with `MODEL_RETRY_EXPECT=failed` to demonstrate three-attempt exhaustion. Keep `WORKFLOW_TEST_MODEL_AFTER_TOOL=1` for all three cases. These variables are server-only diagnostic controls, never tool arguments or browser configuration. Production ignores them even if misconfigured. The fault switch permits an unset `VERCEL_ENV` with `NODE_ENV=development`, or `VERCEL_ENV=preview`.
+
+For a normal server, omit all fault variables and run the browser check without `APP_BROWSER_RETRY`. It checks both chats at 320/375/768/1440 pixels, effective short-viewport reflow, keyboard close/focus, real product/cart persistence and admin sign-in/sign-out. It leaves checkout disabled and does not perform return effects, Sandbox commands or memory writes. Actual zoom, physical devices and screen readers still require the [manual checks](recovery-interface-evidence.md#remaining-manual-qualification).
+
+`SHOPPING_SMOKE_URL` and `APP_BROWSER_URL` select an exact app deployment rather than the default `http://localhost:3112`. For a same-project protected Preview, refresh the local OIDC token, set `MODEL_RETRY_TRUSTED_OIDC=1` for the stream smoke or `APP_BROWSER_TRUSTED_OIDC=1` for the browser, and keep the application admin password configured. Those switches add the token only to the exact app origin; they never print it or attach it to third-party product images. Do not disable Deployment Protection or admin authentication for these checks. Use deployment-scoped fault variables for a disposable Preview, then retain a normal fault-free Preview for review. Never configure a fixture on Production.

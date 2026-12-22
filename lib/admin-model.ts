@@ -1,6 +1,7 @@
 import { gateway, type LanguageModel } from "ai";
 import { AdminAuthError, readAdminIdentity } from "./admin-auth";
 import type { AdminOwner } from "./admin-session";
+import { streamStoreModel } from "./model-stream";
 
 type GatewayModel = Extract<LanguageModel, { specificationVersion: "v4" }>;
 
@@ -20,6 +21,8 @@ export class AdminModel implements GatewayModel {
 
   private async authorize() {
     "use step";
+    // When called inside the SDK model step this executes inline, with a fresh
+    // read on every attempt. The directive isolates Node imports from workflows.
     try {
       await readAdminIdentity(this.owner.id, this.owner.ownerHash);
     } catch (error) {
@@ -32,7 +35,7 @@ export class AdminModel implements GatewayModel {
     // prepareStep runs once; the SDK can call doStream again on retry. Check
     // here too so a revoked session cannot dispatch a fresh provider request.
     await this.authorize();
-    return gateway(this.modelId).doStream(options);
+    return streamStoreModel(this.modelId, options);
   }
 
   async doGenerate(options: Parameters<GatewayModel["doGenerate"]>[0]) {

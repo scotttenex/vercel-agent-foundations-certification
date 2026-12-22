@@ -83,7 +83,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <Conversation className="flex-1" aria-label="Shopping conversation">
+      <Conversation className="min-h-0 min-w-0 flex-1" aria-label="Shopping conversation">
         <ConversationContent>
           {messages.length === 0 && phase === "ready" && (
             <ConversationEmptyState
@@ -117,10 +117,10 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
             <ShoppingNotice phase={phase} pendingText={pendingText} onRetry={onRetry} />
           )}
         </ConversationContent>
-        <ConversationScrollButton />
+        <ConversationScrollButton aria-label="Scroll to latest message" className="size-11" />
       </Conversation>
 
-      <div className="border-t p-3">
+      <div className="shrink-0 border-t p-3">
         <PromptInput onSubmit={handleSubmit}>
           <PromptInputBody>
             <PromptInputTextarea
@@ -136,6 +136,7 @@ export function AgentChat({ chat, phase, pendingText, interruptedAssistantIds = 
             <PromptInputTools />
             <PromptInputSubmit
               aria-label="Send message"
+              className="size-11"
               status={status}
               disabled={disabled || !input.trim()}
             />

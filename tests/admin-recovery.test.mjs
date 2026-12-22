@@ -20,7 +20,8 @@ registerHooks({ resolve(specifier, context, next) {
     export const getWritable = () => r.modelWritable;
     export const getWorkflowMetadata = () => ({ workflowRunId: r.modelRunId });
   `);
-  if (specifier === "ai" && context.parentURL === new URL("lib/admin-model.ts", root).href) return source(`
+  if (specifier === "ai" && (context.parentURL === new URL("lib/admin-model.ts", root).href || context.parentURL === new URL("lib/model-stream.ts", root).href)) return source(`
+    export { APICallError } from ${JSON.stringify(import.meta.resolve("ai"))};
     export const gateway = () => globalThis.adminRecoveryFixture.model;
   `);
   if (specifier === "workflow/api") return source(`

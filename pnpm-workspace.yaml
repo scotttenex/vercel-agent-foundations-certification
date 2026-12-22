@@ -12,3 +12,6 @@ allowBuilds:
 overrides:
   'zod@<4.6.6': '^4.6.7'
   'minimatch@>=7.0.0 <=11.0.7': '^11.0.8'
+
+patchedDependencies:
+  '@ai-sdk/workflow@2.0.123': patches/@ai-sdk__workflow@2.0.123.patch
